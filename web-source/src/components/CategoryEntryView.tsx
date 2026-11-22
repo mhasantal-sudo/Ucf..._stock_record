@@ -5,6 +5,7 @@ import {
   ArrowRightLeft,
   BookOpen,
   Building2,
+  Camera,
   Check,
   CheckCircle2,
   ChevronDown,
@@ -14,16 +15,22 @@ import {
   Download,
   FilePlus2,
   FileSpreadsheet,
+  FileText,
   FolderKanban,
+  ImagePlus,
   Layers,
+  Loader2,
   Lock,
   Pencil,
   Plus,
   RefreshCw,
+  ScanText,
+  Sparkles,
   Trash2,
   Unlock,
   Upload,
   Users,
+  Wand2,
   X,
 } from 'lucide-react';
 import {
@@ -60,8 +67,24 @@ import {
   type EnrichedPendingProject,
 } from '../shared/projectHelpers';
 import { matchDOsToSuballocations } from '../shared/allocReportEngine';
+import {
+  prepareImageForOcr,
+  runAiAllocationOcr,
+  runAiDcProjectOcr,
+  type AllocationStageOcrType,
+} from '../shared/aiClient';
+import {
+  compressLetterPageForArchive,
+  resolveScannedLetterForRecord,
+  saveScannedLetter,
+  useScannedLettersIndex,
+  type ScannedLetterPage,
+  type ScannedLetterRecord,
+  type ScannedLetterStage,
+} from '../shared/scannedLetterStore';
 import type { ActionResult } from '../store/useAllocationStore';
 import { DOWorkspaceView } from './DOWorkspaceView';
+import { ScannedLetterViewerModal } from './ScannedLetterViewerModal';
 
 export type EntryStageKey = 'ministry' | 'dc' | 'uno' | 'ucf';
 
@@ -83,6 +106,7 @@ interface CategoryEntryViewProps {
     grain: GrainType;
     phase?: number;
     comment?: string;
+    scannedLetterId?: string;
   }) => ActionResult;
   onUpdateMinistry?: (
     id: string,
@@ -93,6 +117,7 @@ interface CategoryEntryViewProps {
       grain: GrainType;
       phase?: number;
       comment?: string;
+      scannedLetterId?: string;
     }
   ) => ActionResult;
   onDeleteMinistry: (id: string) => void;
@@ -103,6 +128,7 @@ interface CategoryEntryViewProps {
       dcMemo: string;
       dcMemoDate: string;
       allocationQty: number;
+      scannedLetterId?: string;
     },
     attachedProjects?: Array<{
       projectNo: string;
@@ -119,6 +145,7 @@ interface CategoryEntryViewProps {
       dcMemo: string;
       dcMemoDate: string;
       allocationQty: number;
+      scannedLetterId?: string;
     }
   ) => ActionResult;
   onDeleteDC: (id: string) => void;
@@ -138,6 +165,7 @@ interface CategoryEntryViewProps {
     sourceMemo: string;
     unoMemo: string;
     unoDate: string;
+    scannedLetterId?: string;
     rows: Array<{
       dealerName: string;
       unionName: string;
@@ -158,6 +186,7 @@ interface CategoryEntryViewProps {
       dealerName: string;
       unionName: string;
       allocationQty: number;
+      scannedLetterId?: string;
     }
   ) => ActionResult;
   onDeleteDealerSub: (id: string) => void;
@@ -166,6 +195,7 @@ interface CategoryEntryViewProps {
     sourceMemo: string;
     unoMemo: string;
     unoDate: string;
+    scannedLetterId?: string;
     rows: Array<{
       unionName: string;
       recipientName: string;
@@ -182,6 +212,7 @@ interface CategoryEntryViewProps {
       unionName: string;
       recipientName: string;
       allocationQty: number;
+      scannedLetterId?: string;
     }
   ) => ActionResult;
   onDeleteUNOSub: (id: string) => void;
@@ -381,6 +412,19 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
   });
   const [feedback, setFeedback] = useState<{ ok: boolean; text: string } | null>(null);
 
+  // Ultra-lightweight scanned original letters index & minimalist per-stage scan state
+  const { version: scannedLettersVersion } = useScannedLettersIndex();
+  const [viewingLetter, setViewingLetter] = useState<ScannedLetterRecord | null>(null);
+  const [pendingScans, setPendingScans] = useState<
+    Partial<Record<'officeMin' | 'ministry' | 'dc' | 'uno' | 'ucf', ScannedLetterPage[]>>
+  >({});
+  const [stageScanBusy, setStageScanBusy] = useState<
+    'officeMin' | 'ministry' | 'dc' | 'uno' | 'ucf' | null
+  >(null);
+  const stageScanInputRefs = useRef<
+    Partial<Record<'officeMin' | 'ministry' | 'dc' | 'uno' | 'ucf', HTMLInputElement | null>>
+  >({});
+
   // Office-level ("দপ্তরভিত্তিক") Ministry Entry state
   const [editingOfficeMinId, setEditingOfficeMinId] = useState<string | null>(null);
   const [offMinCat, setOffMinCat] = useState<AllocationCategory>(selectedCategory);
@@ -449,6 +493,21 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
   const [uploadedExcelName, setUploadedExcelName] = useState('');
   const excelInputRef = useRef<HTMLInputElement>(null);
   const [extraProjectDcMemo, setExtraProjectDcMemo] = useState('');
+
+  // AI DC Project Letter OCR state (for কাবিখা ও জি আর)
+  const [dcOcrOpen, setDcOcrOpen] = useState(false);
+  const [dcOcrPages, setDcOcrPages] = useState<
+    Array<{ id: string; name: string; dataUrl: string; base64: string; mimeType: string }>
+  >([]);
+  const [dcOcrPrecision, setDcOcrPrecision] = useState<'fast' | 'high'>('fast');
+  const [dcOcrAppendMode, setDcOcrAppendMode] = useState(false);
+  const [dcOcrAutoScan, setDcOcrAutoScan] = useState(true);
+  const [dcOcrPreparing, setDcOcrPreparing] = useState(false);
+  const [dcOcrRunning, setDcOcrRunning] = useState(false);
+  const [dcOcrError, setDcOcrError] = useState<string | null>(null);
+  const [dcOcrSummary, setDcOcrSummary] = useState<string | null>(null);
+  const dcOcrFileInputRef = useRef<HTMLInputElement>(null);
+  const dcOcrCamInputRef = useRef<HTMLInputElement>(null);
 
   // Step 3: Suballocation state
   const isDealerOrEpFlow =
@@ -1057,6 +1116,621 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
     });
   };
 
+  const makeLetterId = () => `ltr-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+
+  const persistSlotLetter = (
+    slot: 'officeMin' | 'ministry' | 'dc' | 'uno' | 'ucf',
+    stage: ScannedLetterStage,
+    category: string,
+    memoNo: string,
+    memoDate: string,
+    letterId: string | undefined
+  ) => {
+    const pages = pendingScans[slot];
+    if (!letterId || !pages?.length) return;
+    void saveScannedLetter({
+      id: letterId,
+      stage,
+      category,
+      memoNo,
+      memoDate,
+      pages,
+    });
+    setPendingScans((prev) => {
+      const next = { ...prev };
+      delete next[slot];
+      return next;
+    });
+  };
+
+  const scoreNameMatch = (query: string, candidate: string): number => {
+    const clean = (s: string) =>
+      bnToEnDigits(s || '')
+        .toLowerCase()
+        .replace(/[.,/#!$%^&*;:{}=\-_`~()'"।|]/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+    const q = clean(query);
+    const c = clean(candidate);
+    if (!q || !c) return 0;
+    if (q === c) return 100;
+    if (c.includes(q) || q.includes(c)) return 65;
+    const qTokens = q.split(' ').filter((t) => t.length >= 2);
+    const cTokens = new Set(c.split(' ').filter((t) => t.length >= 2));
+    let score = 0;
+    for (const t of qTokens) {
+      if (cTokens.has(t) || c.includes(t)) score += 18;
+    }
+    return score;
+  };
+
+  const renderLetterLink = (
+    stage: ScannedLetterStage,
+    category: string,
+    memoNo: string,
+    scannedLetterId?: string
+  ) => {
+    void scannedLettersVersion;
+    const letter = resolveScannedLetterForRecord({
+      scannedLetterId,
+      stage,
+      category,
+      memoNo,
+    });
+    if (!letter) return null;
+    return (
+      <button
+        type="button"
+        data-no-pager-drag="true"
+        onPointerDown={(e) => e.stopPropagation()}
+        onMouseDown={(e) => e.stopPropagation()}
+        onTouchStart={(e) => e.stopPropagation()}
+        onClick={(e) => {
+          e.stopPropagation();
+          setViewingLetter(letter);
+        }}
+        className="inline-flex items-center gap-1 rounded border border-indigo-200 bg-indigo-50/90 hover:bg-indigo-100 px-1.5 py-0.5 text-[10px] font-bold text-indigo-700 cursor-pointer shrink-0"
+        title="স্ক্যানকৃত মূল পত্র দেখুন"
+      >
+        <FileText className="h-3 w-3" />
+        <span>পত্র দেখুন</span>
+      </button>
+    );
+  };
+
+  const handleQuickStageScan = async (
+    slot: 'officeMin' | 'ministry' | 'dc' | 'uno' | 'ucf',
+    ocrStage: AllocationStageOcrType,
+    targetCat: AllocationCategory,
+    fileList: FileList | null
+  ) => {
+    if (!fileList || fileList.length === 0) return;
+    const files = Array.from(fileList).slice(0, 6);
+    setStageScanBusy(slot);
+    try {
+      const processed = await Promise.all(
+        files.map(async (f) => {
+          const [ocrPrep, archived] = await Promise.all([
+            prepareImageForOcr(f, true),
+            compressLetterPageForArchive(f),
+          ]);
+          return { ocrPrep, archived };
+        })
+      );
+
+      const ocrImages = processed
+        .map((x) => ({ base64: x.ocrPrep.base64, mimeType: x.ocrPrep.mimeType }))
+        .filter((x) => x.base64.trim().length > 0);
+      const archivedPages = processed
+        .map((x) => x.archived)
+        .filter((x) => x.dataUrl.trim().length > 0);
+
+      if (ocrImages.length === 0) {
+        setFeedback({ ok: false, text: 'ফাইল পড়া যায়নি।' });
+        return;
+      }
+
+      if (archivedPages.length > 0) {
+        setPendingScans((prev) => ({ ...prev, [slot]: archivedPages }));
+      }
+
+      let recipientsList: Array<{ name: string; unionName?: string; salesCenter?: string }> = [];
+      if (ocrStage === 'ucf') {
+        if (isSubKernel) {
+          recipientsList = db.millers.map((m) => ({
+            name: getMillerRecipientName(m, millerRoles[m.id] || m.recipientRole || 'mill'),
+            unionName: m.unionName || m.address,
+            salesCenter: m.millName,
+          }));
+        } else if (meta.flowType === 'dealer_food') {
+          recipientsList = db.foodDealers.map((d) => ({
+            name: d.dealerName,
+            unionName: d.unionName,
+            salesCenter: d.salesCenter,
+          }));
+        } else if (meta.flowType === 'dealer_oms') {
+          recipientsList = filteredOmsDealers.map((d) => ({
+            name: d.dealerName,
+            unionName: d.areaType === 'পৌরসভা' ? d.municipality : d.unionName,
+            salesCenter: d.salesCenter,
+          }));
+        } else if (meta.flowType === 'ep') {
+          recipientsList = db.fireServices.map((f) => ({
+            name: f.officeName,
+            unionName: f.divisionName,
+          }));
+        }
+      } else if (ocrStage === 'uno') {
+        if (meta.supportsProjects) {
+          recipientsList = enrichedPendingProjects.map((ep) => ({
+            name: `${ep.project.projectNo} ${ep.project.presidentName || ep.project.projectName}`,
+            unionName: ep.project.unionName,
+          }));
+        } else {
+          recipientsList = db.chairmen.map((ch) => ({
+            name: ch.chairmanName,
+            unionName: ch.unionName,
+          }));
+        }
+      }
+
+      const ocrRes = await runAiAllocationOcr({
+        images: ocrImages,
+        stage: ocrStage,
+        category: targetCat,
+        officePlaceHint: db.officer.officerPlace || '',
+        availableCategories: CATEGORIES.map((c) => c.category),
+        unionsList: db.officer.unions || [],
+        recipientsList,
+        precision: 'fast',
+      });
+
+      const validIso = /^\d{4}-\d{2}-\d{2}$/.test((ocrRes.memoDateIso || '').trim())
+        ? ocrRes.memoDateIso.trim()
+        : '';
+
+      if (slot === 'officeMin') {
+        const matchedCat = ocrRes.categoryHint
+          ? CATEGORIES.find(
+              (c) =>
+                c.category === ocrRes.categoryHint ||
+                scoreNameMatch(ocrRes.categoryHint, c.category) >= 60
+            )?.category
+          : undefined;
+        if (matchedCat && !editingOfficeMinId) {
+          setOffMinCat(matchedCat);
+          setOffMinGrain(CATEGORY_BY_NAME[matchedCat]?.defaultGrain || 'চাল');
+        }
+        if (ocrRes.memoNo) setOffMinMemo(ocrRes.memoNo.trim());
+        if (validIso) setOffMinDate(validIso);
+        if (ocrRes.allocationQtyMt > 0) setOffMinQty(round3(ocrRes.allocationQtyMt).toFixed(3));
+        if (GRAIN_OPTIONS.includes(ocrRes.grain as GrainType)) {
+          setOffMinGrain(ocrRes.grain as GrainType);
+        }
+        if (ocrRes.phase >= 1 && ocrRes.phase <= 4) {
+          setOffMinPhase(String(Math.round(ocrRes.phase)));
+        }
+        if (ocrRes.comment) setOffMinComment(ocrRes.comment.trim());
+      } else if (slot === 'ministry') {
+        if (ocrRes.memoNo) setMinMemo(ocrRes.memoNo.trim());
+        if (validIso) setMinDate(validIso);
+        if (ocrRes.allocationQtyMt > 0) setMinQty(round3(ocrRes.allocationQtyMt).toFixed(3));
+        if (GRAIN_OPTIONS.includes(ocrRes.grain as GrainType)) {
+          setMinGrain(ocrRes.grain as GrainType);
+        }
+        if (ocrRes.phase >= 1 && ocrRes.phase <= 4) {
+          setMinPhase(String(Math.round(ocrRes.phase)));
+        }
+        if (ocrRes.comment) setMinComment(ocrRes.comment.trim());
+      } else if (slot === 'dc') {
+        if (ocrRes.sourceMemoHint) {
+          const pool = editingDcId ? catMinistryList : availableMinistryMemos;
+          const matchedMin = pool.find(
+            (m) =>
+              memosLikelyMatch(m.memoNo, ocrRes.sourceMemoHint) ||
+              normMemoNo(ocrRes.sourceMemoHint).includes(normMemoNo(m.memoNo))
+          );
+          if (matchedMin) {
+            setDcMinMemo(matchedMin.memoNo);
+            setInspectedMinMemo(matchedMin.memoNo);
+          }
+        }
+        if (ocrRes.memoNo) setDcMemo(ocrRes.memoNo.trim());
+        if (validIso) setDcDate(validIso);
+        let nextQty = round3(Number(ocrRes.allocationQtyMt) || 0);
+        if (meta.supportsProjects && !editingDcId && (ocrRes.allocations || []).length > 0) {
+          const parsedProjects: ProjectDraft[] = ocrRes.allocations.map((a, idx) => ({
+            projectNo: (a.projectNo || '').trim() || toBnDigits(String(idx + 1)),
+            projectName: (a.projectName || '').trim(),
+            presidentName: (a.recipientName || '').trim(),
+            unionName: matchKnownUnionName(a.unionName || '', a.projectName || ''),
+            allocationQty:
+              a.allocationQtyMt > 0 ? round3(a.allocationQtyMt).toFixed(3) : '',
+          }));
+          setProjectDrafts(parsedProjects);
+          const projSum = round3(
+            parsedProjects.reduce((s, p) => s + parseNum(p.allocationQty), 0)
+          );
+          if (nextQty <= 0 && projSum > 0) nextQty = projSum;
+        }
+        if (nextQty > 0) setDcQty(nextQty.toFixed(3));
+      } else if (slot === 'ucf') {
+        if (ocrRes.sourceMemoHint) {
+          const pool = meta.requiresDC ? catDCList : catMinistryList;
+          const matchedSrc = pool.find((x) => {
+            const memo = 'dcMemo' in x ? x.dcMemo : x.memoNo;
+            return (
+              memosLikelyMatch(memo, ocrRes.sourceMemoHint) ||
+              normMemoNo(ocrRes.sourceMemoHint).includes(normMemoNo(memo))
+            );
+          });
+          if (matchedSrc) {
+            const memo = 'dcMemo' in matchedSrc ? matchedSrc.dcMemo : matchedSrc.memoNo;
+            setSubSourceMemo(memo);
+            setInspectedSubSourceMemo(memo);
+          }
+        }
+        if (ocrRes.memoNo) setSubUnoMemo(ocrRes.memoNo.trim());
+        if (validIso) setSubUnoDate(validIso);
+
+        const extractedRows = ocrRes.allocations || [];
+        if (extractedRows.length > 0) {
+          if (isSubKernel) {
+            setDealerBatchState((prev) => {
+              const next = { ...prev };
+              for (const row of extractedRows) {
+                let bestId = '';
+                let bestScore = 0;
+                for (const m of db.millers) {
+                  const name = getMillerRecipientName(m, millerRoles[m.id] || m.recipientRole || 'mill');
+                  const sc = Math.max(
+                    scoreNameMatch(row.recipientName, name),
+                    scoreNameMatch(row.recipientName, m.millName || '')
+                  );
+                  if (sc > bestScore) {
+                    bestScore = sc;
+                    bestId = m.id;
+                  }
+                }
+                if (bestId && bestScore >= 25 && row.allocationQtyMt > 0) {
+                  next[bestId] = {
+                    ...(next[bestId] || { cards: 0, unused: 0 }),
+                    selected: true,
+                    qty: round3(row.allocationQtyMt).toFixed(3),
+                  };
+                }
+              }
+              return next;
+            });
+          } else if (meta.flowType === 'dealer_food') {
+            setDealerBatchState((prev) => {
+              const next = { ...prev };
+              for (const row of extractedRows) {
+                let bestId = '';
+                let bestScore = 0;
+                for (const d of db.foodDealers) {
+                  const sc =
+                    scoreNameMatch(row.recipientName, d.dealerName) +
+                    (scoreNameMatch(row.unionName, d.unionName) >= 40 ? 20 : 0);
+                  if (sc > bestScore) {
+                    bestScore = sc;
+                    bestId = d.id;
+                  }
+                }
+                if (bestId && bestScore >= 25) {
+                  const cur = next[bestId] || { selected: false, cards: 0, unused: 0, qty: '0.000' };
+                  const cards = row.cardCount > 0 ? Math.round(row.cardCount) : cur.cards;
+                  const qtyVal =
+                    row.allocationQtyMt > 0
+                      ? round3(row.allocationQtyMt)
+                      : cards > 0
+                        ? round3(Math.max(0, cards - cur.unused) * 0.03)
+                        : parseNum(cur.qty);
+                  next[bestId] = {
+                    ...cur,
+                    selected: qtyVal > 0 || cards > 0,
+                    cards,
+                    qty: qtyVal.toFixed(3),
+                  };
+                }
+              }
+              return next;
+            });
+          } else if (meta.flowType === 'dealer_oms') {
+            setDealerBatchState((prev) => {
+              const next = { ...prev };
+              for (const row of extractedRows) {
+                let bestKey = '';
+                let bestScore = 0;
+                for (const d of filteredOmsDealers) {
+                  const area = d.areaType === 'পৌরসভা' ? d.municipality : d.unionName;
+                  const sc =
+                    scoreNameMatch(row.recipientName, d.dealerName) +
+                    scoreNameMatch(row.salesCenter, d.salesCenter) * 0.4 +
+                    (scoreNameMatch(row.unionName, area) >= 40 ? 15 : 0);
+                  if (sc > bestScore) {
+                    bestScore = sc;
+                    bestKey = d.key;
+                  }
+                }
+                if (bestKey && bestScore >= 25) {
+                  const cur = next[bestKey] || { selected: false, cards: 0, unused: 0, qty: '0.000' };
+                  const cards = row.cardCount > 0 ? Math.round(row.cardCount) : cur.cards;
+                  const qtyVal =
+                    row.allocationQtyMt > 0 ? round3(row.allocationQtyMt) : parseNum(cur.qty);
+                  next[bestKey] = {
+                    ...cur,
+                    selected: qtyVal > 0,
+                    cards,
+                    qty: qtyVal.toFixed(3),
+                  };
+                }
+              }
+              return next;
+            });
+          } else if (meta.flowType === 'ep') {
+            setDealerBatchState((prev) => {
+              const next = { ...prev };
+              for (const row of extractedRows) {
+                let bestId = '';
+                let bestScore = 0;
+                for (const f of db.fireServices) {
+                  const sc = scoreNameMatch(row.recipientName, f.officeName);
+                  if (sc > bestScore) {
+                    bestScore = sc;
+                    bestId = f.id;
+                  }
+                }
+                if (bestId && bestScore >= 25 && row.allocationQtyMt > 0) {
+                  next[bestId] = {
+                    ...(next[bestId] || { cards: 0, unused: 0 }),
+                    selected: true,
+                    qty: round3(row.allocationQtyMt).toFixed(3),
+                  };
+                }
+              }
+              return next;
+            });
+          }
+        }
+      } else if (slot === 'uno') {
+        if (ocrRes.sourceMemoHint) {
+          const pool = meta.requiresDC ? catDCList : catMinistryList;
+          const matchedSrc = pool.find((x) => {
+            const memo = 'dcMemo' in x ? x.dcMemo : x.memoNo;
+            return (
+              memosLikelyMatch(memo, ocrRes.sourceMemoHint) ||
+              normMemoNo(ocrRes.sourceMemoHint).includes(normMemoNo(memo))
+            );
+          });
+          if (matchedSrc) {
+            const memo = 'dcMemo' in matchedSrc ? matchedSrc.dcMemo : matchedSrc.memoNo;
+            setSubSourceMemo(memo);
+            setInspectedSubSourceMemo(memo);
+          }
+        }
+        if (ocrRes.memoNo) setSubUnoMemo(ocrRes.memoNo.trim());
+        if (validIso) setSubUnoDate(validIso);
+
+        const extractedRows = ocrRes.allocations || [];
+        if (extractedRows.length > 0) {
+          if (meta.supportsProjects) {
+            setUnoBatchQty((prev) => {
+              const next = { ...prev };
+              for (const row of extractedRows) {
+                let bestId = '';
+                let bestScore = 0;
+                for (const ep of enrichedPendingProjects) {
+                  const p = ep.project;
+                  const noMatch =
+                    row.projectNo &&
+                    normMemoNo(row.projectNo) === normMemoNo(p.projectNo)
+                      ? 80
+                      : 0;
+                  const sc =
+                    noMatch +
+                    scoreNameMatch(row.projectName, p.projectName) +
+                    scoreNameMatch(row.recipientName, p.presidentName) * 0.6 +
+                    (scoreNameMatch(row.unionName, p.unionName) >= 40 ? 20 : 0);
+                  if (sc > bestScore) {
+                    bestScore = sc;
+                    bestId = p.id;
+                  }
+                }
+                const matchedEp = enrichedPendingProjects.find((x) => x.project.id === bestId);
+                if (matchedEp && bestScore >= 30) {
+                  const qtyVal =
+                    row.allocationQtyMt > 0 ? round3(row.allocationQtyMt) : matchedEp.pendingQty;
+                  next[matchedEp.project.id] = {
+                    selected: true,
+                    qty: qtyVal.toFixed(3),
+                    presidentName:
+                      row.recipientName.trim() || matchedEp.project.presidentName || '',
+                  };
+                }
+              }
+              return next;
+            });
+          } else if (activeSubTab === 'manual') {
+            setUnoManualRows(
+              extractedRows.map((row, idx) => ({
+                id: `um-${Date.now()}-${idx}`,
+                unionName: matchKnownUnionName(row.unionName || '', row.recipientName || ''),
+                recipientName: (row.recipientName || '').trim(),
+                projectNo: (row.projectNo || '').trim(),
+                projectName: (row.projectName || '').trim(),
+                qty: row.allocationQtyMt > 0 ? round3(row.allocationQtyMt).toFixed(3) : '',
+              }))
+            );
+          } else {
+            let matchedChairmenCount = 0;
+            const updates: Record<string, { selected: boolean; qty: string }> = {};
+            for (const row of extractedRows) {
+              let bestId = '';
+              let bestScore = 0;
+              for (const ch of db.chairmen) {
+                const sc = Math.max(
+                  scoreNameMatch(row.unionName, ch.unionName),
+                  scoreNameMatch(row.recipientName, ch.chairmanName)
+                );
+                if (sc > bestScore) {
+                  bestScore = sc;
+                  bestId = ch.id;
+                }
+              }
+              if (bestId && bestScore >= 35 && row.allocationQtyMt > 0) {
+                matchedChairmenCount += 1;
+                updates[bestId] = {
+                  selected: true,
+                  qty: round3(row.allocationQtyMt).toFixed(3),
+                };
+              }
+            }
+            if (matchedChairmenCount > 0) {
+              setUnoBatchQty((prev) => ({ ...prev, ...updates }));
+            } else {
+              setUnoManualRows(
+                extractedRows.map((row, idx) => ({
+                  id: `um-${Date.now()}-${idx}`,
+                  unionName: matchKnownUnionName(row.unionName || '', row.recipientName || ''),
+                  recipientName: (row.recipientName || '').trim(),
+                  projectNo: (row.projectNo || '').trim(),
+                  projectName: (row.projectName || '').trim(),
+                  qty: row.allocationQtyMt > 0 ? round3(row.allocationQtyMt).toFixed(3) : '',
+                }))
+              );
+              scrollToSubTab('manual');
+            }
+          }
+        }
+      }
+
+      setFeedback({
+        ok: true,
+        text: 'পত্রের তথ্য বসানো হয়েছে। যাচাই করে সংরক্ষণ করুন।',
+      });
+    } catch (err) {
+      setFeedback({
+        ok: false,
+        text: err instanceof Error ? err.message : 'পত্র স্ক্যান করা যায়নি।',
+      });
+    } finally {
+      setStageScanBusy(null);
+    }
+  };
+
+  const renderCompactScanButton = (
+    slot: 'officeMin' | 'ministry' | 'dc' | 'uno' | 'ucf',
+    ocrStage: AllocationStageOcrType,
+    targetCat: AllocationCategory
+  ) => {
+    const busy = stageScanBusy === slot;
+    const attached = pendingScans[slot];
+    const totalKb = attached
+      ? Math.max(1, Math.round(attached.reduce((s, p) => s + (p.bytes || 0), 0) / 1024))
+      : 0;
+    return (
+      <div className="inline-flex items-center gap-1.5 shrink-0">
+        <input
+          ref={(el) => {
+            stageScanInputRefs.current[slot] = el;
+          }}
+          type="file"
+          accept="image/*,application/pdf"
+          multiple
+          onChange={(e) => {
+            void handleQuickStageScan(slot, ocrStage, targetCat, e.target.files);
+            e.target.value = '';
+          }}
+          className="hidden"
+        />
+        {attached && attached.length > 0 && (
+          <span
+            data-no-pager-drag="true"
+            className="inline-flex items-center gap-1 rounded-lg border border-indigo-200 bg-indigo-50 px-1.5 py-1 text-[10px] font-bold text-indigo-800"
+          >
+            <button
+              type="button"
+              data-no-pager-drag="true"
+              onPointerDown={(e) => e.stopPropagation()}
+              onMouseDown={(e) => e.stopPropagation()}
+              onTouchStart={(e) => e.stopPropagation()}
+              onClick={(e) => {
+                e.stopPropagation();
+                setViewingLetter({
+                  id: `preview-${slot}`,
+                  stage: ocrStage,
+                  category: targetCat,
+                  memoNo:
+                    slot === 'officeMin'
+                      ? offMinMemo || 'প্রিভিউ'
+                      : slot === 'ministry'
+                        ? minMemo || 'প্রিভিউ'
+                        : slot === 'dc'
+                          ? dcMemo || 'প্রিভিউ'
+                          : subUnoMemo || 'প্রিভিউ',
+                  memoDate:
+                    slot === 'officeMin'
+                      ? offMinDate
+                      : slot === 'ministry'
+                        ? minDate
+                        : slot === 'dc'
+                          ? dcDate
+                          : subUnoDate,
+                  pages: attached,
+                  totalBytes: attached.reduce((s, p) => s + (p.bytes || 0), 0),
+                  createdAt: new Date().toISOString(),
+                });
+              }}
+              className="inline-flex items-center gap-0.5 hover:underline cursor-pointer"
+              title="স্ক্যানকৃত পত্র দেখুন"
+            >
+              <FileText className="h-3 w-3" />
+              <span>{toBnDigits(totalKb)} KB</span>
+            </button>
+            <button
+              type="button"
+              data-no-pager-drag="true"
+              onPointerDown={(e) => e.stopPropagation()}
+              onMouseDown={(e) => e.stopPropagation()}
+              onClick={(e) => {
+                e.stopPropagation();
+                setPendingScans((prev) => {
+                  const next = { ...prev };
+                  delete next[slot];
+                  return next;
+                });
+              }}
+              aria-label="সংযুক্ত পত্র বাদ দিন"
+              className="text-indigo-500 hover:text-rose-600 cursor-pointer"
+            >
+              <X className="h-3 w-3" />
+            </button>
+          </span>
+        )}
+        <button
+          type="button"
+          data-no-pager-drag="true"
+          disabled={stageScanBusy !== null}
+          onPointerDown={(e) => e.stopPropagation()}
+          onMouseDown={(e) => e.stopPropagation()}
+          onClick={(e) => {
+            e.stopPropagation();
+            stageScanInputRefs.current[slot]?.click();
+          }}
+          className="inline-flex items-center gap-1 rounded-lg border border-indigo-300 bg-indigo-50 hover:bg-indigo-100 disabled:opacity-50 px-2.5 py-1 text-[11px] font-bold text-indigo-800 cursor-pointer shrink-0"
+        >
+          {busy ? (
+            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+          ) : (
+            <ScanText className="h-3.5 w-3.5" />
+          )}
+          <span>{busy ? 'স্ক্যান হচ্ছে...' : 'স্ক্যান'}</span>
+        </button>
+      </div>
+    );
+  };
+
   const resetMinistryForm = () => {
     setEditingMinId(null);
     setMinMemo('');
@@ -1069,6 +1743,7 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
 
   const handleSaveMinistry = (e: React.FormEvent) => {
     e.preventDefault();
+    const attachedLetterId = pendingScans.ministry?.length ? makeLetterId() : undefined;
     if (editingMinId && onUpdateMinistry) {
       const res = onUpdateMinistry(editingMinId, {
         memoNo: minMemo,
@@ -1077,9 +1752,11 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
         grain: minGrain,
         phase: meta.hasPhase ? parseNum(minPhase) || 1 : undefined,
         comment: minComment.trim() || undefined,
+        ...(attachedLetterId ? { scannedLetterId: attachedLetterId } : {}),
       });
       showResult(res);
       if (res.ok) {
+        persistSlotLetter('ministry', 'ministry', selectedCategory, minMemo, minDate, attachedLetterId);
         resetMinistryForm();
       }
       return;
@@ -1093,9 +1770,11 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
       grain: minGrain,
       phase: meta.hasPhase ? parseNum(minPhase) || 1 : undefined,
       comment: minComment.trim() || undefined,
+      ...(attachedLetterId ? { scannedLetterId: attachedLetterId } : {}),
     });
     showResult(res);
     if (res.ok) {
+      persistSlotLetter('ministry', 'ministry', selectedCategory, minMemo, minDate, attachedLetterId);
       const savedMemo = minMemo.trim();
       setDcMinMemo(savedMemo);
       setInspectedMinMemo(savedMemo);
@@ -1279,6 +1958,173 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
     setFeedback({ ok: true, text: `${toBnDigits(parsed.length)}টি প্রকল্প যুক্ত হয়েছে।` });
   };
 
+  const matchKnownUnionName = useCallback(
+    (rawUnion: string, fallbackText = ''): string => {
+      const known = db.officer.unions || [];
+      const clean = String(rawUnion || '').trim();
+      const searchSpace = `${clean} ${fallbackText}`.toLowerCase();
+      if (clean) {
+        const exact = known.find((u) => u.trim().toLowerCase() === clean.toLowerCase());
+        if (exact) return exact;
+      }
+      for (const u of known) {
+        const core = u
+          .replace(/ইউনিয়ন|ইউনিয়ন|পৌরসভা/g, '')
+          .trim()
+          .toLowerCase();
+        if (core && searchSpace.includes(core)) {
+          return u;
+        }
+      }
+      return clean || known[0] || '';
+    },
+    [db.officer.unions]
+  );
+
+  const executeDcProjectOcr = async (
+    pagesToScan: Array<{ id: string; name: string; dataUrl: string; base64: string; mimeType: string }>
+  ) => {
+    if (pagesToScan.length === 0) {
+      setDcOcrError('ডিসি বরাদ্দপত্রের অন্তত একটি ছবি বা PDF যুক্ত করুন।');
+      return;
+    }
+    setDcOcrError(null);
+    setDcOcrSummary(null);
+    setDcOcrRunning(true);
+    try {
+      const res = await runAiDcProjectOcr({
+        images: pagesToScan.map((p) => ({ base64: p.base64, mimeType: p.mimeType })),
+        category: selectedCategory,
+        unionsList: db.officer.unions || [],
+        precision: dcOcrPrecision,
+      });
+
+      const scannedProjects: ProjectDraft[] = (res.projects || [])
+        .filter((p) => (p.projectName || '').trim() || (p.projectNo || '').trim())
+        .map((p, idx) => {
+          const qtyVal = round3(Number(p.allocationQtyMt) || 0);
+          return {
+            projectNo: (p.projectNo || '').trim() || toBnDigits(String(idx + 1)),
+            projectName: (p.projectName || '').trim(),
+            presidentName: (p.presidentName || '').trim(),
+            unionName: matchKnownUnionName(p.unionName || '', p.projectName || ''),
+            allocationQty: qtyVal > 0 ? qtyVal.toFixed(3) : '',
+          };
+        });
+
+      if (scannedProjects.length === 0) {
+        const noProjMsg =
+          'পত্র থেকে কোনো প্রকল্পের তালিকা পাওয়া যায়নি। দয়া করে আরও পরিষ্কার ও সোজা ছবি তুলে আবার চেষ্টা করুন।';
+        setDcOcrError(noProjMsg);
+        setFeedback({ ok: false, text: noProjMsg });
+        return;
+      }
+
+      const nextList = dcOcrAppendMode
+        ? [...projectDrafts, ...scannedProjects]
+        : scannedProjects;
+      setProjectDrafts(nextList);
+
+      if (res.dcMemo && (!dcMemo.trim() || !dcOcrAppendMode)) {
+        setDcMemo(res.dcMemo.trim());
+      }
+      if (res.dcMemoDateIso && /^\d{4}-\d{2}-\d{2}$/.test(res.dcMemoDateIso.trim())) {
+        setDcDate(res.dcMemoDateIso.trim());
+      }
+      if (!dcMinMemo && res.ministryMemoHint) {
+        const hint = res.ministryMemoHint.trim();
+        const pool = editingDcId ? catMinistryList : availableMinistryMemos;
+        const matchedMin = pool.find(
+          (m) =>
+            memosLikelyMatch(m.memoNo, hint) ||
+            normMemoNo(hint).includes(normMemoNo(m.memoNo))
+        );
+        if (matchedMin) {
+          setDcMinMemo(matchedMin.memoNo);
+          setInspectedMinMemo(matchedMin.memoNo);
+        }
+      }
+
+      const sumQty = round3(nextList.reduce((s, p) => s + parseNum(p.allocationQty), 0));
+      const finalDcQty = sumQty > 0 ? sumQty : round3(Number(res.totalAllocationMt) || 0);
+      if (finalDcQty > 0) {
+        setDcQty(finalDcQty.toFixed(3));
+      }
+
+      setDcOcrSummary(
+        `AI স্ক্যান সম্পন্ন! ${toBnDigits(scannedProjects.length)}টি প্রকল্প (${formatBnQty(sumQty)} মে.টন)${
+          res.dcMemo ? ` · ডিসি স্মারক: ${toBnDigits(res.dcMemo)}` : ''
+        } লোড হয়েছে। নিচে যাচাই করে "${dcStageLabel} বরাদ্দ সংরক্ষণ করুন" চাপুন।`
+      );
+      setFeedback({
+        ok: true,
+        text: `AI পত্র স্ক্যান থেকে ${toBnDigits(scannedProjects.length)}টি প্রকল্প (${formatBnQty(sumQty)} মে.টন) যুক্ত হয়েছে।`,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'ডিসি পত্র স্ক্যান করা যায়নি।';
+      setDcOcrError(msg);
+      setFeedback({ ok: false, text: msg });
+    } finally {
+      setDcOcrRunning(false);
+    }
+  };
+
+  const handleDcOcrFilesSelected = async (fileList: FileList | null) => {
+    if (!fileList || fileList.length === 0) return;
+    setDcOcrError(null);
+    setDcOcrSummary(null);
+    setDcOcrPreparing(true);
+    const files = Array.from(fileList).slice(0, 8);
+    try {
+      const prepared = await Promise.all(
+        files.map(async (f, idx) => {
+          const [opt, archived] = await Promise.all([
+            prepareImageForOcr(f, true),
+            compressLetterPageForArchive(f),
+          ]);
+          return {
+            id: `dc-ocr-${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 6)}`,
+            name: f.name || `পাতা-${idx + 1}`,
+            dataUrl: opt.dataUrl,
+            base64: opt.base64,
+            mimeType: opt.mimeType,
+            archived,
+          };
+        })
+      );
+      const validPrepared = prepared.filter((p) => p.base64.trim().length > 0);
+      if (validPrepared.length === 0) {
+        setDcOcrError('আপলোড করা ফাইলটি পড়া যায়নি। অনুগ্রহ করে ছবি (JPG/PNG) বা PDF দিন।');
+        return;
+      }
+      const archivedPages = validPrepared
+        .map((p) => p.archived)
+        .filter((a) => a.dataUrl.trim().length > 0);
+      if (archivedPages.length > 0) {
+        setPendingScans((prev) => ({
+          ...prev,
+          dc: [...(prev.dc || []), ...archivedPages].slice(0, 8),
+        }));
+      }
+      const nextPages = [...dcOcrPages, ...validPrepared].slice(0, 8);
+      setDcOcrPages(nextPages);
+      setDcOcrPreparing(false);
+      if (dcOcrAutoScan && !dcOcrRunning) {
+        await executeDcProjectOcr(nextPages);
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'ছবি লোড করা যায়নি।';
+      setDcOcrError(msg);
+      setFeedback({ ok: false, text: msg });
+    } finally {
+      setDcOcrPreparing(false);
+    }
+  };
+
+  const handleRunDcProjectOcr = async () => {
+    await executeDcProjectOcr(dcOcrPages);
+  };
+
   const resetDCForm = () => {
     setEditingDcId(null);
     setDcMemo('');
@@ -1286,19 +2132,24 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
     setDcQty('');
     setProjectDrafts([]);
     setUploadedExcelName('');
+    setDcOcrSummary(null);
+    setDcOcrError(null);
   };
 
   const handleSaveDC = (e: React.FormEvent) => {
     e.preventDefault();
+    const attachedLetterId = pendingScans.dc?.length ? makeLetterId() : undefined;
     if (editingDcId && onUpdateDC) {
       const res = onUpdateDC(editingDcId, {
         ministryMemo: dcMinMemo,
         dcMemo,
         dcMemoDate: dcDate,
         allocationQty: parseNum(dcQty),
+        ...(attachedLetterId ? { scannedLetterId: attachedLetterId } : {}),
       });
       showResult(res);
       if (res.ok) {
+        persistSlotLetter('dc', 'dc', selectedCategory, dcMemo, dcDate, attachedLetterId);
         resetDCForm();
       }
       return;
@@ -1321,11 +2172,13 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
         dcMemo,
         dcMemoDate: dcDate,
         allocationQty: parseNum(dcQty),
+        ...(attachedLetterId ? { scannedLetterId: attachedLetterId } : {}),
       },
       attached
     );
     showResult(res);
     if (res.ok) {
+      persistSlotLetter('dc', 'dc', selectedCategory, dcMemo, dcDate, attachedLetterId);
       const savedDc = dcMemo.trim();
       setSubSourceMemo(savedDc);
       setInspectedSubSourceMemo(savedDc);
@@ -1723,6 +2576,8 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
 
   const handleSaveDealerOrEpBatch = (e: React.FormEvent) => {
     e.preventDefault();
+    const attachedLetterId = pendingScans.ucf?.length ? makeLetterId() : undefined;
+    const effectiveMemo = subUnoMemo.trim() || subSourceMemo;
     if (isSubKernel) {
       const rows = db.millers
         .filter((m) => dealerBatchState[m.id]?.selected && parseNum(dealerBatchState[m.id].qty) > 0)
@@ -1749,10 +2604,14 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
         sourceMemo: subSourceMemo,
         unoMemo: subUnoMemo,
         unoDate: subUnoDate,
+        ...(attachedLetterId ? { scannedLetterId: attachedLetterId } : {}),
         rows,
       });
       showResult(res);
-      if (res.ok) advanceSubSourceIfExhausted(dealerRequestTotal);
+      if (res.ok) {
+        persistSlotLetter('ucf', 'ucf', selectedCategory, effectiveMemo, subUnoDate, attachedLetterId);
+        advanceSubSourceIfExhausted(dealerRequestTotal);
+      }
       return;
     }
     if (meta.flowType === 'dealer_food') {
@@ -1777,10 +2636,14 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
         sourceMemo: subSourceMemo,
         unoMemo: subUnoMemo,
         unoDate: subUnoDate,
+        ...(attachedLetterId ? { scannedLetterId: attachedLetterId } : {}),
         rows,
       });
       showResult(res);
-      if (res.ok) advanceSubSourceIfExhausted(dealerRequestTotal);
+      if (res.ok) {
+        persistSlotLetter('ucf', 'ucf', selectedCategory, effectiveMemo, subUnoDate, attachedLetterId);
+        advanceSubSourceIfExhausted(dealerRequestTotal);
+      }
       return;
     }
 
@@ -1813,10 +2676,14 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
         sourceMemo: subSourceMemo,
         unoMemo: subUnoMemo,
         unoDate: subUnoDate,
+        ...(attachedLetterId ? { scannedLetterId: attachedLetterId } : {}),
         rows,
       });
       showResult(res);
-      if (res.ok) advanceSubSourceIfExhausted(dealerRequestTotal);
+      if (res.ok) {
+        persistSlotLetter('ucf', 'ucf', selectedCategory, effectiveMemo, subUnoDate, attachedLetterId);
+        advanceSubSourceIfExhausted(dealerRequestTotal);
+      }
       return;
     }
 
@@ -1845,10 +2712,14 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
         sourceMemo: subSourceMemo,
         unoMemo: subUnoMemo,
         unoDate: subUnoDate,
+        ...(attachedLetterId ? { scannedLetterId: attachedLetterId } : {}),
         rows,
       });
       showResult(res);
-      if (res.ok) advanceSubSourceIfExhausted(dealerRequestTotal);
+      if (res.ok) {
+        persistSlotLetter('ucf', 'ucf', selectedCategory, effectiveMemo, subUnoDate, attachedLetterId);
+        advanceSubSourceIfExhausted(dealerRequestTotal);
+      }
     }
   };
 
@@ -1858,11 +2729,13 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
       setFeedback({ ok: false, text: `${ch.chairmanName} এর বরাদ্দের পরিমাণ (মে.টন) লিখুন।` });
       return;
     }
+    const attachedLetterId = pendingScans.uno?.length ? makeLetterId() : undefined;
     const res = onSaveUNOBatch({
       category: selectedCategory,
       sourceMemo: subSourceMemo,
       unoMemo: subUnoMemo,
       unoDate: subUnoDate,
+      ...(attachedLetterId ? { scannedLetterId: attachedLetterId } : {}),
       rows: [
         {
           unionName: ch.unionName,
@@ -1873,6 +2746,7 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
     });
     showResult(res);
     if (res.ok) {
+      persistSlotLetter('uno', 'uno', selectedCategory, subUnoMemo, subUnoDate, attachedLetterId);
       setUnoBatchQty((prev) => ({
         ...prev,
         [ch.id]: { selected: false, qty: '' },
@@ -1883,6 +2757,7 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
 
   const handleSaveChairmanBatch = (e: React.FormEvent) => {
     e.preventDefault();
+    const attachedLetterId = pendingScans.uno?.length ? makeLetterId() : undefined;
     const checkedWithQty = db.chairmen.filter(
       (ch) => unoBatchQty[ch.id]?.selected && parseNum(unoBatchQty[ch.id].qty) > 0
     );
@@ -1896,10 +2771,12 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
       sourceMemo: subSourceMemo,
       unoMemo: subUnoMemo,
       unoDate: subUnoDate,
+      ...(attachedLetterId ? { scannedLetterId: attachedLetterId } : {}),
       rows,
     });
     showResult(res);
     if (res.ok) {
+      persistSlotLetter('uno', 'uno', selectedCategory, subUnoMemo, subUnoDate, attachedLetterId);
       const savedTotal = round3(rows.reduce((s, r) => s + r.allocationQty, 0));
       setUnoBatchQty((prev) => {
         const next = { ...prev };
@@ -1922,6 +2799,7 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
       });
       return;
     }
+    const attachedLetterId = pendingScans.uno?.length ? makeLetterId() : undefined;
     const rows = validManual.map((r) => ({
       unionName: r.unionName.trim() || db.officer.unions[0] || '',
       recipientName: r.recipientName.trim(),
@@ -1934,10 +2812,12 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
       sourceMemo: subSourceMemo,
       unoMemo: subUnoMemo,
       unoDate: subUnoDate,
+      ...(attachedLetterId ? { scannedLetterId: attachedLetterId } : {}),
       rows,
     });
     showResult(res);
     if (res.ok) {
+      persistSlotLetter('uno', 'uno', selectedCategory, subUnoMemo, subUnoDate, attachedLetterId);
       const savedTotal = round3(rows.reduce((s, r) => s + r.allocationQty, 0));
       setUnoManualRows([
         {
@@ -1966,11 +2846,13 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
       setFeedback({ ok: false, text: 'বরাদ্দের পরিমাণ ০-এর বেশি হতে হবে।' });
       return;
     }
+    const attachedLetterId = pendingScans.uno?.length ? makeLetterId() : undefined;
     const res = onSaveUNOBatch({
       category: p.category,
       sourceMemo: p.dcMemo,
       unoMemo: subUnoMemo,
       unoDate: subUnoDate,
+      ...(attachedLetterId ? { scannedLetterId: attachedLetterId } : {}),
       rows: [
         {
           unionName: p.unionName,
@@ -1983,6 +2865,7 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
     });
     showResult(res);
     if (res.ok) {
+      persistSlotLetter('uno', 'uno', p.category, subUnoMemo, subUnoDate, attachedLetterId);
       setExpandedPendingProjId(null);
       setUnoBatchQty((prev) => ({
         ...prev,
@@ -2007,6 +2890,7 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
       setFeedback({ ok: false, text: 'সেভ করতে কমপক্ষে ১টি প্রকল্প নির্বাচন করুন।' });
       return;
     }
+    const attachedLetterId = pendingScans.uno?.length ? makeLetterId() : undefined;
     // Group by category + dcMemo when in all-year mode
     const groups = new Map<string, EnrichedPendingProject[]>();
     for (const ep of selectedItems) {
@@ -2017,8 +2901,10 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
     }
     let savedTotal = 0;
     let lastRes: ActionResult = { ok: true, message: 'সংরক্ষিত হয়েছে।' };
+    let firstSavedCategory: AllocationCategory = selectedCategory;
     for (const groupItems of groups.values()) {
       const first = groupItems[0].project;
+      firstSavedCategory = first.category;
       const rows = groupItems.map((ep) => {
         const p = ep.project;
         const assignedPresident = (unoBatchQty[p.id]?.presidentName ?? p.presidentName ?? '').trim();
@@ -2035,6 +2921,7 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
         sourceMemo: first.dcMemo,
         unoMemo: subUnoMemo,
         unoDate: subUnoDate,
+        ...(attachedLetterId ? { scannedLetterId: attachedLetterId } : {}),
         rows,
       });
       lastRes = res;
@@ -2043,6 +2930,7 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
     }
     showResult(lastRes);
     if (lastRes.ok) {
+      persistSlotLetter('uno', 'uno', firstSavedCategory, subUnoMemo, subUnoDate, attachedLetterId);
       setExpandedPendingProjId(null);
       advanceSubSourceIfExhausted(savedTotal);
     }
@@ -2179,6 +3067,7 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
   const handleSaveOfficeMinistry = (e: React.FormEvent) => {
     e.preventDefault();
     const cMeta = CATEGORY_BY_NAME[offMinCat];
+    const attachedLetterId = pendingScans.officeMin?.length ? makeLetterId() : undefined;
     if (editingOfficeMinId && onUpdateMinistry) {
       const res = onUpdateMinistry(editingOfficeMinId, {
         memoNo: offMinMemo,
@@ -2187,9 +3076,11 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
         grain: offMinGrain,
         phase: cMeta.hasPhase ? parseNum(offMinPhase) || 1 : undefined,
         comment: offMinComment.trim() || undefined,
+        ...(attachedLetterId ? { scannedLetterId: attachedLetterId } : {}),
       });
       showResult(res);
       if (res.ok) {
+        persistSlotLetter('officeMin', 'ministry', offMinCat, offMinMemo, offMinDate, attachedLetterId);
         resetOfficeMinForm();
       }
       return;
@@ -2203,9 +3094,11 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
       grain: offMinGrain,
       phase: cMeta.hasPhase ? parseNum(offMinPhase) || 1 : undefined,
       comment: offMinComment.trim() || undefined,
+      ...(attachedLetterId ? { scannedLetterId: attachedLetterId } : {}),
     });
     showResult(res);
     if (res.ok) {
+      persistSlotLetter('officeMin', 'ministry', offMinCat, offMinMemo, offMinDate, attachedLetterId);
       setOffMinMemo('');
       setOffMinQty('');
       setOffMinComment('');
@@ -2520,16 +3413,19 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
                         : 'মন্ত্রণালয়ের নতুন বরাদ্দ এন্ট্রি (যেকোনো খাত)'}
                     </span>
                   </div>
-                  {editingOfficeMinId && (
-                    <button
-                      type="button"
-                      onClick={resetOfficeMinForm}
-                      className="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-2.5 py-1 text-xs font-bold text-slate-600 hover:bg-slate-50 cursor-pointer"
-                    >
-                      <X className="h-3.5 w-3.5" />
-                      <span>বাতিল</span>
-                    </button>
-                  )}
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    {renderCompactScanButton('officeMin', 'ministry', offMinCat)}
+                    {editingOfficeMinId && (
+                      <button
+                        type="button"
+                        onClick={resetOfficeMinForm}
+                        className="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-2.5 py-1 text-xs font-bold text-slate-600 hover:bg-slate-50 cursor-pointer"
+                      >
+                        <X className="h-3.5 w-3.5" />
+                        <span>বাতিল</span>
+                      </button>
+                    )}
+                  </div>
                 </div>
                 <div className="space-y-2.5 text-xs">
                   <div>
@@ -2679,7 +3575,10 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
                             >
                               <td className="py-2 px-3">
                                 <div className="font-bold text-[#E2136E]">{m.category}</div>
-                                <div className="font-semibold text-slate-900">{toBnDigits(m.memoNo)}</div>
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  <span className="font-semibold text-slate-900">{toBnDigits(m.memoNo)}</span>
+                                  {renderLetterLink('ministry', m.category, m.memoNo, m.scannedLetterId)}
+                                </div>
                                 <div className="text-[11px] text-slate-500">{formatBnDate(m.memoDate)}</div>
                               </td>
                               <td className="py-2 px-3 text-center">
@@ -2863,8 +3762,11 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
                               <tr key={d.id} className="hover:bg-slate-50">
                                 <td className="py-2 px-3">
                                   <div className="font-bold text-slate-900">{d.category}</div>
-                                  <div className="text-[11px] text-slate-700">
-                                    ডিসি: {toBnDigits(d.dcMemo)} ({formatBnDate(d.dcMemoDate)})
+                                  <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-slate-700">
+                                    <span>
+                                      ডিসি: {toBnDigits(d.dcMemo)} ({formatBnDate(d.dcMemoDate)})
+                                    </span>
+                                    {renderLetterLink('dc', d.category, d.dcMemo, d.scannedLetterId)}
                                   </div>
                                   <div className="text-[11px] text-slate-500">
                                     মন্ত্রণালয়: {toBnDigits(d.ministryMemo)}
@@ -3007,8 +3909,11 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
                           <tr key={u.id} className="hover:bg-slate-50">
                             <td className="py-2 px-3">
                               <div className="font-bold text-[#E2136E]">{u.category}</div>
-                              <div className="text-[11px] text-slate-700">
-                                {toBnDigits(u.unoMemo)} ({formatBnDate(u.unoDate)})
+                              <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-slate-700">
+                                <span>
+                                  {toBnDigits(u.unoMemo)} ({formatBnDate(u.unoDate)})
+                                </span>
+                                {renderLetterLink('uno', u.category, u.unoMemo, u.scannedLetterId)}
                               </div>
                             </td>
                             <td className="py-2 px-3">
@@ -3147,8 +4052,11 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
                           <tr key={s.id} className="hover:bg-slate-50">
                             <td className="py-2 px-3">
                               <div className="font-bold text-[#E2136E]">{s.category}</div>
-                              <div className="text-[11px] text-slate-700">
-                                {toBnDigits(s.unoMemo)} ({formatBnDate(s.unoDate)})
+                              <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-slate-700">
+                                <span>
+                                  {toBnDigits(s.unoMemo)} ({formatBnDate(s.unoDate)})
+                                </span>
+                                {renderLetterLink('ucf', s.category, s.unoMemo, s.scannedLetterId)}
                               </div>
                             </td>
                             <td className="py-2 px-3">
@@ -3279,9 +4187,13 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
             onMouseLeave={finishEntryPagerDrag}
             onClickCapture={(e) => {
               if (entryDragRef.current.moved) {
+                const target = e.target as HTMLElement | null;
+                entryDragRef.current.moved = false;
+                if (target?.closest('[data-no-pager-drag="true"], button, a')) {
+                  return;
+                }
                 e.preventDefault();
                 e.stopPropagation();
-                entryDragRef.current.moved = false;
               }
             }}
             className={`no-scrollbar flex items-start overflow-x-auto ${
@@ -3308,15 +4220,18 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
                       {editingMinId ? 'মন্ত্রণালয় বরাদ্দ সম্পাদনা (এডিট)' : 'নতুন মন্ত্রণালয় বরাদ্দ এন্ট্রি'}
                     </span>
                   </span>
-                  {editingMinId && (
-                    <button
-                      type="button"
-                      onClick={resetMinistryForm}
-                      className="rounded-lg border border-slate-300 bg-slate-50 px-2.5 py-1 text-[11px] font-bold text-slate-700 cursor-pointer"
-                    >
-                      বাতিল
-                    </button>
-                  )}
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    {renderCompactScanButton('ministry', 'ministry', selectedCategory)}
+                    {editingMinId && (
+                      <button
+                        type="button"
+                        onClick={resetMinistryForm}
+                        className="rounded-lg border border-slate-300 bg-slate-50 px-2.5 py-1 text-[11px] font-bold text-slate-700 cursor-pointer"
+                      >
+                        বাতিল
+                      </button>
+                    )}
+                  </div>
                 </div>
 
                 <div className="space-y-2.5 text-xs">
@@ -3442,7 +4357,10 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
                               className={editingMinId === m.id ? 'bg-rose-50/60' : 'hover:bg-slate-50'}
                             >
                               <td className="py-2 px-3">
-                                <div className="font-bold text-slate-900">{toBnDigits(m.memoNo)}</div>
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  <span className="font-bold text-slate-900">{toBnDigits(m.memoNo)}</span>
+                                  {renderLetterLink('ministry', selectedCategory, m.memoNo, m.scannedLetterId)}
+                                </div>
                                 <div className="text-[11px] text-slate-500">
                                   {formatBnDate(m.memoDate)}
                                   {m.phase ? ` · পর্যায়-${toBnDigits(m.phase)}` : ''}
@@ -3551,15 +4469,18 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
                         ? `${dcStageLabel} বরাদ্দ সম্পাদনা (এডিট)`
                         : `নতুন ${dcStageLabel} বরাদ্দ`}
                     </span>
-                    {editingDcId && (
-                      <button
-                        type="button"
-                        onClick={resetDCForm}
-                        className="rounded-lg border border-slate-300 bg-slate-50 px-2.5 py-1 text-[11px] font-bold text-slate-700 cursor-pointer"
-                      >
-                        বাতিল
-                      </button>
-                    )}
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      {renderCompactScanButton('dc', 'dc', selectedCategory)}
+                      {editingDcId && (
+                        <button
+                          type="button"
+                          onClick={resetDCForm}
+                          className="rounded-lg border border-slate-300 bg-slate-50 px-2.5 py-1 text-[11px] font-bold text-slate-700 cursor-pointer"
+                        >
+                          বাতিল
+                        </button>
+                      )}
+                    </div>
                   </div>
                   <div className="space-y-2.5 text-xs">
                     <div>
@@ -3647,6 +4568,22 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
                           <div className="flex flex-wrap items-center gap-1.5">
                             <button
                               type="button"
+                              onClick={() => {
+                                setDcOcrOpen((v) => !v);
+                                setDcOcrError(null);
+                              }}
+                              className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[11px] font-bold cursor-pointer transition-colors ${
+                                dcOcrOpen
+                                  ? 'border-indigo-600 bg-indigo-600 text-white shadow-xs'
+                                  : 'border-indigo-300 bg-indigo-50 hover:bg-indigo-100 text-indigo-800'
+                              }`}
+                            >
+                              <ScanText className="h-3.5 w-3.5" />
+                              <span>AI পত্র স্ক্যান</span>
+                            </button>
+
+                            <button
+                              type="button"
                               onClick={handleDownloadProjectTemplate}
                               className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 px-2 py-1 text-[11px] font-bold text-slate-700 cursor-pointer"
                             >
@@ -3691,6 +4628,213 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
                           </div>
                         </div>
 
+                        {dcOcrOpen && (
+                          <div
+                            onPaste={(e) => {
+                              const files = e.clipboardData?.files;
+                              if (files && files.length > 0) {
+                                void handleDcOcrFilesSelected(files);
+                              }
+                            }}
+                            className="rounded-xl border border-indigo-200 bg-indigo-50/60 p-3 space-y-2.5"
+                          >
+                            <div className="flex items-start justify-between gap-2">
+                              <div>
+                                <div className="font-bold text-indigo-950 flex items-center gap-1.5 text-xs">
+                                  <Wand2 className="h-3.5 w-3.5 text-indigo-600 shrink-0" />
+                                  <span>AI ডিসি প্রকল্প পত্র স্ক্যানার ({selectedCategory})</span>
+                                </div>
+                                <p className="text-[10.5px] text-indigo-800/85 mt-0.5 leading-snug">
+                                  ডিসি বরাদ্দপত্রের ছবি/PDF আপলোড বা ক্যামেরা দিয়ে তুলুন — স্মারক নং, তারিখ ও সকল প্রকল্প (নং, নাম, সভাপতি, ইউনিয়ন ও বরাদ্দ) স্বয়ংক্রিয়ভাবে এন্ট্রি হবে।
+                                </p>
+                              </div>
+                              <button
+                                type="button"
+                                onClick={() => setDcOcrOpen(false)}
+                                className="p-1 text-indigo-500 hover:text-indigo-800 cursor-pointer"
+                                aria-label="বন্ধ করুন"
+                              >
+                                <X className="h-4 w-4" />
+                              </button>
+                            </div>
+
+                            <input
+                              ref={dcOcrFileInputRef}
+                              type="file"
+                              accept="image/*,application/pdf"
+                              multiple
+                              onChange={(e) => {
+                                void handleDcOcrFilesSelected(e.target.files);
+                                e.target.value = '';
+                              }}
+                              className="hidden"
+                            />
+                            <input
+                              ref={dcOcrCamInputRef}
+                              type="file"
+                              accept="image/*"
+                              capture="environment"
+                              onChange={(e) => {
+                                void handleDcOcrFilesSelected(e.target.files);
+                                e.target.value = '';
+                              }}
+                              className="hidden"
+                            />
+
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => dcOcrFileInputRef.current?.click()}
+                                className="inline-flex items-center gap-1 rounded-lg border border-indigo-300 bg-white hover:bg-indigo-100/70 px-2.5 py-1.5 text-[11px] font-bold text-indigo-900 cursor-pointer"
+                              >
+                                <ImagePlus className="h-3.5 w-3.5 text-indigo-600" />
+                                <span>ছবি / PDF দিন ({toBnDigits(dcOcrPages.length)} পাতা)</span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => dcOcrCamInputRef.current?.click()}
+                                className="inline-flex items-center gap-1 rounded-lg border border-indigo-300 bg-white hover:bg-indigo-100/70 px-2.5 py-1.5 text-[11px] font-bold text-indigo-900 cursor-pointer"
+                              >
+                                <Camera className="h-3.5 w-3.5 text-indigo-600" />
+                                <span>ক্যামেরা</span>
+                              </button>
+                              <label className="inline-flex items-center gap-1 rounded-lg border border-indigo-200 bg-white px-2 py-1 text-[10.5px] font-semibold text-slate-700 cursor-pointer">
+                                <input
+                                  type="checkbox"
+                                  checked={dcOcrAppendMode}
+                                  onChange={(e) => setDcOcrAppendMode(e.target.checked)}
+                                  className="accent-indigo-600"
+                                />
+                                <span>আগের তালিকায় যোগ</span>
+                              </label>
+                              <label className="inline-flex items-center gap-1 rounded-lg border border-indigo-200 bg-white px-2 py-1 text-[10.5px] font-semibold text-slate-700 cursor-pointer">
+                                <input
+                                  type="checkbox"
+                                  checked={dcOcrAutoScan}
+                                  onChange={(e) => setDcOcrAutoScan(e.target.checked)}
+                                  className="accent-indigo-600"
+                                />
+                                <span>স্বয়ংক্রিয় স্ক্যান</span>
+                              </label>
+                              <div className="inline-flex rounded-lg border border-indigo-200 bg-white p-0.5 text-[10px] font-bold">
+                                <button
+                                  type="button"
+                                  onClick={() => setDcOcrPrecision('fast')}
+                                  className={`rounded px-2 py-0.5 cursor-pointer ${
+                                    dcOcrPrecision === 'fast'
+                                      ? 'bg-indigo-600 text-white'
+                                      : 'text-slate-600'
+                                  }`}
+                                >
+                                  দ্রুত
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setDcOcrPrecision('high')}
+                                  className={`rounded px-2 py-0.5 cursor-pointer ${
+                                    dcOcrPrecision === 'high'
+                                      ? 'bg-indigo-600 text-white'
+                                      : 'text-slate-600'
+                                  }`}
+                                >
+                                  উচ্চ নির্ভুল
+                                </button>
+                              </div>
+                            </div>
+
+                            {dcOcrPages.length > 0 && (
+                              <div className="flex flex-wrap items-center gap-2">
+                                {dcOcrPages.map((pg, idx) => (
+                                  <div
+                                    key={pg.id}
+                                    className="relative group rounded-lg border border-indigo-200 bg-white p-1 flex items-center gap-1.5 max-w-[145px]"
+                                  >
+                                    {pg.mimeType.startsWith('image/') ? (
+                                      <img
+                                        src={pg.dataUrl}
+                                        alt={pg.name}
+                                        className="h-9 w-9 rounded object-cover shrink-0"
+                                      />
+                                    ) : (
+                                      <span className="h-9 w-9 rounded bg-indigo-100 text-indigo-700 flex items-center justify-center text-[10px] font-bold shrink-0">
+                                        PDF
+                                      </span>
+                                    )}
+                                    <span className="text-[10px] font-semibold text-slate-700 truncate">
+                                      পাতা {toBnDigits(idx + 1)}
+                                    </span>
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        setDcOcrPages((prev) => prev.filter((x) => x.id !== pg.id))
+                                      }
+                                      className="p-0.5 text-rose-500 hover:text-rose-700 cursor-pointer shrink-0"
+                                      title="বাদ দিন"
+                                    >
+                                      <X className="h-3 w-3" />
+                                    </button>
+                                  </div>
+                                ))}
+                              </div>
+                            )}
+
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <button
+                                type="button"
+                                disabled={dcOcrPreparing || dcOcrRunning || dcOcrPages.length === 0}
+                                onClick={() => void handleRunDcProjectOcr()}
+                                className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 px-3 py-1.5 text-[11px] font-bold text-white shadow-xs cursor-pointer"
+                              >
+                                {dcOcrPreparing || dcOcrRunning ? (
+                                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                                ) : (
+                                  <Sparkles className="h-3.5 w-3.5" />
+                                )}
+                                <span>
+                                  {dcOcrPreparing
+                                    ? 'ছবি প্রস্তুত হচ্ছে...'
+                                    : dcOcrRunning
+                                      ? 'AI দিয়ে প্রকল্প পড়া হচ্ছে...'
+                                      : 'AI দিয়ে সব প্রকল্প পড়ুন'}
+                                </span>
+                              </button>
+                              {dcOcrPages.length > 0 && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setDcOcrPages([]);
+                                    setDcOcrSummary(null);
+                                    setDcOcrError(null);
+                                  }}
+                                  className="text-[11px] font-bold text-rose-600 hover:underline cursor-pointer"
+                                >
+                                  সব পাতা মুছুন
+                                </button>
+                              )}
+                            </div>
+
+                            {dcOcrError && (
+                              <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-rose-300 bg-rose-50 px-2.5 py-2 text-[11px] font-semibold text-rose-800">
+                                <span>{dcOcrError}</span>
+                                {dcOcrPages.length > 0 && !dcOcrRunning && (
+                                  <button
+                                    type="button"
+                                    onClick={() => void handleRunDcProjectOcr()}
+                                    className="rounded-md bg-rose-600 hover:bg-rose-700 px-2.5 py-1 text-[10.5px] font-bold text-white cursor-pointer shrink-0"
+                                  >
+                                    পুনরায় চেষ্টা করুন
+                                  </button>
+                                )}
+                              </div>
+                            )}
+                            {dcOcrSummary && (
+                              <div className="rounded-lg border border-emerald-300 bg-emerald-50 px-2.5 py-1.5 text-[11px] font-bold text-emerald-900">
+                                {dcOcrSummary}
+                              </div>
+                            )}
+                          </div>
+                        )}
+
                         {(uploadedExcelName || projectDraftTotalQty > 0) && (
                           <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-emerald-200 bg-emerald-50/60 px-2.5 py-1.5 text-[11px]">
                             <span className="font-semibold text-emerald-900 truncate">
@@ -3712,6 +4856,7 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
                                   onClick={() => {
                                     setProjectDrafts([]);
                                     setUploadedExcelName('');
+                                    setDcOcrSummary(null);
                                   }}
                                   className="text-rose-600 font-bold hover:underline cursor-pointer"
                                 >
@@ -3723,7 +4868,7 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
                         )}
 
                         {projectDrafts.length > 0 && (
-                          <div className="max-h-60 overflow-y-auto space-y-1.5 pr-0.5">
+                          <div className="max-h-72 overflow-y-auto space-y-1.5 pr-0.5">
                             {projectDrafts.map((p, idx) => (
                               <div key={idx} className="rounded-lg border border-slate-200 bg-slate-50 p-2 space-y-1.5">
                                 <div className="grid grid-cols-3 gap-1.5">
@@ -3735,7 +4880,7 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
                                         prev.map((x, i) => (i === idx ? { ...x, projectNo: e.target.value } : x))
                                       )
                                     }
-                                    placeholder="প্রকল্প নং"
+                                    placeholder={`প্রকল্প নং (#${toBnDigits(idx + 1)})`}
                                     className="rounded border border-slate-300 bg-white px-2 py-1 text-[11px]"
                                   />
                                   <select
@@ -3763,7 +4908,7 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
                                         prev.map((x, i) => (i === idx ? { ...x, allocationQty: e.target.value } : x))
                                       )
                                     }
-                                    placeholder="মে.টন"
+                                    placeholder="বরাদ্দ (মে.টন)"
                                     className="rounded border border-slate-300 bg-white px-2 py-1 text-[11px]"
                                   />
                                 </div>
@@ -3788,7 +4933,7 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
                                           prev.map((x, i) => (i === idx ? { ...x, presidentName: e.target.value } : x))
                                         )
                                       }
-                                      placeholder="সভাপতি / সম্পাদক"
+                                      placeholder="প্রকল্প সভাপতির নাম"
                                       className="flex-1 rounded border border-slate-300 bg-white px-2 py-1 text-[11px]"
                                     />
                                     <button
@@ -3878,7 +5023,10 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
                                   className={editingDcId === d.id ? 'bg-rose-50/60' : 'hover:bg-slate-50'}
                                 >
                                   <td className="py-2 px-3">
-                                    <div className="font-bold text-slate-900">{toBnDigits(d.dcMemo)}</div>
+                                    <div className="flex flex-wrap items-center gap-1.5">
+                                      <span className="font-bold text-slate-900">{toBnDigits(d.dcMemo)}</span>
+                                      {renderLetterLink('dc', selectedCategory, d.dcMemo, d.scannedLetterId)}
+                                    </div>
                                     <div className="text-[11px] text-slate-500">{formatBnDate(d.dcMemoDate)}</div>
                                   </td>
                                   <td className="py-2 px-3 text-slate-600">{toBnDigits(d.ministryMemo)}</td>
@@ -4270,14 +5418,17 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
                                           />
                                         </div>
                                       ) : (
-                                        <>
-                                          <span className="font-bold text-slate-900">
-                                            {toBnDigits(s.unoMemo)}
-                                          </span>{' '}
-                                          <span className="text-slate-500">
-                                            ({formatBnDate(s.unoDate)})
+                                        <div className="flex flex-wrap items-center gap-1.5">
+                                          <span>
+                                            <span className="font-bold text-slate-900">
+                                              {toBnDigits(s.unoMemo)}
+                                            </span>{' '}
+                                            <span className="text-slate-500">
+                                              ({formatBnDate(s.unoDate)})
+                                            </span>
                                           </span>
-                                        </>
+                                          {renderLetterLink('ucf', s.category, s.unoMemo, s.scannedLetterId)}
+                                        </div>
                                       )}
                                     </td>
                                     <td className="py-2 px-2.5">
@@ -4455,14 +5606,17 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
                                           />
                                         </div>
                                       ) : (
-                                        <>
-                                          <span className="font-bold text-slate-900">
-                                            {toBnDigits(u.unoMemo)}
-                                          </span>{' '}
-                                          <span className="text-slate-500">
-                                            ({formatBnDate(u.unoDate)})
+                                        <div className="flex flex-wrap items-center gap-1.5">
+                                          <span>
+                                            <span className="font-bold text-slate-900">
+                                              {toBnDigits(u.unoMemo)}
+                                            </span>{' '}
+                                            <span className="text-slate-500">
+                                              ({formatBnDate(u.unoDate)})
+                                            </span>
                                           </span>
-                                        </>
+                                          {renderLetterLink('uno', u.category, u.unoMemo, u.scannedLetterId)}
+                                        </div>
                                       )}
                                     </td>
                                     <td className="py-2 px-2.5">
@@ -4689,34 +5843,58 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
                         <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-slate-600">
                           {meta.requiresDC && selectedDcSourceRecord ? (
                             <>
-                              <span>
-                                মন্ত্রণালয়ের স্মারক:{' '}
-                                <strong className="text-slate-900">
-                                  {toBnDigits(selectedDcSourceRecord.ministryMemo)}
-                                </strong>
-                                {selectedMinSourceRecord?.memoDate
-                                  ? ` (${formatBnDate(selectedMinSourceRecord.memoDate)})`
-                                  : ''}
+                              <span className="inline-flex flex-wrap items-center gap-1.5">
+                                <span>
+                                  মন্ত্রণালয়ের স্মারক:{' '}
+                                  <strong className="text-slate-900">
+                                    {toBnDigits(selectedDcSourceRecord.ministryMemo)}
+                                  </strong>
+                                  {selectedMinSourceRecord?.memoDate
+                                    ? ` (${formatBnDate(selectedMinSourceRecord.memoDate)})`
+                                    : ''}
+                                </span>
+                                {renderLetterLink(
+                                  'ministry',
+                                  selectedCategory,
+                                  selectedDcSourceRecord.ministryMemo,
+                                  selectedMinSourceRecord?.scannedLetterId
+                                )}
                               </span>
                               <span className="text-slate-300">|</span>
-                              <span>
-                                {dcStageLabel} স্মারক:{' '}
-                                <strong className="text-slate-900">
-                                  {toBnDigits(selectedDcSourceRecord.dcMemo)}
-                                </strong>
-                                {selectedDcSourceRecord.dcMemoDate
-                                  ? ` (${formatBnDate(selectedDcSourceRecord.dcMemoDate)})`
-                                  : ''}
+                              <span className="inline-flex flex-wrap items-center gap-1.5">
+                                <span>
+                                  {dcStageLabel} স্মারক:{' '}
+                                  <strong className="text-slate-900">
+                                    {toBnDigits(selectedDcSourceRecord.dcMemo)}
+                                  </strong>
+                                  {selectedDcSourceRecord.dcMemoDate
+                                    ? ` (${formatBnDate(selectedDcSourceRecord.dcMemoDate)})`
+                                    : ''}
+                                </span>
+                                {renderLetterLink(
+                                  'dc',
+                                  selectedCategory,
+                                  selectedDcSourceRecord.dcMemo,
+                                  selectedDcSourceRecord.scannedLetterId
+                                )}
                               </span>
                             </>
                           ) : selectedMinSourceRecord ? (
-                            <span>
-                              মন্ত্রণালয়ের স্মারক:{' '}
-                              <strong className="text-slate-900">
-                                {toBnDigits(selectedMinSourceRecord.memoNo)}
-                              </strong>{' '}
-                              ({formatBnDate(selectedMinSourceRecord.memoDate)}) · শস্য:{' '}
-                              {selectedMinSourceRecord.grain}
+                            <span className="inline-flex flex-wrap items-center gap-1.5">
+                              <span>
+                                মন্ত্রণালয়ের স্মারক:{' '}
+                                <strong className="text-slate-900">
+                                  {toBnDigits(selectedMinSourceRecord.memoNo)}
+                                </strong>{' '}
+                                ({formatBnDate(selectedMinSourceRecord.memoDate)}) · শস্য:{' '}
+                                {selectedMinSourceRecord.grain}
+                              </span>
+                              {renderLetterLink(
+                                'ministry',
+                                selectedCategory,
+                                selectedMinSourceRecord.memoNo,
+                                selectedMinSourceRecord.scannedLetterId
+                              )}
                             </span>
                           ) : null}
                         </div>
@@ -4787,7 +5965,11 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
                         e.stopPropagation();
                         if (e.button !== 0 || !subPagerRef.current) return;
                         const target = e.target as HTMLElement | null;
-                        if (target?.closest('input, select, textarea, button, a, label, table')) {
+                        if (
+                          target?.closest(
+                            'input, select, textarea, button, a, label, table, [data-no-pager-drag]'
+                          )
+                        ) {
                           return;
                         }
                         subDragRef.current = {
@@ -4813,9 +5995,13 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
                       onMouseLeave={finishSubPagerDrag}
                       onClickCapture={(e) => {
                         if (subDragRef.current.moved) {
+                          const target = e.target as HTMLElement | null;
+                          subDragRef.current.moved = false;
+                          if (target?.closest('[data-no-pager-drag="true"], button, a')) {
+                            return;
+                          }
                           e.preventDefault();
                           e.stopPropagation();
-                          subDragRef.current.moved = false;
                         }
                       }}
                       className={`no-scrollbar flex items-start overflow-x-auto ${
@@ -4835,6 +6021,10 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
                             onSubmit={handleSaveDealerOrEpBatch}
                             className="rounded-2xl border border-slate-200 bg-white p-3.5 sm:p-4 space-y-3.5"
                           >
+                            <div className="flex items-center justify-between gap-2 text-xs font-bold text-slate-800">
+                              <span>ইউসিএফ উপবরাদ্দ এন্ট্রি</span>
+                              {renderCompactScanButton('ucf', 'ucf', selectedCategory)}
+                            </div>
                             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
                               <div>
                                 <label className="block font-bold text-slate-700 mb-1">
@@ -6475,6 +7665,10 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
                             onSubmit={handleSaveChairmanBatch}
                             className="rounded-2xl border border-slate-200 bg-white p-3.5 sm:p-4 space-y-3"
                           >
+                            <div className="flex items-center justify-between gap-2 text-xs font-bold text-slate-800">
+                              <span>ইউএনও উপবরাদ্দ এন্ট্রি</span>
+                              {renderCompactScanButton('uno', 'uno', selectedCategory)}
+                            </div>
                             {/* UNO Memo & Date right at top of Chairman Form */}
                             <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-xs">
                               <div>
@@ -6681,6 +7875,10 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
                             onSubmit={handleSaveManualBatch}
                             className="rounded-2xl border border-slate-200 bg-white p-3.5 sm:p-4 space-y-3"
                           >
+                            <div className="flex items-center justify-between gap-2 text-xs font-bold text-slate-800">
+                              <span>ইউএনও উপবরাদ্দ এন্ট্রি</span>
+                              {renderCompactScanButton('uno', 'uno', selectedCategory)}
+                            </div>
                             <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-xs">
                               <div>
                                 <label className="block font-bold text-slate-700 mb-1">
@@ -6915,6 +8113,10 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
                               </div>
                             ) : (
                               <>
+                                <div className="flex items-center justify-between gap-2 text-xs font-bold text-slate-800">
+                                  <span>প্রকল্পভিত্তিক ইউএনও বরাদ্দ</span>
+                                  {renderCompactScanButton('uno', 'uno', selectedCategory)}
+                                </div>
                                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs sm:text-sm">
                                   <div>
                                     <label className="block font-bold text-slate-700 mb-1">
@@ -7537,9 +8739,11 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
           </div>
         </div>
       )}
+
+      <ScannedLetterViewerModal
+        letter={viewingLetter}
+        onClose={() => setViewingLetter(null)}
+      />
     </div>
   );
 };
-
-
-

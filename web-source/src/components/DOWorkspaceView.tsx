@@ -1710,6 +1710,3 @@ export const DOWorkspaceView: React.FC<DOWorkspaceViewProps> = ({
     </div>
   );
 };
-
-
-

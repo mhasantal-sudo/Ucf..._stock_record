@@ -53,7 +53,8 @@ export type ReportTemplateId =
   | 'do-reg-issue'
   | 'do-reg-unused'
   | 'dlr-rep-food'
-  | 'dlr-rep-oms';
+  | 'dlr-rep-oms'
+  | 'lsd-pakkhik';
 
 export interface CategoryMeta {
   id: string;
@@ -302,6 +303,7 @@ export interface MinistryAllocation {
   grain: GrainType;
   phase?: number;
   comment?: string;
+  scannedLetterId?: string;
   createdAt: string;
 }
 
@@ -312,6 +314,7 @@ export interface DCAllocation {
   dcMemo: string;
   dcMemoDate: string;
   allocationQty: number;
+  scannedLetterId?: string;
   createdAt: string;
 }
 
@@ -330,6 +333,7 @@ export interface DealerSuballocation {
   allocationQty: number;
   totalAmount: number;
   taxAmount: number;
+  scannedLetterId?: string;
   createdAt: string;
 }
 
@@ -357,6 +361,7 @@ export interface UNOSuballocation {
   projectNo?: string;
   projectName?: string;
   allocationQty: number;
+  scannedLetterId?: string;
   createdAt: string;
 }
 
@@ -575,6 +580,8 @@ export interface AllocationSheetsConfig {
   enabled: boolean;
   spreadsheetId: string;
   spreadsheetName: string;
+  sourceSpreadsheetId?: string;
+  sourceSpreadsheetName?: string;
   challanSpreadsheetId?: string;
   challanSpreadsheetName?: string;
   challanAppsScriptUrl?: string;
@@ -582,9 +589,337 @@ export interface AllocationSheetsConfig {
   apiSecret: string;
   autoSync: boolean;
   writeConfirmedSheetIds?: string[];
+  importedSourceIds?: string[];
+  lastSourceSyncAt?: string;
   lastSyncAt?: string;
   lastSyncStatus?: 'idle' | 'ok' | 'error';
   lastSyncMessage?: string;
+}
+
+export type LsdCommodity = 'চাল' | 'ধান' | 'গম';
+export type LsdBagType = '৫০ কেজি' | '৩০ কেজি';
+
+export interface LsdReceiptSector {
+  id: string;
+  commodity: LsdCommodity;
+  name: string;
+  reportGroupLabel: string;
+  khamalCode?: string;
+  isProcurement?: boolean;
+  iconKey: string;
+  order: number;
+}
+
+export const DEFAULT_LSD_RECEIPT_SECTORS: LsdReceiptSector[] = [
+  { id: 'lsd-sec-rice-v', commodity: 'চাল', name: 'ভি ইনভয়েস', reportGroupLabel: 'ভি ইনভয়েস', khamalCode: 'চা/ভি', isProcurement: false, iconKey: 'truck', order: 1 },
+  { id: 'lsd-sec-rice-aman', commodity: 'চাল', name: 'অভ্যন্তরীণ আমন সংগ্রহ', reportGroupLabel: 'আমন সংগ্রহ', khamalCode: 'চা/আ', isProcurement: true, iconKey: 'sprout', order: 2 },
+  { id: 'lsd-sec-rice-boro', commodity: 'চাল', name: 'অভ্যন্তরীণ বোরো সংগ্রহ', reportGroupLabel: 'বোরো চাল/২০২৬', khamalCode: 'চা/বো', isProcurement: true, iconKey: 'wheat', order: 3 },
+  { id: 'lsd-sec-rice-falit-aman', commodity: 'চাল', name: 'ফলিত আমন', reportGroupLabel: 'ফলিত আমন', khamalCode: 'চা/আ/ফ', isProcurement: false, iconKey: 'sparkles', order: 4 },
+  { id: 'lsd-sec-rice-falit-boro', commodity: 'চাল', name: 'ফলিত বোরো', reportGroupLabel: 'ফলিত/২০২৬', khamalCode: 'চা/বো/ফ', isProcurement: false, iconKey: 'package', order: 5 },
+  { id: 'lsd-sec-paddy-aman', commodity: 'ধান', name: 'অভ্যন্তরীণ আমন সংগ্রহ', reportGroupLabel: 'আমন ধান', khamalCode: 'ধা/আ', isProcurement: true, iconKey: 'sprout', order: 6 },
+  { id: 'lsd-sec-paddy-boro', commodity: 'ধান', name: 'অভ্যন্তরীণ বোরো সংগ্রহ', reportGroupLabel: 'বোরো ধান', khamalCode: 'ধা/বো', isProcurement: true, iconKey: 'wheat', order: 7 },
+  { id: 'lsd-sec-wheat-v', commodity: 'গম', name: 'ভি ইনভয়েস', reportGroupLabel: 'ভি ইনভয়েস (গম)', khamalCode: 'গ/ভি', isProcurement: false, iconKey: 'truck', order: 8 },
+  { id: 'lsd-sec-wheat-proc', commodity: 'গম', name: 'অভ্যন্তরীণ সংগ্রহ', reportGroupLabel: 'অভ্যন্তরীণ গম', khamalCode: 'গ/সং', isProcurement: false, iconKey: 'package', order: 9 },
+];
+
+export interface LsdKhamar {
+  id: string;
+  commodity: LsdCommodity;
+  sectorId: string;
+  sectorName: string;
+  reportGroupLabel?: string;
+  godownNo: string;
+  khamarNo: string;
+  khamalCode?: string;
+  khamalSerial?: number;
+  khamalCardNo?: string;
+  receiptDate: string;
+  bagType: LsdBagType;
+  initialBags: number;
+  initialQty: number;
+  shortfallQty: number;
+  shortfallNote?: string;
+  shortfallDate?: string;
+  comment?: string;
+  createdAt: string;
+}
+
+export interface LsdKhamarAllocation {
+  khamarId: string;
+  khamarNo: string;
+  godownNo: string;
+  bags: number;
+  qty: number;
+}
+
+export type LsdDeliveryType = 'do' | 'v-invoice' | 'crushing';
+
+export interface LsdDeliveryItem {
+  id: string;
+  deliveryType?: LsdDeliveryType;
+  deliveryDate: string;
+  doId: string;
+  doNo: string;
+  vInvoiceNo?: string;
+  destinationCenter?: string;
+  millName?: string;
+  category: AllocationCategory | 'অন্য কেন্দ্রে প্রেরণ' | 'ধান ক্রাশিং';
+  commodity: LsdCommodity;
+  recipientName: string;
+  totalRequestedQty: number;
+  khamarAllocations: LsdKhamarAllocation[];
+  note?: string;
+  createdAt: string;
+}
+
+export type LsdEmptyBagDirection = 'প্রাপ্তি' | 'বিতরণ';
+
+export interface LsdEmptyBagEntry {
+  id: string;
+  godownNo: string;
+  bagType: LsdBagType;
+  entryDate: string;
+  direction: LsdEmptyBagDirection;
+  bags: number;
+  shortfallBags?: number;
+  sourceOrNote?: string;
+  createdAt: string;
+}
+
+export interface LsdSettings {
+  lsdName: string;
+  defaultGodowns: string[];
+  referenceSourceLine: string;
+  inspectionBookNo: string;
+}
+
+export const DEFAULT_LSD_SETTINGS: LsdSettings = {
+  lsdName: 'শিকারপুর এলএসডি',
+  defaultGodowns: ['০১', '০২', '০৩', '০৪'],
+  referenceSourceLine: 'মহোদয়ের দপ্তরের ১০/৬/২০২১খ্রিঃ তারিখের ১১৭০ (১০) নং স্মারক।',
+  inspectionBookNo: '১',
+};
+
+export interface AccountTransaction {
+  id: string;
+  date: string;
+  type: 'আয়' | 'ব্যয়';
+  head: string;
+  economicCode?: string;
+  partyName?: string;
+  voucherOrChallanNo?: string;
+  amount: number;
+  note?: string;
+  createdAt: string;
+}
+
+export interface AccountBudgetHead {
+  id: string;
+  fiscalYear: string;
+  headName: string;
+  economicCode: string;
+  allocatedBudget: number;
+}
+
+export interface AccountsProcurementRates {
+  bd: number; // বোরো ধান (টাকা/মে.টন)
+  ad: number; // আমন ধান (টাকা/মে.টন)
+  bc: number; // বোরো চাল (টাকা/মে.টন)
+  ac: number; // আমন চাল (টাকা/মে.টন)
+}
+
+export interface AccountsOfficeSettings {
+  office: string;
+  officeId: string;
+  fy: string;
+  signName: string;
+  signDesig: string;
+  signPlace: string;
+  rcptName: string;
+  rcptDesig: string;
+  procRatesDefault?: AccountsProcurementRates;
+  procRatesByFy?: Record<string, AccountsProcurementRates>;
+  importedSourceSheetId?: string;
+  importedSourceSheetTitle?: string;
+  lastImportedAt?: string;
+  billsCutoverV1?: boolean;
+}
+
+export interface AccountsSector {
+  code: string;
+  name: string;
+}
+
+export interface AccountsTaxRate {
+  tax?: number;
+  vat?: number;
+}
+
+export interface AccountsReg1Row {
+  id: string;
+  fy: string;
+  code: string;
+  date: string;
+  allotNo: string;
+  allot: number;
+  billNo: string;
+  billAmt: number;
+  sig: string;
+  billId?: string;
+}
+
+export interface AccountsBillItem {
+  desc: string;
+  amt: number;
+}
+
+export interface AccountsBillDeduction {
+  code: string;
+  name: string;
+  amt: number;
+  manual?: boolean;
+}
+
+export interface AccountsBill {
+  id: string;
+  fy: string;
+  code: string;
+  title: string;
+  token: string;
+  tokenDate: string;
+  voucher: string;
+  voucherDate: string;
+  tin: string;
+  bin: string;
+  payee: string;
+  reward: string;
+  prev: number;
+  extra: number;
+  extraRef: string;
+  reduce: number;
+  reduceRef: string;
+  purta: number;
+  items: AccountsBillItem[];
+  deds: AccountsBillDeduction[];
+  billKind?: 'tr21' | 'salary';
+  salaryBreakdown?: AccountsPayMasterItem[];
+  salaryEmployeeNames?: string[];
+  withdrawn?: boolean;
+  withdrawDate?: string;
+  withdrawMonth?: string;
+  createdAt?: string;
+}
+
+export interface AccountsSalaryRow {
+  id: string;
+  fy: string;
+  name: string;
+  desig: string;
+  monthly: number;
+  annual: number;
+  c: number[];
+  remark: string;
+}
+
+export interface AccountsPayMasterItem {
+  code: string;
+  name: string;
+  amt: number;
+}
+
+export interface AccountsPayMasterEntry {
+  id: string;
+  fy: string;
+  name: string;
+  desig: string;
+  office: string;
+  officeId: string;
+  nid: string;
+  items: AccountsPayMasterItem[];
+}
+
+export interface AccountsKhaEntry {
+  id: string;
+  fy: string;
+  code: string;
+  arrears: number;
+  demand: number;
+  remark: string;
+}
+
+export interface AccountsMexpRow {
+  code: string;
+  name: string;
+  cur: number;
+  note: string;
+}
+
+export interface AccountsMexpApprovedBill {
+  id: string;
+  code: string;
+  amt: number;
+}
+
+export interface AccountsMexpMonth {
+  id: string;
+  fy: string;
+  month: string;
+  meta: {
+    memo?: string;
+    date?: string;
+  };
+  rows: AccountsMexpRow[];
+  approved: AccountsMexpApprovedBill[];
+}
+
+export interface AccountsNoteEntry {
+  id: string;
+  fy: string;
+  key: string;
+  value: string;
+}
+
+export interface AccountsDataBundle {
+  settings: AccountsOfficeSettings;
+  sectors: AccountsSector[];
+  taxRates: Record<string, AccountsTaxRate>;
+  reg1: AccountsReg1Row[];
+  bills: AccountsBill[];
+  salary: AccountsSalaryRow[];
+  payMaster: AccountsPayMasterEntry[];
+  kha: AccountsKhaEntry[];
+  mexp: AccountsMexpMonth[];
+  notes: AccountsNoteEntry[];
+}
+
+export type ArchiveModuleKey = 'upazila' | 'lsd' | 'accounts';
+
+export type ArchiveSnapshotKind =
+  | 'official_a4'
+  | 'ai_letter'
+  | 'pakkhik'
+  | 'tr21'
+  | 'accounts_sheet';
+
+export interface SavedOfficialArchiveDoc {
+  id: string;
+  module: ArchiveModuleKey;
+  sectionKey: string;
+  sectionLabel: string;
+  title: string;
+  memoNo: string;
+  memoDate: string;
+  fy?: string;
+  periodLabel?: string;
+  snapshotKind: ArchiveSnapshotKind;
+  orientation: 'portrait' | 'landscape';
+  isLocked: boolean;
+  isFinalApproved?: boolean;
+  editCount: number;
+  sourceEntityId?: string;
+  frozenPayload: unknown;
+  createdAt: string;
+  updatedAt: string;
 }
 
 export interface AllocationDatabase {
@@ -606,6 +941,66 @@ export interface AllocationDatabase {
   templates: Record<ReportTemplateId, ReportTemplateConfig>;
   reportMemos: Record<string, { no: string; date: string }>;
   allocOrderForms?: Record<string, AllocOrderFormFields>;
+  lsdReceiptSectors?: LsdReceiptSector[];
+  lsdKhamars?: LsdKhamar[];
+  lsdDeliveries?: LsdDeliveryItem[];
+  lsdEmptyBags?: LsdEmptyBagEntry[];
+  lsdSettings?: LsdSettings;
+  accounts?: AccountsDataBundle;
+  accountTransactions?: AccountTransaction[];
+  accountBudgets?: AccountBudgetHead[];
+  letterTemplates?: SavedLetterTemplate[];
+  savedLetters?: GeneratedOfficialLetter[];
+  officialArchives?: SavedOfficialArchiveDoc[];
+}
+
+export interface SavedLetterTemplate {
+  id: string;
+  name: string;
+  category: string;
+  orientation: 'portrait' | 'landscape';
+  govLine: string;
+  office1: string;
+  office2: string;
+  office3: string;
+  memoPrefix: string;
+  memoLabel: string;
+  dateLabel: string;
+  dateSuffix: string;
+  docTitle: string;
+  recipientTemplate: string;
+  subjectTemplate: string;
+  referenceTemplate: string;
+  bodyTemplate: string;
+  conditionsTemplate: string;
+  copyTitle: string;
+  copyListTemplate: string;
+  signLines: string;
+  styleNotes: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface GeneratedOfficialLetter {
+  id: string;
+  templateId: string;
+  templateName: string;
+  title: string;
+  memoNo: string;
+  dateIso: string;
+  recipient: string;
+  subject: string;
+  reference: string;
+  body: string;
+  conditions: string;
+  copyTitle: string;
+  copyList: string;
+  signLines: string;
+  orientation: 'portrait' | 'landscape';
+  fontSizePt: number;
+  showSignature: boolean;
+  createdAt: string;
+  updatedAt: string;
 }
 
 export interface AllocationDbSnapshot {
@@ -662,6 +1057,7 @@ export const REPORT_TEMPLATE_CATALOG: TemplateCatalogItem[] = [
   { id: 'do-reg-unused', label: 'অব্যবহৃত ডিও তালিকা', kind: 'report', defaultOrientation: 'portrait', defaultSubject: 'ডিও বই অনুযায়ী অব্যবহৃত ডিও পাতার তালিকা' },
   { id: 'dlr-rep-food', label: 'ডিলার রিপোর্ট — খাদ্য বান্ধব', kind: 'report', defaultOrientation: 'landscape', defaultSubject: 'উপজেলা খাদ্য বান্ধব ডিলারগণের পূর্ণাঙ্গ তালিকা' },
   { id: 'dlr-rep-oms', label: 'ডিলার রিপোর্ট — ওএমএস', kind: 'report', defaultOrientation: 'landscape', defaultSubject: 'উপজেলা ওএমএস (OMS) ডিলারগণের পূর্ণাঙ্গ তালিকা' },
+  { id: 'lsd-pakkhik', label: 'পাক্ষিক মজুদ যাচাই প্রতিবেদন (এলএসডি)', kind: 'report', defaultOrientation: 'portrait', defaultSubject: 'শিকারপুর এলএসডির পাক্ষিক মজুদ যাচাই প্রতিবেদন।' },
 ];
 
 export const DEFAULT_OFFICER_PROFILE: OfficerProfileSettings = {
@@ -691,9 +1087,14 @@ export function createDefaultTemplate(
   const isAllocOmsGen = item.id === 'alloc-oms-gen';
   const isAllocOmsSpc = item.id === 'alloc-oms-spc';
   const isAllocOmsTcb = item.id === 'alloc-oms-tcb';
+  const isPakkhik = item.id === 'lsd-pakkhik';
   const isAnyAllocOrder = isAllocFood || isAllocOmsGen || isAllocOmsSpc || isAllocOmsTcb;
 
-  const defaultReportTitle = isAllocOmsTcb ? 'অফিস আদেশ' : item.label;
+  const defaultReportTitle = isAllocOmsTcb
+    ? 'অফিস আদেশ'
+    : isPakkhik
+      ? 'পাক্ষিক মজুদ যাচাই প্রতিবেদন'
+      : item.label;
 
   const defaultIntroText = isAllocFood
     ? 'খাদ্য মন্ত্রণালয়ের {মন্ত্রণালয়_তারিখ} খ্রিঃ তারিখের {মন্ত্রণালয়_স্মারক} নং স্মারক পত্রের এবং জেলা খাদ্য নিয়ন্ত্রক, বরিশাল-এর {ডিএফসি_মাস} মাসের {ডিএফসি_স্মারক} নং স্মারকের আদেশ মোতাবেক জানানো যাচ্ছে যে, {মাস_বক্স} মাসের জন্য উজিরপুর উপজেলার খাদ্য বান্ধব কর্মসূচির ডিলারদের অনুকূলে নিম্নবর্ণিত ছক মোতাবেক চাল উপবরাদ্দ প্রদান করা হলো। নির্ধারিত সময়ের মধ্যে ট্রেজারি চালানের মাধ্যমে অর্থ জমা পূর্বক ডিও গ্রহণের জন্য নির্দেশক্রমে অনুরোধ করা হলো।'
@@ -703,7 +1104,9 @@ export function createDefaultTemplate(
         ? 'খাদ্য মন্ত্রণালয়ের {মন্ত্রণালয়_তারিখ} খ্রিঃ তারিখের {মন্ত্রণালয়_স্মারক} নং স্মারক পত্রের এবং জেলা খাদ্য নিয়ন্ত্রক, বরিশাল-এর {ডিএফসি_মাস} মাসের {ডিএফসি_স্মারক} নং স্মারকের আদেশ মোতাবেক জানানো যাচ্ছে যে, {মাস_বক্স} মাসের জন্য উজিরপুর উপজেলার ওএমএস (বিশেষ) কার্যক্রমের পণ্য বিক্রয়ের নিমিত্ত ডিলারদের অনুকূলে নিম্নবর্ণিত ছক মোতাবেক চাল উপবরাদ্দ প্রদান করা হলো। নির্ধারিত সময়ের মধ্যে ট্রেজারি চালানের মাধ্যমে অর্থ জমা পূর্বক ডিও গ্রহণের জন্য নির্দেশক্রমে অনুরোধ করা হলো।'
         : isAllocOmsGen
           ? 'খাদ্য মন্ত্রণালয়ের {মন্ত্রণালয়_তারিখ} খ্রিঃ তারিখের {মন্ত্রণালয়_স্মারক} নং স্মারক পত্রের এবং জেলা খাদ্য নিয়ন্ত্রক, বরিশাল-এর {ডিএফসি_মাস} মাসের {ডিএফসি_স্মারক} নং স্মারকের আদেশ মোতাবেক জানানো যাচ্ছে যে, {মাস_বক্স} মাসের জন্য উজিরপুর উপজেলার ওএমএস (সাধারণ) কার্যক্রমের পণ্য বিক্রয়ের নিমিত্ত ডিলারদের অনুকূলে নিম্নবর্ণিত ছক মোতাবেক চাল উপবরাদ্দ প্রদান করা হলো। নির্ধারিত সময়ের মধ্যে ট্রেজারি চালানের মাধ্যমে অর্থ জমা পূর্বক ডিও গ্রহণের জন্য নির্দেশক্রমে অনুরোধ করা হলো।'
-          : '';
+          : isPakkhik
+            ? 'সূত্রে উল্লেখিত স্মারকের নির্দেশ মোতাবেক {তারিখ} খ্রিঃ তারিখে আমার অধীনস্থ শিকারপুর খাদ্য গুদামে মজুদ খাদ্য শস্যের {পক্ষ} এর পাক্ষিক মজুদ যাচাইয়ের কাজ গণনার মাধ্যমে সম্পাদন করিয়া পরিদর্শন বহির নং-{পরিদর্শন_বহি} পৃষ্ঠায় মন্তব্য লিপিবদ্ধ করিয়াছি। ইহা আপনার পরবর্তী সদয় কার্যক্রমের জন্য নিম্নোক্ত ছকে দাখিল করা হইল।'
+            : '';
 
   const defaultConditionsText = isAllocOmsTcb
     ? [
@@ -712,11 +1115,15 @@ export function createDefaultTemplate(
         '২। পরবর্তীতে টিসিবি ডিলারগণের উপকারভোগীর চাহিদা অনুযায়ী সংশ্লিষ্ট টিসিবি ডিলারদের অনুকূলে চাল সরবরাহ করতে হবে।',
         '৩। এ বিষয়ে কোনো প্রকার অনিয়ম পরিলক্ষিত হলে প্রচলিত বিধি মোতাবেক আইনানুগ ব্যবস্থা গ্রহণ করা হবে।',
       ].join('\n')
-    : '';
+    : isPakkhik
+      ? 'মহোদয়ের দপ্তরের ১০/৬/২০২১খ্রিঃ তারিখের ১১৭০ (১০) নং স্মারক।'
+      : '';
 
   const defaultCopyTitle = isAllocOmsTcb
     ? 'অনুলিপি: সদয় অবগতি ও প্রয়োজনীয় কার্যার্থে প্রেরণ করা হলো (জ্যেষ্ঠতার ক্রমানুসারে নয়):'
-    : 'সদয় অবগতি ও প্রয়োজনীয় কার্যার্থে অনুলিপি প্রেরণ করা হলোঃ';
+    : isPakkhik
+      ? 'অনুলিপিঃ'
+      : 'সদয় অবগতি ও প্রয়োজনীয় কার্যার্থে অনুলিপি প্রেরণ করা হলোঃ';
 
   const defaultCopyList = isAllocFood
     ? [
@@ -728,33 +1135,48 @@ export function createDefaultTemplate(
         'সংশ্লিষ্ট ডিলার, উজিরপুর, বরিশাল (আদেশ পালনার্থে)।',
         'অফিস কপি।',
       ].join('\n')
-    : isAllocOmsTcb
+    : isPakkhik
       ? [
-          'আঞ্চলিক খাদ্য নিয়ন্ত্রক, বরিশাল।',
-          'জেলা প্রশাসক, বরিশাল (সদয় অবগতির জন্য)।',
-          'জেলা খাদ্য নিয়ন্ত্রক, বরিশাল।',
-          'উপজেলা নির্বাহী অফিসার, উজিরপুর, বরিশাল (সদয় অবগতির জন্য)।',
           'ভারপ্রাপ্ত কর্মকর্তা, শিকারপুর এলএসডি, উজিরপুর, বরিশাল।',
-          'সংশ্লিষ্ট ডিলার, ......... বিক্রয় কেন্দ্র, উজিরপুর, বরিশাল (আদেশ পালনার্থে)।',
-          'সংশ্লিষ্ট টিসিবি ডিলার, উজিরপুর, বরিশাল।',
           'অফিস কপি।',
         ].join('\n')
-      : isAllocOmsGen || isAllocOmsSpc
+      : isAllocOmsTcb
         ? [
             'আঞ্চলিক খাদ্য নিয়ন্ত্রক, বরিশাল।',
+            'জেলা প্রশাসক, বরিশাল (সদয় অবগতির জন্য)।',
             'জেলা খাদ্য নিয়ন্ত্রক, বরিশাল।',
-            'উপজেলা নির্বাহী অফিসার, উজিরপুর, বরিশাল।',
-            'ভারপ্রাপ্ত কর্মকর্তা, এলএসডি, শিকারপুর, উজিরপুর, বরিশাল।',
-            'সংশ্লিষ্ট ডিলার, উজিরপুর, বরিশাল (আদেশ পালনার্থে)।',
+            'উপজেলা নির্বাহী অফিসার, উজিরপুর, বরিশাল (সদয় অবগতির জন্য)।',
+            'ভারপ্রাপ্ত কর্মকর্তা, শিকারপুর এলএসডি, উজিরপুর, বরিশাল।',
+            'সংশ্লিষ্ট ডিলার, ......... বিক্রয় কেন্দ্র, উজিরপুর, বরিশাল (আদেশ পালনার্থে)।',
+            'সংশ্লিষ্ট টিসিবি ডিলার, উজিরপুর, বরিশাল।',
             'অফিস কপি।',
           ].join('\n')
-        : [
-            'জেলা প্রশাসক, বরিশাল।',
-            'জেলা খাদ্য নিয়ন্ত্রক, বরিশাল।',
-            'উপজেলা নির্বাহী অফিসার, উজিরপুর, বরিশাল।',
-            'ভারপ্রাপ্ত কর্মকর্তা, এলএসডি, শিকারপুর, উজিরপুর, বরিশাল।',
-            'সংশ্লিষ্ট ডিলার / ইউনিয়ন পরিষদ চেয়ারম্যান।',
-          ].join('\n');
+        : isAllocOmsGen || isAllocOmsSpc
+          ? [
+              'আঞ্চলিক খাদ্য নিয়ন্ত্রক, বরিশাল।',
+              'জেলা খাদ্য নিয়ন্ত্রক, বরিশাল।',
+              'উপজেলা নির্বাহী অফিসার, উজিরপুর, বরিশাল।',
+              'ভারপ্রাপ্ত কর্মকর্তা, এলএসডি, শিকারপুর, উজিরপুর, বরিশাল।',
+              'সংশ্লিষ্ট ডিলার, উজিরপুর, বরিশাল (আদেশ পালনার্থে)।',
+              'অফিস কপি।',
+            ].join('\n')
+          : [
+              'জেলা প্রশাসক, বরিশাল।',
+              'জেলা খাদ্য নিয়ন্ত্রক, বরিশাল।',
+              'উপজেলা নির্বাহী অফিসার, উজিরপুর, বরিশাল।',
+              'ভারপ্রাপ্ত কর্মকর্তা, এলএসডি, শিকারপুর, উজিরপুর, বরিশাল।',
+              'সংশ্লিষ্ট ডিলার / ইউনিয়ন পরিষদ চেয়ারম্যান।',
+            ].join('\n');
+
+  const defaultRecipient = isPakkhik
+    ? 'জেলা খাদ্য নিয়ন্ত্রক, বরিশাল।'
+    : `${officer.recvName}\n${officer.recvDesig}\n${officer.recvPlace}`;
+
+  const defaultCopySign = isPakkhik
+    ? [officer.officerDesignation, officer.officerPlace].filter(Boolean).join('\n')
+    : [officer.officerName, officer.officerDesignation, officer.officerPlace]
+        .filter(Boolean)
+        .join('\n');
 
   return {
     id: item.id,
@@ -766,23 +1188,25 @@ export function createDefaultTemplate(
     office3: officer.officeLine3,
     reportTitle: defaultReportTitle,
     subject: item.defaultSubject,
-    memoPrefix: '১৩.০১.০৬৯৪.০০৭.১৬.০১৭.০৯-',
-    memoLabel: 'স্মারক নংঃ ',
+    memoPrefix: isPakkhik ? '১৩.০১.০৬৯৪.০০৭.৬৮.০২০.৫০৬' : '১৩.০১.০৬৯৪.০০৭.১৬.০১৭.০৯-',
+    memoLabel: isPakkhik ? 'স্মারক নং-' : 'স্মারক নংঃ ',
     dateLabel: 'তারিখঃ',
     dateSuffix: 'খ্রিঃ',
-    recipientLines: `${officer.recvName}\n${officer.recvDesig}\n${officer.recvPlace}`,
+    recipientLines: defaultRecipient,
     introText: defaultIntroText,
     namePrefix: isAllocFood ? 'জনাব, ' : '',
     totalLabel: 'সর্বমোট',
     copyTitle: defaultCopyTitle,
     copyList: defaultCopyList,
-    showCopyBlock: isAnyAllocOrder,
+    showCopyBlock: isAnyAllocOrder || isPakkhik,
     showCopyMemo: true,
-    copyMemoText: isAnyAllocOrder ? 'স্মারক নং- ১৩.০১.০৬৯৪.০০৭.১৬.০১৭.০৯-{স্মারক_শেষ}' : '',
+    copyMemoText: isAnyAllocOrder
+      ? 'স্মারক নং- ১৩.০১.০৬৯৪.০০৭.১৬.০১৭.০৯-{স্মারক_শেষ}'
+      : isPakkhik
+        ? 'স্মারক নং-{স্মারক}'
+        : '',
     showCopySignature: true,
-    copySignLines: [officer.officerName, officer.officerDesignation, officer.officerPlace]
-      .filter(Boolean)
-      .join('\n'),
+    copySignLines: defaultCopySign,
     signLines: [officer.officerName, officer.officerDesignation, officer.officerPlace]
       .filter(Boolean)
       .join('\n'),
@@ -794,7 +1218,7 @@ export function createDefaultTemplate(
     marginRightMm: 10,
     marginBottomMm: 10,
     marginLeftMm: 10,
-    fontSizePt: item.kind === 'register' ? 9.5 : isAnyAllocOrder ? 10 : 10.5,
+    fontSizePt: item.kind === 'register' ? 9.5 : isAnyAllocOrder ? 10 : isPakkhik ? 10 : 10.5,
     showSignature: true,
     signatureHeightPx:
       item.kind === 'register'
@@ -815,6 +1239,3 @@ export function createDefaultTemplatesMap(
   }
   return map;
 }
-
-
-

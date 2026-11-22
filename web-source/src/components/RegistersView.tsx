@@ -368,6 +368,3 @@ export const RegistersView: React.FC<RegistersViewProps> = ({
     </div>
   );
 };
-
-
-

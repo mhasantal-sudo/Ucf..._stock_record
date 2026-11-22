@@ -7,6 +7,8 @@ import {
   type Auth,
   type User,
 } from 'firebase/auth';
+
+export type GoogleAuthUser = User;
 import firebaseConfig from '../../firebase-applet-config.json';
 import { callAndroidNativeHttp } from './gasBridge';
 
@@ -17,9 +19,9 @@ export const GOOGLE_WORKSPACE_SCOPES = [
 
 export const GOOGLE_AUTH_PROJECT_ID = firebaseConfig.projectId || '';
 export const LIVE_PWA_APP_URL =
-  'https://ais-pre-v77c74ngmmljzsnq2hzggt-222504639342.asia-northeast1.run.app';
+  'https://ais-pre-vhg5zenbz5lhi4v754b6n5-866275161577.asia-northeast1.run.app';
 export const DEV_PWA_APP_URL =
-  'https://ais-dev-v77c74ngmmljzsnq2hzggt-222504639342.asia-northeast1.run.app';
+  'https://ais-dev-vhg5zenbz5lhi4v754b6n5-866275161577.asia-northeast1.run.app';
 
 export function getApiBaseOrigin(): string {
   if (typeof window === 'undefined') return '';
@@ -457,6 +459,3 @@ export const googleLogout = async (): Promise<void> => {
   cachedAndroidUser = null;
   await auth.signOut();
 };
-
-
-

@@ -36,6 +36,15 @@ import {
   type GitHubFileEntry,
 } from './src/shared/githubPush.ts';
 import type { DeliveryOrder } from './src/types/grain.ts';
+import {
+  generateLetterFromTemplate,
+  processVoiceCommand,
+  runAccountsBillVoucherOcr,
+  runAllocationLetterOcr,
+  runDcProjectLetterOcr,
+  runDocumentOcr,
+  transcribeAudioBase64,
+} from './server/geminiAi.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -218,8 +227,260 @@ function packageAndroidProjectIntoZip(
 async function startServer() {
   const app = express();
   const httpServer = http.createServer(app);
-  app.use(express.json({ limit: '10mb' }));
-  app.use(express.urlencoded({ extended: true, limit: '10mb' }));
+  app.use(express.json({ limit: '25mb' }));
+  app.use(express.urlencoded({ extended: true, limit: '25mb' }));
+
+  // CORS & routes for Gemini AI endpoints (OCR, Letter Templates/Drafting, Voice Commands)
+  app.use('/api/ai', (req, res, next) => {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Access-Control-Allow-Methods', 'POST, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+    if (req.method === 'OPTIONS') {
+      res.status(204).end();
+      return;
+    }
+    next();
+  });
+
+  app.post('/api/ai/ocr', async (req, res) => {
+    try {
+      const body = (req.body || {}) as {
+        images?: Array<{ base64?: string; mimeType?: string }>;
+        mode?: 'auto' | 'challan' | 'letter' | 'table';
+        precision?: 'fast' | 'high';
+        extractTemplate?: boolean;
+      };
+      const images = Array.isArray(body.images)
+        ? body.images
+            .filter((img) => typeof img?.base64 === 'string' && img.base64.trim().length > 0)
+            .map((img) => ({
+              base64: String(img.base64),
+              mimeType: typeof img.mimeType === 'string' && img.mimeType ? img.mimeType : 'image/jpeg',
+            }))
+        : [];
+      if (images.length === 0) {
+        res.status(400).json({ ok: false, error: 'OCR করার জন্য ছবি বা স্ক্যান আপলোড করুন।' });
+        return;
+      }
+      const result = await runDocumentOcr({
+        images,
+        mode: body.mode || 'auto',
+        precision: body.precision === 'high' ? 'high' : 'fast',
+        extractTemplate: Boolean(body.extractTemplate),
+      });
+      res.json({ ok: true, result });
+    } catch (err) {
+      const status =
+        typeof err === 'object' && err !== null && 'statusCode' in err
+          ? Number((err as { statusCode?: number }).statusCode) || 500
+          : 500;
+      res.status(status).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'OCR প্রসেসিং ব্যর্থ হয়েছে।',
+      });
+    }
+  });
+
+  app.post('/api/ai/ocr-dc-projects', async (req, res) => {
+    try {
+      const body = (req.body || {}) as {
+        images?: Array<{ base64?: string; mimeType?: string }>;
+        category?: string;
+        unionsList?: string[];
+        precision?: 'fast' | 'high';
+      };
+      const images = Array.isArray(body.images)
+        ? body.images
+            .filter((img) => typeof img?.base64 === 'string' && img.base64.trim().length > 0)
+            .map((img) => ({
+              base64: String(img.base64),
+              mimeType: typeof img.mimeType === 'string' && img.mimeType ? img.mimeType : 'image/jpeg',
+            }))
+        : [];
+      if (images.length === 0) {
+        res.status(400).json({ ok: false, error: 'স্ক্যান করার জন্য অন্তত একটি ছবি বা PDF দিন।' });
+        return;
+      }
+      const result = await runDcProjectLetterOcr({
+        images,
+        category: body.category,
+        unionsList: Array.isArray(body.unionsList) ? body.unionsList : [],
+        precision: body.precision === 'high' ? 'high' : 'fast',
+      });
+      res.json({ ok: true, result });
+    } catch (err) {
+      const status =
+        typeof err === 'object' && err !== null && 'statusCode' in err
+          ? Number((err as { statusCode?: number }).statusCode) || 500
+          : 500;
+      res.status(status).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'ডিসি প্রকল্প পত্র স্ক্যান করা যায়নি।',
+      });
+    }
+  });
+
+  app.post('/api/ai/ocr-accounts-bill', async (req, res) => {
+    try {
+      const body = (req.body || {}) as {
+        images?: Array<{ base64?: string; mimeType?: string }>;
+        sectorCode?: string;
+        sectorName?: string;
+        officeName?: string;
+        precision?: 'fast' | 'high';
+      };
+      const images = Array.isArray(body.images)
+        ? body.images
+            .filter((img) => typeof img?.base64 === 'string' && img.base64.trim().length > 0)
+            .map((img) => ({
+              base64: String(img.base64),
+              mimeType: typeof img.mimeType === 'string' && img.mimeType ? img.mimeType : 'image/jpeg',
+            }))
+        : [];
+      if (images.length === 0) {
+        res.status(400).json({ ok: false, error: 'স্ক্যান করার জন্য বিল বা ভাউচারের ছবি বা PDF দিন।' });
+        return;
+      }
+      const result = await runAccountsBillVoucherOcr({
+        images,
+        sectorCode: body.sectorCode,
+        sectorName: body.sectorName,
+        officeName: body.officeName,
+        precision: body.precision === 'high' ? 'high' : 'fast',
+      });
+      res.json({ ok: true, result });
+    } catch (err) {
+      const status =
+        typeof err === 'object' && err !== null && 'statusCode' in err
+          ? Number((err as { statusCode?: number }).statusCode) || 500
+          : 500;
+      res.status(status).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'বিল বা ভাউচার স্ক্যান করা যায়নি।',
+      });
+    }
+  });
+
+  app.post('/api/ai/ocr-allocation', async (req, res) => {
+    try {
+      const body = (req.body || {}) as {
+        images?: Array<{ base64?: string; mimeType?: string }>;
+        stage?: 'ministry' | 'dc' | 'uno' | 'ucf';
+        category?: string;
+        officePlaceHint?: string;
+        availableCategories?: string[];
+        unionsList?: string[];
+        recipientsList?: Array<{
+          name: string;
+          unionName?: string;
+          salesCenter?: string;
+        }>;
+        precision?: 'fast' | 'high';
+      };
+      const images = Array.isArray(body.images)
+        ? body.images
+            .filter((img) => typeof img?.base64 === 'string' && img.base64.trim().length > 0)
+            .map((img) => ({
+              base64: String(img.base64),
+              mimeType: typeof img.mimeType === 'string' && img.mimeType ? img.mimeType : 'image/jpeg',
+            }))
+        : [];
+      if (images.length === 0) {
+        res.status(400).json({ ok: false, error: 'স্ক্যান করার জন্য অন্তত একটি ছবি বা PDF দিন।' });
+        return;
+      }
+      const stage =
+        body.stage === 'dc' || body.stage === 'uno' || body.stage === 'ucf'
+          ? body.stage
+          : 'ministry';
+      const result = await runAllocationLetterOcr({
+        images,
+        stage,
+        category: body.category,
+        officePlaceHint: body.officePlaceHint,
+        availableCategories: Array.isArray(body.availableCategories) ? body.availableCategories : [],
+        unionsList: Array.isArray(body.unionsList) ? body.unionsList : [],
+        recipientsList: Array.isArray(body.recipientsList) ? body.recipientsList : [],
+        precision: body.precision === 'high' ? 'high' : 'fast',
+      });
+      res.json({ ok: true, result });
+    } catch (err) {
+      const status =
+        typeof err === 'object' && err !== null && 'statusCode' in err
+          ? Number((err as { statusCode?: number }).statusCode) || 500
+          : 500;
+      res.status(status).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'বরাদ্দপত্র স্ক্যান করা যায়নি।',
+      });
+    }
+  });
+
+  app.post('/api/ai/generate-letter', async (req, res) => {
+    try {
+      const body = (req.body || {}) as Parameters<typeof generateLetterFromTemplate>[0];
+      if (!body || !body.template) {
+        res.status(400).json({ ok: false, error: 'পত্রের টেমপ্লেট পাওয়া যায়নি।' });
+        return;
+      }
+      const result = await generateLetterFromTemplate(body);
+      res.json({ ok: true, result });
+    } catch (err) {
+      const status =
+        typeof err === 'object' && err !== null && 'statusCode' in err
+          ? Number((err as { statusCode?: number }).statusCode) || 500
+          : 500;
+      res.status(status).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'পত্র তৈরি ব্যর্থ হয়েছে।',
+      });
+    }
+  });
+
+  app.post('/api/ai/transcribe', async (req, res) => {
+    try {
+      const body = (req.body || {}) as { audioBase64?: string; mimeType?: string };
+      if (!body.audioBase64) {
+        res.status(400).json({ ok: false, error: 'অডিও ডেটা পাওয়া যায়নি।' });
+        return;
+      }
+      const transcript = await transcribeAudioBase64(
+        body.audioBase64,
+        body.mimeType || 'audio/webm'
+      );
+      res.json({ ok: true, result: { transcript } });
+    } catch (err) {
+      const status =
+        typeof err === 'object' && err !== null && 'statusCode' in err
+          ? Number((err as { statusCode?: number }).statusCode) || 500
+          : 500;
+      res.status(status).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'ভয়েস ট্রান্সক্রাইব ব্যর্থ হয়েছে।',
+      });
+    }
+  });
+
+  app.post('/api/ai/voice-command', async (req, res) => {
+    try {
+      const body = (req.body || {}) as Parameters<typeof processVoiceCommand>[0];
+      if (!body.transcript && !body.audioBase64) {
+        res.status(400).json({ ok: false, error: 'ভয়েস কমান্ড বা টেক্সট দিন।' });
+        return;
+      }
+      const result = await processVoiceCommand(body);
+      res.json({ ok: true, result });
+    } catch (err) {
+      const status =
+        typeof err === 'object' && err !== null && 'statusCode' in err
+          ? Number((err as { statusCode?: number }).statusCode) || 500
+          : 500;
+      res.status(status).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'ভয়েস কমান্ড প্রসেস করা যায়নি।',
+      });
+    }
+  });
 
   app.use('/api/external-dos', (req, res, next) => {
     res.setHeader('Access-Control-Allow-Origin', '*');
@@ -1242,6 +1503,3 @@ async function startServer() {
 }
 
 startServer();
-
-
-

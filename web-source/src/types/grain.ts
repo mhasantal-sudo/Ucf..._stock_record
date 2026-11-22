@@ -285,6 +285,12 @@ export const DEFAULT_MAIN_APPS_SCRIPT_URL =
 export const DEFAULT_ALLOCATION_APPS_SCRIPT_URL =
   'https://script.google.com/macros/s/AKfycbwADMUG-K45lJQBzZXJJleUO4Lp3foN7YdkJMo3EqTxGkkS2bzuIpKvCCh8c43OO7ELng/exec';
 
+export const DEFAULT_ALLOCATION_SPREADSHEET_ID =
+  '1uJkb4qs5cAHb78tJA9hmKuUCz5boDcSwKJ0X4dcmO4Q';
+
+export const SOURCE_DATA_SPREADSHEET_ID =
+  '1yKJwuTgMOsfHnzxC9-9OSBIgHc9tha_6RcxjpDvsOEo';
+
 export type GasBridgeStatus = 'idle' | 'connected' | 'needs_bridge' | 'error';
 
 export interface GasFiscalYear {
@@ -525,6 +531,3 @@ export interface SheetWriteConfirmRequest {
   isDestructive?: boolean;
   confirmLabel?: string;
 }
-
-
-

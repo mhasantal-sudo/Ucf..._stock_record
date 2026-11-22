@@ -1023,6 +1023,3 @@ export function generateProjectReadme(config: AndroidAppConfig): string {
 4. রিপোজিটরির **Actions** ট্যাবে গিয়ে **Build Android APK** বিল্ড শেষ হলে **Artifacts** থেকে \`app-debug.apk\` ডাউনলোড করে ইনস্টল করুন।
 `;
 }
-
-
-

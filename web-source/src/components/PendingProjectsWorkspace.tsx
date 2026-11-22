@@ -5,11 +5,14 @@ import {
   Check,
   CheckCircle2,
   ClipboardCheck,
+  FileText,
   FolderKanban,
   KeyRound,
+  Loader2,
   Lock,
   Pencil,
   RefreshCw,
+  ScanText,
   Trash2,
   Unlock,
   Users,
@@ -21,11 +24,13 @@ import {
   type OfficerProfileSettings,
 } from '../types/allocation';
 import {
+  bnToEnDigits,
   formatBnDate,
   formatBnInt,
   formatBnQty,
   normMemoNo,
   parseNum,
+  round3,
   toBnDigits,
   todayIsoDate,
 } from '../shared/bnUtils';
@@ -35,7 +40,17 @@ import {
   matchesProjectPin,
   type EnrichedPendingProject,
 } from '../shared/projectHelpers';
+import { prepareImageForOcr, runAiAllocationOcr } from '../shared/aiClient';
+import {
+  compressLetterPageForArchive,
+  resolveScannedLetterForRecord,
+  saveScannedLetter,
+  useScannedLettersIndex,
+  type ScannedLetterPage,
+  type ScannedLetterRecord,
+} from '../shared/scannedLetterStore';
 import type { ActionResult } from '../store/useAllocationStore';
+import { ScannedLetterViewerModal } from './ScannedLetterViewerModal';
 
 interface PendingProjectsWorkspaceProps {
   db: AllocationDatabase;
@@ -52,6 +67,7 @@ interface PendingProjectsWorkspaceProps {
     sourceMemo: string;
     unoMemo: string;
     unoDate: string;
+    scannedLetterId?: string;
     rows: Array<{
       unionName: string;
       recipientName: string;
@@ -171,6 +187,13 @@ export const PendingProjectsWorkspace: React.FC<PendingProjectsWorkspaceProps> =
   const tabBtnRefs = useRef<Partial<Record<PendingViewTab, HTMLButtonElement | null>>>({});
   const programmaticScrollRef = useRef(false);
   const programmaticTimerRef = useRef<number | null>(null);
+
+  // Compact UNO letter scanner & viewer
+  const { version: scannedLettersVersion } = useScannedLettersIndex();
+  const [viewingLetter, setViewingLetter] = useState<ScannedLetterRecord | null>(null);
+  const [pendingScanPages, setPendingScanPages] = useState<ScannedLetterPage[] | null>(null);
+  const [scanBusy, setScanBusy] = useState(false);
+  const scanInputRef = useRef<HTMLInputElement | null>(null);
 
   const hasPassword = Boolean((db.officer.lockPin || '').trim());
   const effectiveUnlocked = !hasPassword || isUnlocked;
@@ -377,6 +400,124 @@ export const PendingProjectsWorkspace: React.FC<PendingProjectsWorkspaceProps> =
     );
   };
 
+  const handleScanPendingLetter = async (fileList: FileList | null) => {
+    if (!fileList || fileList.length === 0) return;
+    const files = Array.from(fileList).slice(0, 6);
+    setScanBusy(true);
+    try {
+      const processed = await Promise.all(
+        files.map(async (f) => {
+          const [ocrPrep, archived] = await Promise.all([
+            prepareImageForOcr(f, true),
+            compressLetterPageForArchive(f),
+          ]);
+          return { ocrPrep, archived };
+        })
+      );
+      const ocrImages = processed
+        .map((x) => ({ base64: x.ocrPrep.base64, mimeType: x.ocrPrep.mimeType }))
+        .filter((x) => x.base64.trim().length > 0);
+      const archivedPages = processed
+        .map((x) => x.archived)
+        .filter((x) => x.dataUrl.trim().length > 0);
+
+      if (ocrImages.length === 0) {
+        setFeedback({ ok: false, text: 'ফাইল পড়া যায়নি।' });
+        return;
+      }
+      if (archivedPages.length > 0) setPendingScanPages(archivedPages);
+
+      const targetCat: AllocationCategory = catFilter === 'ALL' ? PROJECT_CATEGORIES[0] : catFilter;
+      const ocrRes = await runAiAllocationOcr({
+        images: ocrImages,
+        stage: 'uno',
+        category: targetCat,
+        officePlaceHint: db.officer.officerPlace || '',
+        availableCategories: PROJECT_CATEGORIES,
+        unionsList: db.officer.unions || [],
+        recipientsList: allPendingProjects.map((ep) => ({
+          name: `${ep.project.projectNo} ${ep.project.presidentName || ep.project.projectName}`,
+          unionName: ep.project.unionName,
+        })),
+        precision: 'fast',
+      });
+
+      const validIso = /^\d{4}-\d{2}-\d{2}$/.test((ocrRes.memoDateIso || '').trim())
+        ? ocrRes.memoDateIso.trim()
+        : '';
+      if (ocrRes.memoNo) setUnoMemo(ocrRes.memoNo.trim());
+      if (validIso) setUnoDate(validIso);
+
+      const cleanText = (s: string) =>
+        bnToEnDigits(s || '')
+          .toLowerCase()
+          .replace(/[.,/#!$%^&*;:{}=\-_`~()'"।|]/g, ' ')
+          .replace(/\s+/g, ' ')
+          .trim();
+
+      const scoreMatch = (q: string, c: string) => {
+        const a = cleanText(q);
+        const b = cleanText(c);
+        if (!a || !b) return 0;
+        if (a === b) return 100;
+        if (b.includes(a) || a.includes(b)) return 65;
+        const toks = a.split(' ').filter((t) => t.length >= 2);
+        const cSet = new Set(b.split(' ').filter((t) => t.length >= 2));
+        let sc = 0;
+        for (const t of toks) {
+          if (cSet.has(t) || b.includes(t)) sc += 18;
+        }
+        return sc;
+      };
+
+      const extracted = ocrRes.allocations || [];
+      if (extracted.length > 0) {
+        setDraftByProject((prev) => {
+          const next = { ...prev };
+          for (const row of extracted) {
+            let bestItem: EnrichedPendingProject | null = null;
+            let bestScore = 0;
+            for (const ep of allPendingProjects) {
+              const p = ep.project;
+              const noBonus =
+                row.projectNo && normMemoNo(row.projectNo) === normMemoNo(p.projectNo) ? 80 : 0;
+              const sc =
+                noBonus +
+                scoreMatch(row.projectName, p.projectName) +
+                scoreMatch(row.recipientName, p.presidentName) * 0.6 +
+                (scoreMatch(row.unionName, p.unionName) >= 40 ? 20 : 0);
+              if (sc > bestScore) {
+                bestScore = sc;
+                bestItem = ep;
+              }
+            }
+            if (bestItem && bestScore >= 30) {
+              const qtyVal =
+                row.allocationQtyMt > 0 ? round3(row.allocationQtyMt) : bestItem.pendingQty;
+              next[bestItem.project.id] = {
+                unoMemo: (ocrRes.memoNo || unoMemo).trim(),
+                unoDate: validIso || unoDate,
+                presidentName:
+                  (row.recipientName || '').trim() || bestItem.project.presidentName || '',
+                qty: qtyVal.toFixed(3),
+              };
+            }
+          }
+          return next;
+        });
+      }
+
+      setFeedback({ ok: true, text: 'পত্রের তথ্য বসানো হয়েছে। যাচাই করে সংরক্ষণ করুন।' });
+    } catch (err) {
+      setFeedback({
+        ok: false,
+        text: err instanceof Error ? err.message : 'পত্র স্ক্যান করা যায়নি।',
+      });
+    } finally {
+      setScanBusy(false);
+    }
+  };
+
   const handleSaveSingleProject = (item: EnrichedPendingProject) => {
     if (!effectiveUnlocked) {
       setFeedback({ ok: false, text: 'সেভ করতে প্রথমে পাসওয়ার্ড দিয়ে আনলক করুন।' });
@@ -397,11 +538,16 @@ export const PendingProjectsWorkspace: React.FC<PendingProjectsWorkspaceProps> =
       return;
     }
 
+    const scannedLetterId = pendingScanPages?.length
+      ? `ltr-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`
+      : undefined;
+
     const res = onSaveUNOBatch({
       category: item.project.category,
       sourceMemo: item.project.dcMemo,
       unoMemo: useMemoNo,
       unoDate: useDate,
+      scannedLetterId,
       rows: [
         {
           unionName: item.project.unionName,
@@ -417,6 +563,17 @@ export const PendingProjectsWorkspace: React.FC<PendingProjectsWorkspaceProps> =
       text: res.ok ? res.message || 'প্রকল্প বরাদ্দ সেভ হয়েছে।' : res.error || 'সেভ করা যায়নি।',
     });
     if (res.ok) {
+      if (scannedLetterId && pendingScanPages?.length) {
+        void saveScannedLetter({
+          id: scannedLetterId,
+          stage: 'uno',
+          category: item.project.category,
+          memoNo: useMemoNo,
+          memoDate: useDate,
+          pages: pendingScanPages,
+        });
+        setPendingScanPages(null);
+      }
       setUnoMemo(useMemoNo);
       setUnoDate(useDate);
       setExpandedProjectId(null);
@@ -567,9 +724,16 @@ export const PendingProjectsWorkspace: React.FC<PendingProjectsWorkspaceProps> =
           <div className="p-3.5 sm:p-4 space-y-2.5">
             {/* Top Meta + Qty */}
             <div className="flex items-start justify-between gap-2.5">
-              <button
-                type="button"
+              <div
+                role="button"
+                tabIndex={0}
                 onClick={() => handleSelectProject(item)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault();
+                    handleSelectProject(item);
+                  }
+                }}
                 className="flex-1 min-w-0 text-left cursor-pointer"
               >
                 <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs font-bold text-[#E2136E]">
@@ -584,11 +748,38 @@ export const PendingProjectsWorkspace: React.FC<PendingProjectsWorkspaceProps> =
                 </div>
                 <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-xs text-slate-600 mt-1 tabular-nums">
                   <span>ডিসি স্মারক: {toBnDigits(p.dcMemo)}</span>
+                  {(() => {
+                    void scannedLettersVersion;
+                    const dcLetter = resolveScannedLetterForRecord({
+                      stage: 'dc',
+                      category: p.category,
+                      memoNo: p.dcMemo,
+                    });
+                    if (!dcLetter) return null;
+                    return (
+                      <button
+                        type="button"
+                        data-no-pager-drag="true"
+                        onPointerDown={(e) => e.stopPropagation()}
+                        onMouseDown={(e) => e.stopPropagation()}
+                        onTouchStart={(e) => e.stopPropagation()}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setViewingLetter(dcLetter);
+                        }}
+                        className="inline-flex items-center gap-1 rounded border border-indigo-200 bg-indigo-50/90 hover:bg-indigo-100 px-1.5 py-0.5 text-[10px] font-bold text-indigo-700 cursor-pointer shrink-0"
+                        title="স্ক্যানকৃত ডিসি পত্র দেখুন"
+                      >
+                        <FileText className="h-3 w-3" />
+                        <span>পত্র দেখুন</span>
+                      </button>
+                    );
+                  })()}
                   {item.dcDate && <span>({formatBnDate(item.dcDate)})</span>}
                   <span>· অর্থবছর: {item.fiscalYear}</span>
                   {p.presidentName && <span>· সভাপতি: {p.presidentName}</span>}
                 </div>
-              </button>
+              </div>
 
               <div className="flex flex-col items-end gap-1.5 shrink-0 tabular-nums">
                 <span className="text-sm sm:text-base font-extrabold text-[#E2136E]">
@@ -1139,29 +1330,101 @@ export const PendingProjectsWorkspace: React.FC<PendingProjectsWorkspaceProps> =
 
       {/* Shared UNO Memo & Date Defaults Bar */}
       {effectiveUnlocked && projectsLoaded && (
-        <div className="rounded-2xl border border-slate-200 bg-white p-3 grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-xs">
-          <div>
-            <label className="block font-bold text-slate-700 mb-1">
-              ডিফল্ট ইউএনও উপবরাদ্দ স্মারক নং (একসাথে সব প্রকল্পে বসবে)
-            </label>
-            <input
-              type="text"
-              value={unoMemo}
-              onChange={(e) => setUnoMemo(e.target.value)}
-              placeholder="যেমন: ০৫.১০.০৬৯৪..."
-              className="w-full min-h-[42px] rounded-xl border border-slate-300 px-3 py-2 focus:outline-none focus:border-[#E2136E]"
-            />
+        <div className="rounded-2xl border border-slate-200 bg-white p-3 space-y-2.5 text-xs">
+          <div className="flex items-center justify-between gap-2">
+            <span className="font-bold text-slate-800">ডিফল্ট ইউএনও স্মারক ও তারিখ</span>
+            <div className="inline-flex items-center gap-1.5 shrink-0">
+              <input
+                ref={scanInputRef}
+                type="file"
+                accept="image/*,application/pdf"
+                multiple
+                onChange={(e) => {
+                  void handleScanPendingLetter(e.target.files);
+                  e.target.value = '';
+                }}
+                className="hidden"
+              />
+              {pendingScanPages && pendingScanPages.length > 0 && (
+                <span className="inline-flex items-center gap-1 rounded-lg border border-indigo-200 bg-indigo-50 px-1.5 py-1 text-[10px] font-bold text-indigo-800">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setViewingLetter({
+                        id: 'preview-pending-uno',
+                        stage: 'uno',
+                        category: catFilter === 'ALL' ? PROJECT_CATEGORIES[0] : catFilter,
+                        memoNo: unoMemo || 'প্রিভিউ',
+                        memoDate: unoDate,
+                        pages: pendingScanPages,
+                        totalBytes: pendingScanPages.reduce((s, p) => s + (p.bytes || 0), 0),
+                        createdAt: new Date().toISOString(),
+                      })
+                    }
+                    className="inline-flex items-center gap-0.5 hover:underline cursor-pointer"
+                  >
+                    <FileText className="h-3 w-3" />
+                    <span>
+                      {toBnDigits(
+                        Math.max(
+                          1,
+                          Math.round(
+                            pendingScanPages.reduce((s, p) => s + (p.bytes || 0), 0) / 1024
+                          )
+                        )
+                      )}{' '}
+                      KB
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setPendingScanPages(null)}
+                    aria-label="সংযুক্ত পত্র বাদ দিন"
+                    className="text-indigo-500 hover:text-rose-600 cursor-pointer"
+                  >
+                    <X className="h-3 w-3" />
+                  </button>
+                </span>
+              )}
+              <button
+                type="button"
+                disabled={scanBusy}
+                onClick={() => scanInputRef.current?.click()}
+                className="inline-flex items-center gap-1 rounded-lg border border-indigo-300 bg-indigo-50 hover:bg-indigo-100 disabled:opacity-50 px-2.5 py-1 text-[11px] font-bold text-indigo-800 cursor-pointer shrink-0"
+              >
+                {scanBusy ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <ScanText className="h-3.5 w-3.5" />
+                )}
+                <span>{scanBusy ? 'স্ক্যান হচ্ছে...' : 'স্ক্যান'}</span>
+              </button>
+            </div>
           </div>
-          <div>
-            <label className="block font-bold text-slate-700 mb-1">
-              ডিফল্ট উপবরাদ্দ তারিখ
-            </label>
-            <input
-              type="date"
-              value={unoDate}
-              onChange={(e) => setUnoDate(e.target.value)}
-              className="w-full min-h-[42px] rounded-xl border border-slate-300 px-3 py-2 focus:outline-none focus:border-[#E2136E]"
-            />
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+            <div>
+              <label className="block font-bold text-slate-700 mb-1">
+                ডিফল্ট ইউএনও উপবরাদ্দ স্মারক নং (একসাথে সব প্রকল্পে বসবে)
+              </label>
+              <input
+                type="text"
+                value={unoMemo}
+                onChange={(e) => setUnoMemo(e.target.value)}
+                placeholder="যেমন: ০৫.১০.০৬৯৪..."
+                className="w-full min-h-[42px] rounded-xl border border-slate-300 px-3 py-2 focus:outline-none focus:border-[#E2136E]"
+              />
+            </div>
+            <div>
+              <label className="block font-bold text-slate-700 mb-1">
+                ডিফল্ট উপবরাদ্দ তারিখ
+              </label>
+              <input
+                type="date"
+                value={unoDate}
+                onChange={(e) => setUnoDate(e.target.value)}
+                className="w-full min-h-[42px] rounded-xl border border-slate-300 px-3 py-2 focus:outline-none focus:border-[#E2136E]"
+              />
+            </div>
           </div>
         </div>
       )}
@@ -1395,9 +1658,40 @@ export const PendingProjectsWorkspace: React.FC<PendingProjectsWorkspaceProps> =
                                     />
                                   </div>
                                 ) : (
-                                  <div className="text-[11px] text-slate-600">
-                                    ইউএনও: {toBnDigits(u.unoMemo)} ({formatBnDate(u.unoDate)})
-                                  </div>
+                                  (() => {
+                                    void scannedLettersVersion;
+                                    const letter = resolveScannedLetterForRecord({
+                                      scannedLetterId: u.scannedLetterId,
+                                      stage: 'uno',
+                                      category: u.category,
+                                      memoNo: u.unoMemo,
+                                    });
+                                    return (
+                                      <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-slate-600">
+                                        <span>
+                                          ইউএনও: {toBnDigits(u.unoMemo)} ({formatBnDate(u.unoDate)})
+                                        </span>
+                                        {letter && (
+                                          <button
+                                            type="button"
+                                            data-no-pager-drag="true"
+                                            onPointerDown={(e) => e.stopPropagation()}
+                                            onMouseDown={(e) => e.stopPropagation()}
+                                            onTouchStart={(e) => e.stopPropagation()}
+                                            onClick={(e) => {
+                                              e.stopPropagation();
+                                              setViewingLetter(letter);
+                                            }}
+                                            className="inline-flex items-center gap-1 rounded border border-indigo-200 bg-indigo-50/90 hover:bg-indigo-100 px-1.5 py-0.5 text-[10px] font-bold text-indigo-700 cursor-pointer shrink-0"
+                                            title="স্ক্যানকৃত মূল পত্র দেখুন"
+                                          >
+                                            <FileText className="h-3 w-3" />
+                                            <span>পত্র দেখুন</span>
+                                          </button>
+                                        )}
+                                      </div>
+                                    );
+                                  })()
                                 )}
                               </td>
                               <td className="py-2 px-2.5">
@@ -1519,9 +1813,11 @@ export const PendingProjectsWorkspace: React.FC<PendingProjectsWorkspaceProps> =
           </div>
         </>
       )}
+
+      <ScannedLetterViewerModal
+        letter={viewingLetter}
+        onClose={() => setViewingLetter(null)}
+      />
     </div>
   );
 };
-
-
-

@@ -557,6 +557,3 @@ export const SourceCodeCopyModal: React.FC<SourceCodeCopyModalProps> = ({
     </div>
   );
 };
-
-
-

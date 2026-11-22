@@ -325,6 +325,3 @@ export async function getPublicSpreadsheetMetadata(
     gidMap,
   };
 }
-
-
-

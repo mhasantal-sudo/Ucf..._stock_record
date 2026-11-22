@@ -57,6 +57,3 @@ export function usePWAInstall() {
     install,
   };
 }
-
-
-

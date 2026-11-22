@@ -48,7 +48,11 @@ import {
   type ReportTemplateConfig,
   type ReportTemplateId,
 } from '../types/allocation';
-import type { DriveSpreadsheetFile } from '../types/grain';
+import {
+  DEFAULT_ALLOCATION_APPS_SCRIPT_URL,
+  SOURCE_DATA_SPREADSHEET_ID,
+  type DriveSpreadsheetFile,
+} from '../types/grain';
 import { buildRegisterData } from '../shared/allocReportEngine';
 import { DEFAULT_ANDROID_CONFIG } from '../shared/androidConfig';
 import {
@@ -96,6 +100,8 @@ interface AllocationSettingsViewProps {
   onGoogleSignOut: () => Promise<void>;
   onCancelGoogleSignIn?: () => void;
   onAutoDetectDrive?: () => Promise<ActionResult>;
+  onCreateMainSheet?: (title?: string) => Promise<ActionResult>;
+  onImportFromSourceSheet?: (sourceIdOrUrl?: string) => Promise<ActionResult>;
   onSyncFromSheet: (
     idOrUrl?: string,
     challanIdOrUrl?: string,
@@ -362,6 +368,8 @@ export const AllocationSettingsView: React.FC<AllocationSettingsViewProps> = ({
   onGoogleSignOut,
   onCancelGoogleSignIn,
   onAutoDetectDrive,
+  onCreateMainSheet,
+  onImportFromSourceSheet,
   onSyncFromSheet,
   onPushToSheet,
   onUpdateSheetsConfig,
@@ -392,6 +400,9 @@ export const AllocationSettingsView: React.FC<AllocationSettingsViewProps> = ({
   const [confirmClearLocal, setConfirmClearLocal] = useState(false);
   const [recoveryPasteText, setRecoveryPasteText] = useState('');
   const [sheetInput, setSheetInput] = useState(sheetsConfig.spreadsheetId || '');
+  const [sourceSheetInput, setSourceSheetInput] = useState(
+    sheetsConfig.sourceSpreadsheetId || SOURCE_DATA_SPREADSHEET_ID
+  );
   const [challanSheetInput, setChallanSheetInput] = useState(
     sheetsConfig.challanSpreadsheetId || ''
   );
@@ -410,11 +421,13 @@ export const AllocationSettingsView: React.FC<AllocationSettingsViewProps> = ({
 
   useEffect(() => {
     setSheetInput(sheetsConfig.spreadsheetId || '');
+    setSourceSheetInput(sheetsConfig.sourceSpreadsheetId || SOURCE_DATA_SPREADSHEET_ID);
     setChallanSheetInput(sheetsConfig.challanSpreadsheetId || '');
     setChallanUrlInput(sheetsConfig.challanAppsScriptUrl || '');
     setMainGasUrlInput(sheetsConfig.appsScriptUrl || '');
   }, [
     sheetsConfig.spreadsheetId,
+    sheetsConfig.sourceSpreadsheetId,
     sheetsConfig.challanSpreadsheetId,
     sheetsConfig.challanAppsScriptUrl,
     sheetsConfig.appsScriptUrl,
@@ -545,9 +558,14 @@ export const AllocationSettingsView: React.FC<AllocationSettingsViewProps> = ({
   }, [selectedTemplateId, db]);
 
   const showRes = (res: ActionResult) => {
+    const text = res.ok
+      ? res.warning
+        ? `${res.message || 'সম্পন্ন হয়েছে।'} (${res.warning})`
+        : res.message || 'সম্পন্ন হয়েছে।'
+      : res.error || 'ব্যর্থ হয়েছে।';
     setFeedback({
       ok: res.ok,
-      text: res.ok ? res.message || 'সম্পন্ন হয়েছে।' : res.error || 'ব্যর্থ হয়েছে।',
+      text,
     });
   };
 
@@ -962,6 +980,51 @@ export const AllocationSettingsView: React.FC<AllocationSettingsViewProps> = ({
               </div>
             )}
 
+            {onImportFromSourceSheet && (
+              <div className="rounded-xl border border-emerald-200 bg-emerald-50/70 p-4 space-y-2.5">
+                <div className="flex flex-wrap items-start justify-between gap-2">
+                  <div>
+                    <div className="text-xs sm:text-sm font-bold text-emerald-950">
+                      উৎস শিট থেকে সকল ডেটা এনে পূরণ (Source Data Sheet)
+                    </div>
+                    <p className="text-[11px] text-emerald-900/85 mt-0.5 leading-relaxed">
+                      এই শিটের সকল বরাদ্দ, উপবরাদ্দ, ডিও, চালান, এলএসডি ও অর্থ তথ্য সরাসরি অ্যাপে পূরণ হবে এবং এখানকার সব নতুন/সংগৃহীত ডেটা আপনার মূল অ্যাপ ও মূল Google Sheet-এ সেভ হবে।
+                    </p>
+                  </div>
+                  {sheetsConfig.sourceSpreadsheetName && (
+                    <span className="rounded-lg border border-emerald-300 bg-white px-2.5 py-1 text-[11px] font-bold text-emerald-900">
+                      {sheetsConfig.sourceSpreadsheetName}
+                    </span>
+                  )}
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <input
+                    type="text"
+                    value={sourceSheetInput}
+                    onChange={(e) => setSourceSheetInput(e.target.value)}
+                    placeholder={SOURCE_DATA_SPREADSHEET_ID}
+                    className="flex-1 min-w-[220px] rounded-lg border border-emerald-300 bg-white px-3 py-2 text-xs font-mono"
+                  />
+                  <button
+                    type="button"
+                    disabled={isSyncingSheets}
+                    onClick={async () => {
+                      const parsedSrc =
+                        extractSpreadsheetId(sourceSheetInput) || SOURCE_DATA_SPREADSHEET_ID;
+                      onUpdateSheetsConfig({ sourceSpreadsheetId: parsedSrc });
+                      const r = await onImportFromSourceSheet(parsedSrc);
+                      showRes(r);
+                    }}
+                    className="min-h-[40px] inline-flex items-center gap-1.5 rounded-xl bg-emerald-700 hover:bg-emerald-800 disabled:opacity-50 px-4 py-2 text-xs font-bold text-white cursor-pointer"
+                  >
+                    <RefreshCw className={`h-3.5 w-3.5 ${isSyncingSheets ? 'animate-spin' : ''}`} />
+                    <span>উৎস শিট থেকে সকল ডেটা পূরণ করুন</span>
+                  </button>
+                </div>
+              </div>
+            )}
+
             <form
               onSubmit={async (e) => {
                 e.preventDefault();
@@ -1065,14 +1128,25 @@ export const AllocationSettingsView: React.FC<AllocationSettingsViewProps> = ({
                   <label className="block text-xs font-bold text-slate-900">
                     ৪. মূল শিট Save/Push Apps Script Web App URL (গুগল লগইন ছাড়াই স্বয়ংক্রিয়ভাবে শিটে সেভ করতে):
                   </label>
-                  <button
-                    type="button"
-                    onClick={() => setShowMainGasCode((v) => !v)}
-                    className="inline-flex items-center gap-1 rounded-lg border border-rose-300 bg-white hover:bg-rose-50 px-2.5 py-1 text-[11px] font-bold text-[#E2136E] cursor-pointer"
-                  >
-                    <FileCode2 className="h-3.5 w-3.5" />
-                    <span>{showMainGasCode ? 'কোড লুকান' : 'Apps Script কোড দেখুন ও কপি করুন'}</span>
-                  </button>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {!mainGasUrlInput.trim() && (
+                      <button
+                        type="button"
+                        onClick={() => setMainGasUrlInput(DEFAULT_ALLOCATION_APPS_SCRIPT_URL)}
+                        className="inline-flex items-center gap-1 rounded-lg border border-emerald-300 bg-white hover:bg-emerald-50 px-2.5 py-1 text-[11px] font-bold text-emerald-800 cursor-pointer"
+                      >
+                        <span>মূল অ্যাপের লিংক বসান</span>
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => setShowMainGasCode((v) => !v)}
+                      className="inline-flex items-center gap-1 rounded-lg border border-rose-300 bg-white hover:bg-rose-50 px-2.5 py-1 text-[11px] font-bold text-[#E2136E] cursor-pointer"
+                    >
+                      <FileCode2 className="h-3.5 w-3.5" />
+                      <span>{showMainGasCode ? 'কোড লুকান' : 'Apps Script কোড দেখুন ও কপি করুন'}</span>
+                    </button>
+                  </div>
                 </div>
                 <input
                   type="url"
@@ -1271,6 +1345,21 @@ export const AllocationSettingsView: React.FC<AllocationSettingsViewProps> = ({
                   >
                     <Search className="h-3.5 w-3.5" />
                     <span>Google Drive থেকে শিট খুঁজুন</span>
+                  </button>
+                )}
+
+                {hasGoogleToken && onCreateMainSheet && (
+                  <button
+                    type="button"
+                    disabled={isSyncingSheets}
+                    onClick={async () => {
+                      const r = await onCreateMainSheet();
+                      showRes(r);
+                    }}
+                    className="min-h-[44px] inline-flex items-center gap-1.5 rounded-xl border border-emerald-300 bg-emerald-50 hover:bg-emerald-100 disabled:opacity-50 px-3.5 py-2 text-xs font-bold text-emerald-900 cursor-pointer"
+                  >
+                    <Plus className="h-3.5 w-3.5" />
+                    <span>নতুন মূল Google Sheet তৈরি করুন</span>
                   </button>
                 )}
 
@@ -1782,6 +1871,12 @@ export const AllocationSettingsView: React.FC<AllocationSettingsViewProps> = ({
                 {[
                   '{মাস}',
                   '{বছর}',
+                  '{তারিখ}',
+                  '{পক্ষ}',
+                  '{সময়কাল}',
+                  '{পরিদর্শন_বহি}',
+                  '{স্মারক}',
+                  '{এলএসডি}',
                   '{মন্ত্রণালয়_তারিখ}',
                   '{মন্ত্রণালয়_স্মারক}',
                   '{ডিসি_তারিখ}',
@@ -1850,7 +1945,9 @@ export const AllocationSettingsView: React.FC<AllocationSettingsViewProps> = ({
               </div>
               <div>
                 <label className="block font-bold text-slate-700 mb-1">
-                  শর্তাবলি / ছকের নিচের নির্দেশনা (স্বাক্ষরের উপরে বসবে)
+                  {selectedTemplateId === 'lsd-pakkhik'
+                    ? 'সূত্র লাইন (পাক্ষিক প্রতিবেদনে "সূত্রঃ" হিসেবে বসবে)'
+                    : 'শর্তাবলি / ছকের নিচের নির্দেশনা (স্বাক্ষরের উপরে বসবে)'}
                 </label>
                 <textarea
                   rows={4}
@@ -1859,7 +1956,11 @@ export const AllocationSettingsView: React.FC<AllocationSettingsViewProps> = ({
                   onChange={(e) =>
                     onUpdateTemplate(selectedTemplateId, { conditionsText: e.target.value })
                   }
-                  placeholder="শর্তাবলি: (ঐচ্ছিক, প্রতিটি শর্ত নতুন লাইনে লিখুন)"
+                  placeholder={
+                    selectedTemplateId === 'lsd-pakkhik'
+                      ? 'মহোদয়ের দপ্তরের ১০/৬/২০২১খ্রিঃ তারিখের ১১৭০ (১০) নং স্মারক।'
+                      : 'শর্তাবলি: (ঐচ্ছিক, প্রতিটি শর্ত নতুন লাইনে লিখুন)'
+                  }
                   className="w-full rounded-lg border border-slate-300 px-3 py-1.5"
                 />
               </div>
@@ -4145,6 +4246,3 @@ export const AllocationSettingsView: React.FC<AllocationSettingsViewProps> = ({
     </div>
   );
 };
-
-
-

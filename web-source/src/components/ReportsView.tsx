@@ -8,9 +8,11 @@ import {
   Edit3,
   FileCheck2,
   FileSpreadsheet,
+  FileText,
   FileWarning,
   Flame,
   Layers,
+  Lock,
   Printer,
   RectangleHorizontal,
   Smartphone,
@@ -21,7 +23,14 @@ import type {
   AllocOrderFormFields,
   AllocationDatabase,
   ReportTemplateId,
+  SavedOfficialArchiveDoc,
 } from '../types/allocation';
+import { OfficialArchiveView } from './OfficialArchiveView';
+import {
+  buildOfficialA4ArchiveInput,
+  type SaveArchiveInput,
+  type SaveArchiveResult,
+} from '../shared/officialArchiveUtils';
 import {
   REPORT_TEMPLATE_CATALOG,
   createDefaultTemplate,
@@ -109,6 +118,17 @@ interface ReportsViewProps {
   onSaveAllocOrderForm?: (key: string, form: AllocOrderFormFields) => void;
   onEditTemplate: (tplId: ReportTemplateId) => void;
   onChangeOrientation: (tplId: ReportTemplateId, orientation: 'portrait' | 'landscape') => void;
+  onSaveArchive?: (input: SaveArchiveInput) => SaveArchiveResult;
+  onUpdateArchiveIntentional?: (
+    id: string,
+    patch: Partial<
+      Pick<
+        SavedOfficialArchiveDoc,
+        'title' | 'memoNo' | 'memoDate' | 'periodLabel' | 'orientation' | 'frozenPayload'
+      >
+    >
+  ) => { ok: boolean; message?: string; error?: string };
+  onDeleteArchive?: (id: string) => { ok: boolean; message?: string; error?: string };
 }
 
 const REPORT_PARENT_GROUPS: Array<{
@@ -224,9 +244,14 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
   onSaveReportMemo,
   onEditTemplate,
   onChangeOrientation,
+  onSaveArchive,
+  onUpdateArchiveIntentional,
+  onDeleteArchive,
 }) => {
   const now = new Date();
   const docRef = useRef<OfficialA4DocumentHandle>(null);
+  const [showArchives, setShowArchives] = useState(false);
+  const [archiveNotice, setArchiveNotice] = useState<{ ok: boolean; text: string } | null>(null);
 
   const [activeParent, setActiveParent] = useState<ReportParentGroup>(() =>
     findGroupForReport(activeReportId)
@@ -1489,11 +1514,136 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
     isAllocOrder;
 
   const currentOrientation = template?.orientation || 'portrait';
+  const upazilaArchiveCount = (db.officialArchives || []).filter((d) => d.module === 'upazila').length;
+
+  const handleFinalizeAndArchivePdf = async () => {
+    const cleanMemo = (currentMemoNo || '').trim();
+    const cleanDate = (currentMemoDate || todayIsoDate()).trim();
+    if (!cleanMemo) {
+      setArchiveNotice({
+        ok: false,
+        text: 'চূড়ান্ত সেভ করার আগে অনুগ্রহ করে স্মারক নম্বর লিখুন।',
+      });
+      return;
+    }
+    onSaveReportMemo(memoKey, cleanMemo, cleanDate);
+
+    const catMeta = REPORT_TEMPLATE_CATALOG.find((x) => x.id === activeReportId);
+    const monthName = BENGALI_MONTHS[month0] || '';
+    const yrBn = toBnDigits(year);
+    const periodLabel = showMonthYearRow ? `${monthName} ${yrBn}` : undefined;
+
+    if (onSaveArchive) {
+      const archiveInput = buildOfficialA4ArchiveInput({
+        module: 'upazila',
+        sectionKey: activeReportId,
+        sectionLabel: catMeta?.label || template.label || activeReportId,
+        title: `${catMeta?.label || template.label}${periodLabel ? ` — ${periodLabel}` : ''}`,
+        memoNo: cleanMemo,
+        memoDate: cleanDate,
+        periodLabel,
+        sourceEntityId: `${activeReportId}:${memoKey}:${cleanMemo}`,
+        payload: {
+          template,
+          officer: db.officer,
+          subjectResolved: reportPayload.subjectResolved,
+          introResolved: reportPayload.introResolved,
+          conditionsResolved: reportPayload.conditionsResolved,
+          copyMemoResolved: reportPayload.copyMemoResolved,
+          copyListResolved: reportPayload.copyListResolved,
+          copyDateResolved: reportPayload.copyDateResolved,
+          hideTopMemoRow: reportPayload.hideTopMemoRow,
+          memoNo: cleanMemo,
+          memoDate: cleanDate,
+          columns: reportPayload.columns,
+          leaves: reportPayload.leaves,
+          mergeDepth: reportPayload.mergeDepth,
+          showSerialCol: reportPayload.showSerialCol,
+          serialColLabel: reportPayload.serialColLabel,
+          colWidths: reportPayload.colWidths,
+          tableLayoutFixed: reportPayload.tableLayoutFixed,
+          footerLayout: reportPayload.footerLayout,
+          rows: reportPayload.rows,
+          totalRow: reportPayload.totalRow,
+          secondarySection: reportPayload.secondarySection || null,
+          kpiBoxes: reportPayload.kpiBoxes,
+          bannerNote: reportPayload.bannerNote,
+          showRecipientBlock: reportPayload.showRecipientBlock,
+          showIntroBlock: reportPayload.showIntroBlock,
+          showCopyBlock: reportPayload.showCopyBlock,
+          showOfficerSignatureBlock: true,
+          compactSinglePage: activeReportId === 'monthly-dist' && currentOrientation === 'portrait',
+        },
+      });
+      const res = onSaveArchive(archiveInput);
+      if (!res.ok) {
+        setArchiveNotice({ ok: false, text: res.error || 'পূর্ববর্তী পত্রে সংরক্ষণ ব্যর্থ হয়েছে।' });
+        return;
+      }
+      setArchiveNotice({
+        ok: true,
+        text: res.message || 'চূড়ান্ত স্মারকসহ পূর্ববর্তী পত্রে সংরক্ষিত হয়েছে ও PDF ডাউনলোড হচ্ছে...',
+      });
+    }
+    await docRef.current?.exportPdf();
+  };
+
+  if (showArchives) {
+    return (
+      <div className="space-y-4 font-nikosh">
+        <div className="no-print flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-slate-200 bg-white p-3.5">
+          <div className="flex items-center gap-2 text-sm font-bold text-slate-900">
+            <FileText className="h-4 w-4 text-[#E2136E]" />
+            <span>উপজেলা পূর্ববর্তী পত্র ও সংরক্ষিত বরাদ্দাদেশ ({toBnDigits(upazilaArchiveCount)}টি)</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setShowArchives(false)}
+            className="min-h-[38px] inline-flex items-center gap-1.5 rounded-xl bg-[#E2136E] hover:bg-[#B80D58] px-3.5 py-1.5 text-xs font-bold text-white cursor-pointer"
+          >
+            <span>নতুন রিপোর্ট / বরাদ্দাদেশে ফিরুন</span>
+          </button>
+        </div>
+        {archiveNotice && (
+          <div
+            className={`no-print rounded-xl border px-3.5 py-2 text-xs font-bold ${
+              archiveNotice.ok
+                ? 'border-emerald-200 bg-emerald-50 text-emerald-900'
+                : 'border-rose-200 bg-rose-50 text-rose-900'
+            }`}
+          >
+            {archiveNotice.text}
+          </div>
+        )}
+        <OfficialArchiveView
+          module="upazila"
+          db={db}
+          onUpdateArchiveIntentional={
+            onUpdateArchiveIntentional || (() => ({ ok: false, error: 'অনুপস্থিত' }))
+          }
+          onDeleteArchive={onDeleteArchive || (() => ({ ok: false, error: 'অনুপস্থিত' }))}
+          onNotify={(ok, text) => setArchiveNotice({ ok, text })}
+        />
+      </div>
+    );
+  }
 
   return (
     <div className="space-y-4 font-nikosh">
-      {/* Top 4 Parent Report Options + Circular Sub-Menu Icons */}
+      {/* Top 4 Parent Report Options + পূর্ববর্তী পত্র Archive Button */}
       <div className="no-print rounded-2xl border border-slate-200 bg-white p-3.5 space-y-3.5">
+        <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-slate-100">
+          <span className="text-xs font-bold text-slate-700">উপজেলা রিপোর্ট ও বরাদ্দাদেশ</span>
+          <button
+            type="button"
+            onClick={() => setShowArchives(true)}
+            className="min-h-[36px] inline-flex items-center gap-1.5 rounded-xl border border-rose-200 bg-rose-50 hover:bg-rose-100 px-3 py-1 text-xs font-bold text-[#E2136E] cursor-pointer"
+          >
+            <Lock className="h-3.5 w-3.5" />
+            <span>পূর্ববর্তী পত্র ({toBnDigits(upazilaArchiveCount)})</span>
+          </button>
+        </div>
+
         <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
           {REPORT_PARENT_GROUPS.map((grp) => {
             const active = grp.key === activeParent;
@@ -1708,6 +1858,54 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
         </div>
       )}
 
+      {/* Final Memo Input + Auto Archive & PDF Bar */}
+      <div className="no-print rounded-2xl border border-rose-200/80 bg-rose-50/40 p-3 space-y-2.5 text-xs">
+        <div className="grid grid-cols-1 sm:grid-cols-12 gap-2 items-end">
+          <div className="sm:col-span-5">
+            <label className="block text-[11px] font-bold text-slate-700 mb-1">
+              চূড়ান্ত স্মারক নম্বর
+            </label>
+            <input
+              type="text"
+              value={currentMemoNo}
+              onChange={(e) => onSaveReportMemo(memoKey, e.target.value, currentMemoDate)}
+              placeholder="স্মারক নম্বর লিখুন..."
+              className="w-full min-h-[38px] rounded-xl border border-slate-300 bg-white px-3 py-1.5 text-xs font-bold"
+            />
+          </div>
+          <div className="sm:col-span-3">
+            <label className="block text-[11px] font-bold text-slate-700 mb-1">তারিখ</label>
+            <input
+              type="date"
+              value={currentMemoDate}
+              onChange={(e) => onSaveReportMemo(memoKey, currentMemoNo, e.target.value)}
+              className="w-full min-h-[38px] rounded-xl border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-semibold"
+            />
+          </div>
+          <div className="sm:col-span-4">
+            <button
+              type="button"
+              onClick={() => void handleFinalizeAndArchivePdf()}
+              className="w-full min-h-[38px] inline-flex items-center justify-center gap-1.5 rounded-xl bg-[#E2136E] hover:bg-[#B80D58] px-3.5 py-1.5 text-xs font-bold text-white shadow-xs cursor-pointer"
+            >
+              <Lock className="h-3.5 w-3.5 shrink-0" />
+              <span>চূড়ান্ত সেভ (স্মারকসহ) ও PDF ডাউনলোড</span>
+            </button>
+          </div>
+        </div>
+        {archiveNotice && (
+          <div
+            className={`rounded-xl border px-3 py-1.5 text-[11px] font-bold ${
+              archiveNotice.ok
+                ? 'border-emerald-200 bg-emerald-50 text-emerald-900'
+                : 'border-rose-200 bg-rose-50 text-rose-900'
+            }`}
+          >
+            {archiveNotice.text}
+          </div>
+        )}
+      </div>
+
       {/* Rendered A4 Official Report + Single-Line Floating Export Bar */}
       <div className="relative">
         <OfficialA4Document
@@ -1800,6 +1998,16 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
 
             <button
               type="button"
+              onClick={() => void handleFinalizeAndArchivePdf()}
+              title="চূড়ান্ত সেভ (স্মারকসহ) ও PDF ডাউনলোড"
+              aria-label="চূড়ান্ত সেভ ও PDF"
+              className="h-9 w-10 sm:h-10 sm:w-11 shrink-0 inline-flex items-center justify-center rounded-full bg-emerald-600 hover:bg-emerald-700 text-white shadow-xs cursor-pointer transition-colors"
+            >
+              <Lock className="h-4 w-4 shrink-0" />
+            </button>
+
+            <button
+              type="button"
               onClick={() => void docRef.current?.exportPdf()}
               title="ডাউনলোড করুন"
               aria-label="ডাউনলোড করুন"
@@ -1813,6 +2021,3 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
     </div>
   );
 };
-
-
-

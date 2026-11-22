@@ -3,9 +3,11 @@ import {
   BookOpen,
   Building2,
   CheckCircle2,
+  ChevronDown,
   ClipboardCheck,
   Clock,
   CloudUpload,
+  Coins,
   Eye,
   FileSpreadsheet,
   FileText,
@@ -14,15 +16,21 @@ import {
   Hammer,
   HeartHandshake,
   Home,
+  Landmark,
   Layers,
   Lock,
+  Mic,
   Receipt,
   RefreshCw,
+  ScanText,
   Search,
   Settings,
   ShoppingBag,
   Sparkles,
   Users,
+  Wallet,
+  Wand2,
+  Warehouse,
   Wheat,
   X,
 } from 'lucide-react';
@@ -35,23 +43,104 @@ import {
   type ReportTemplateId,
 } from './types/allocation';
 import { getPendingDORecipients } from './shared/allocReportEngine';
+import {
+  countAllocationDatabaseRecords,
+  hasPopulatedAccountsData,
+} from './shared/allocSheetsSync';
+import { type VoiceCommandResult } from './shared/aiClient';
 import { formatBnQty, round3, toBnDigits } from './shared/bnUtils';
 import { computeEnrichedProjects } from './shared/projectHelpers';
 import { useAllocationStore } from './store/useAllocationStore';
+import { AccountsWorkspaceView, type AccountsTabKey } from './components/AccountsWorkspaceView';
+import {
+  AiLetterAndOcrView,
+  type ExternalAiStudioTrigger,
+} from './components/AiLetterAndOcrView';
 import { AndroidAuthBridgeScreen } from './components/AndroidAuthBridgeScreen';
 import { AllocationSettingsView, type SettingsTabKey } from './components/AllocationSettingsView';
 import { CategoryEntryView, type EntryStageKey } from './components/CategoryEntryView';
 import { DOWorkspaceView, type DOTabKey } from './components/DOWorkspaceView';
 import { DashboardView } from './components/DashboardView';
+import { LsdWorkspaceView, type LsdTabKey } from './components/LsdWorkspaceView';
 import { OfflineIndicator } from './components/OfflineIndicator';
 import { PWAInstallButton } from './components/PWAInstallButton';
 import { PendingProjectsWorkspace } from './components/PendingProjectsWorkspace';
 import { RegistersView } from './components/RegistersView';
 import { ReportsView, type ReportSectionId } from './components/ReportsView';
 import { SheetWriteConfirmModal } from './components/SheetWriteConfirmModal';
+import { VoiceCommandModal } from './components/VoiceCommandModal';
 
-type MainSection = 'entry' | 'do' | 'registers' | 'reports' | 'settings';
+type AppModuleMode = 'upazila' | 'lsd' | 'accounts';
+type MainSection = 'entry' | 'do' | 'registers' | 'reports' | 'ai' | 'settings';
 type TopStageKey = EntryStageKey | 'do';
+
+const MODULE_THEMES: Record<
+  AppModuleMode,
+  {
+    pageBg: string;
+    watermarkStroke: string;
+    headerGradient: string;
+    waveDarkFill: string;
+    subtitleText: string;
+    accentText: string;
+    softHover: string;
+    canvasBorder: string;
+    canvasShadow: string;
+    mobileActiveBg: string;
+    navDivider: string;
+    themeColorHex: string;
+    branchLabel: string;
+  }
+> = {
+  // ১ম শাখা (উপজেলা): উজ্জ্বল ও গভীর রোজ-ম্যাজেন্টা
+  upazila: {
+    pageBg: 'bg-[#FAF6F8]',
+    watermarkStroke: '#D81B60',
+    headerGradient: 'from-[#D81B60] via-[#C2185B] to-[#9E0B4B]',
+    waveDarkFill: '#880840',
+    subtitleText: 'text-rose-100',
+    accentText: 'text-[#C2185B]',
+    softHover: 'hover:bg-rose-50',
+    canvasBorder: 'border-rose-100/80',
+    canvasShadow: 'shadow-[0_-6px_24px_rgba(216,27,96,0.08)]',
+    mobileActiveBg: 'bg-white',
+    navDivider: 'border-white/15',
+    themeColorHex: '#C2185B',
+    branchLabel: 'উপজেলা শাখা',
+  },
+  // ২য় শাখা (এলএসডি): ১মটির চেয়ে একটু লাইট, আই-সুদিং টিল-সীগ্রিন
+  lsd: {
+    pageBg: 'bg-[#F4FAF8]',
+    watermarkStroke: '#19897B',
+    headerGradient: 'from-[#22A394] via-[#1A8D7F] to-[#14766A]',
+    waveDarkFill: '#0F5C53',
+    subtitleText: 'text-teal-50',
+    accentText: 'text-[#14766A]',
+    softHover: 'hover:bg-teal-50',
+    canvasBorder: 'border-teal-100/90',
+    canvasShadow: 'shadow-[0_-6px_24px_rgba(26,141,127,0.08)]',
+    mobileActiveBg: 'bg-white',
+    navDivider: 'border-white/20',
+    themeColorHex: '#1A8D7F',
+    branchLabel: 'এলএসডি শাখা',
+  },
+  // ৩য় শাখা (অর্থ): ২য়টির চেয়ে আরেকটু লাইট, আই-সুদিং কর্নফ্লাওয়ার-পেরিউইঙ্কল ব্লু
+  accounts: {
+    pageBg: 'bg-[#F5F8FE]',
+    watermarkStroke: '#4C77D6',
+    headerGradient: 'from-[#5D87E6] via-[#4C77D6] to-[#3E67C2]',
+    waveDarkFill: '#2F52A3',
+    subtitleText: 'text-blue-50',
+    accentText: 'text-[#3E67C2]',
+    softHover: 'hover:bg-blue-50',
+    canvasBorder: 'border-blue-100/90',
+    canvasShadow: 'shadow-[0_-6px_24px_rgba(76,119,214,0.08)]',
+    mobileActiveBg: 'bg-white',
+    navDivider: 'border-white/25',
+    themeColorHex: '#4C77D6',
+    branchLabel: 'অর্থ শাখা',
+  },
+};
 
 const TOP_STAGE_TABS: Array<{
   key: TopStageKey;
@@ -130,8 +219,11 @@ export default function App() {
 function MainApplication() {
   const store = useAllocationStore();
 
+  const [appModule, setAppModule] = useState<AppModuleMode>('upazila');
   const [section, setSection] = useState<MainSection>('entry');
   const [activeStage, setActiveStage] = useState<TopStageKey>('ministry');
+  const [lsdTab, setLsdTab] = useState<LsdTabKey>('stock');
+  const [accountsTab, setAccountsTab] = useState<AccountsTabKey>('allocations');
 
   // Entry view & Pending Projects workspace
   const [selectedEntryCat, setSelectedEntryCat] = useState<AllocationCategory | null>(null);
@@ -162,6 +254,49 @@ function MainApplication() {
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [syncNotice, setSyncNotice] = useState<string | null>(null);
+  const [voiceModalOpen, setVoiceModalOpen] = useState(false);
+  const [externalAiTrigger, setExternalAiTrigger] = useState<ExternalAiStudioTrigger | null>(
+    null
+  );
+  const [moduleMenuOpen, setModuleMenuOpen] = useState(false);
+  const moduleDropdownRef = useRef<HTMLDivElement>(null);
+  const headerSwipeRef = useRef<{ x: number; y: number; active: boolean } | null>(null);
+
+  useEffect(() => {
+    if (!moduleMenuOpen) return;
+    const onOutside = (ev: MouseEvent | TouchEvent) => {
+      if (
+        moduleDropdownRef.current &&
+        !moduleDropdownRef.current.contains(ev.target as Node)
+      ) {
+        setModuleMenuOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', onOutside);
+    document.addEventListener('touchstart', onOutside);
+    return () => {
+      document.removeEventListener('mousedown', onOutside);
+      document.removeEventListener('touchstart', onOutside);
+    };
+  }, [moduleMenuOpen]);
+
+  const shiftModuleBySwipe = (direction: 'next' | 'prev') => {
+    const order: AppModuleMode[] = ['upazila', 'lsd', 'accounts'];
+    const labels: Record<AppModuleMode, string> = {
+      upazila: 'উপজেলা শাখা',
+      lsd: 'এলএসডি শাখা',
+      accounts: 'অর্থ শাখা',
+    };
+    const idx = order.indexOf(appModule);
+    const nextIdx =
+      direction === 'next' ? (idx + 1) % order.length : (idx - 1 + order.length) % order.length;
+    const nextMod = order[nextIdx];
+    setAppModule(nextMod);
+    setSearchOpen(false);
+    setModuleMenuOpen(false);
+    setSyncNotice(`${labels[nextMod]} খোলা হয়েছে`);
+    window.setTimeout(() => setSyncNotice(null), 1800);
+  };
 
   // Bidirectional sync between Top Stage Tabs and Swipeable Submenu Pager
   const submenuPagerRef = useRef<HTMLDivElement>(null);
@@ -455,6 +590,218 @@ function MainApplication() {
     }
   };
 
+  const appContextSummary = useMemo(() => {
+    const db = store.db;
+    const totalDoQty = round3(
+      db.doIssues.reduce((s, d) => s + (Number(d.allocationQty) || 0), 0)
+    );
+    return [
+      `দপ্তর: ${db.officer.officeLine1 || 'উপজেলা খাদ্য নিয়ন্ত্রকের কার্যালয়'}, ${db.officer.officerPlace || 'উজিরপুর, বরিশাল'}`,
+      `কর্মকর্তা: ${db.officer.officerName || ''} (${db.officer.officerDesignation || 'উপজেলা খাদ্য নিয়ন্ত্রক'})`,
+      `মন্ত্রণালয় বরাদ্দ: ${toBnDigits(db.ministryAllocations.length)}টি, ডিসি বরাদ্দ: ${toBnDigits(db.dcAllocations.length)}টি`,
+      `মোট ডিও ইস্যু: ${toBnDigits(db.doIssues.length)}টি (${formatBnQty(totalDoQty)} মে.টন), পেন্ডিং ডিও: ${formatBnQty(pendingSummary.stageTotals.do)} মে.টন`,
+      `চালান রেকর্ড: ${toBnDigits(db.challans.length)}টি, ডিলার: ${toBnDigits(db.foodDealers.length + db.omsDealers.length)} জন`,
+      `এলএসডি (${db.lsdSettings?.lsdName || 'এলএসডি'}): খামার ${toBnDigits((db.lsdKhamars || []).length)}টি, ডেলিভারি ${toBnDigits((db.lsdDeliveries || []).length)}টি`,
+      `সেভ করা পত্রের টেমপ্লেট: ${toBnDigits((db.letterTemplates || []).length)}টি`,
+    ].join('\n');
+  }, [store.db, pendingSummary.stageTotals.do]);
+
+  const openAiStudio = (
+    tab: 'writer' | 'templates' | 'ocr' = 'writer',
+    opts?: Omit<ExternalAiStudioTrigger, 'tab' | 'nonce'>
+  ) => {
+    setTemplateEditReturnTo(null);
+    setShowPendingWorkspace(false);
+    setEntryJumpMemo(null);
+    setAppModule('upazila');
+    setSection('ai');
+    setExternalAiTrigger({
+      tab,
+      ...opts,
+      nonce: Date.now(),
+    });
+  };
+
+  const handleExecuteVoiceCommand = (cmd: VoiceCommandResult): string | void => {
+    const norm = (s?: string) => String(s || '').trim().toLowerCase();
+
+    switch (cmd.intent) {
+      case 'NAVIGATE_MODULE': {
+        const m = norm(cmd.targetModule);
+        if (m === 'lsd') {
+          setAppModule('lsd');
+          return 'এলএসডি মডিউল খোলা হয়েছে।';
+        }
+        if (m === 'accounts') {
+          setAppModule('accounts');
+          return 'অর্থ ও হিসাব মডিউল খোলা হয়েছে।';
+        }
+        setAppModule('upazila');
+        return 'উপজেলা মডিউল খোলা হয়েছে।';
+      }
+
+      case 'NAVIGATE_SECTION': {
+        const sec = norm(cmd.targetSection) as MainSection;
+        if (sec === 'ai') {
+          openAiStudio('writer');
+          return 'AI পত্র ও OCR স্টুডিও খোলা হয়েছে।';
+        }
+        if (['entry', 'do', 'registers', 'reports', 'settings'].includes(sec)) {
+          setAppModule('upazila');
+          handleSwitchSection(sec);
+          return cmd.replyBn || 'নির্বাচিত সেকশন খোলা হয়েছে।';
+        }
+        return;
+      }
+
+      case 'OPEN_CATEGORY': {
+        const q = norm(cmd.categoryName);
+        const match =
+          CATEGORIES.find((c) => norm(c.category) === q) ||
+          CATEGORIES.find((c) => norm(c.category).includes(q) || q.includes(norm(c.category)));
+        if (!match) {
+          return 'কাঙ্ক্ষিত খাত খুঁজে পাওয়া যায়নি; বরাদ্দ এন্ট্রি তালিকা দেখুন।';
+        }
+        setAppModule('upazila');
+        setShowPendingWorkspace(false);
+        setEntryJumpMemo(null);
+        const stg = norm(cmd.targetStage);
+        if (stg === 'do') {
+          setDoInitialCategory(match.category);
+          setDoLockedCategory(match.category);
+          setDoTab('do-issue');
+          setSection('do');
+          return `${match.category} খাতের ডিও ইস্যু খোলা হয়েছে।`;
+        }
+        setLockedEntryStage(
+          stg === 'ministry' || stg === 'dc' || stg === 'uno' || stg === 'ucf'
+            ? (stg as EntryStageKey)
+            : null
+        );
+        setSelectedEntryCat(match.category);
+        setSection('entry');
+        return `${match.category} খাত খোলা হয়েছে।`;
+      }
+
+      case 'OPEN_REGISTER': {
+        const regs = REPORT_TEMPLATE_CATALOG.filter((r) => r.kind === 'register');
+        const q = norm(cmd.registerId);
+        const found =
+          regs.find((r) => r.id.toLowerCase() === q) ||
+          regs.find((r) => norm(r.label).includes(q) || q.includes(norm(r.label)));
+        if (found) {
+          setAppModule('upazila');
+          setActiveRegisterId(found.id as RegisterId);
+          setRegisterOpenTrigger((n) => n + 1);
+          setSection('registers');
+          return `${found.label} খোলা হয়েছে।`;
+        }
+        setAppModule('upazila');
+        setSection('registers');
+        return 'রেজিস্টার সেকশন খোলা হয়েছে।';
+      }
+
+      case 'OPEN_REPORT': {
+        const reps = REPORT_TEMPLATE_CATALOG.filter((r) => r.kind === 'report');
+        const q = norm(cmd.reportId);
+        const found =
+          reps.find((r) => r.id.toLowerCase() === q) ||
+          reps.find((r) => norm(r.label).includes(q) || q.includes(norm(r.label)));
+        if (found) {
+          setAppModule('upazila');
+          setActiveReportId(found.id as ReportSectionId);
+          setSection('reports');
+          return `${found.label} রিপোর্ট খোলা হয়েছে।`;
+        }
+        setAppModule('upazila');
+        setSection('reports');
+        return 'রিপোর্ট সেকশন খোলা হয়েছে।';
+      }
+
+      case 'OPEN_LSD_TAB': {
+        const t = norm(cmd.lsdTab);
+        setAppModule('lsd');
+        if (t === 'pakkhik' || t === 'settings' || t === 'stock') {
+          setLsdTab(t as LsdTabKey);
+        } else {
+          setLsdTab('stock');
+        }
+        return cmd.replyBn || 'এলএসডি সেকশন খোলা হয়েছে।';
+      }
+
+      case 'OPEN_ACCOUNTS_TAB': {
+        const t = norm(cmd.accountsTab);
+        const valid: AccountsTabKey[] = [
+          'allocations',
+          'bills',
+          'withdrawals',
+          'registers',
+          'schedules',
+          'reports',
+          'settings',
+        ];
+        setAppModule('accounts');
+        setAccountsTab(valid.includes(t as AccountsTabKey) ? (t as AccountsTabKey) : 'allocations');
+        return cmd.replyBn || 'অর্থ শাখা খোলা হয়েছে।';
+      }
+
+      case 'OPEN_AI_TOOL': {
+        const t = norm(cmd.aiTool);
+        if (t === 'templates') {
+          openAiStudio('templates');
+          return 'পত্রের টেমপ্লেট সেভ ও এডিটর খোলা হয়েছে।';
+        }
+        if (t.startsWith('ocr')) {
+          const ocrMode = t.includes('challan')
+            ? 'challan'
+            : t.includes('letter')
+              ? 'letter'
+              : t.includes('table')
+                ? 'table'
+                : 'auto';
+          openAiStudio('ocr', { ocrMode });
+          return 'হাই-অ্যাকুরেসি OCR স্ক্যানার খোলা হয়েছে।';
+        }
+        openAiStudio('writer');
+        return 'AI পত্র লেখার স্টুডিও খোলা হয়েছে।';
+      }
+
+      case 'DRAFT_LETTER': {
+        openAiStudio('writer', {
+          templateNameHint: cmd.templateNameHint,
+          letterPrompt: cmd.letterPrompt || cmd.transcript,
+          autoGenerate: true,
+        });
+        return 'আপনার নির্দেশনা অনুযায়ী AI পত্র ড্রাফট তৈরি হচ্ছে...';
+      }
+
+      case 'CREATE_TEMPLATE': {
+        openAiStudio('templates');
+        return 'নতুন পত্রের টেমপ্লেট তৈরি ও সেভ প্যানেল খোলা হয়েছে।';
+      }
+
+      case 'SEARCH_QUERY': {
+        setAppModule('upazila');
+        setSearchQuery(cmd.searchQuery || '');
+        setSearchOpen(true);
+        return 'খোঁজার প্যানেল খোলা হয়েছে।';
+      }
+
+      case 'SYNC_SHEET': {
+        if (norm(cmd.syncAction) === 'pull') {
+          void store.syncFromGoogleSheet();
+          return 'গুগল শিট থেকে ডেটা সিঙ্ক শুরু হয়েছে...';
+        }
+        void handleQuickRefresh();
+        return 'গুগল শিটের সাথে সিঙ্ক/সেভ শুরু হয়েছে...';
+      }
+
+      case 'ANSWER_ONLY':
+      default:
+        return cmd.replyBn;
+    }
+  };
+
   const handleEditTemplate = (
     tplId: ReportTemplateId,
     returnTo: 'reports' | 'registers' | null = null
@@ -472,20 +819,55 @@ function MainApplication() {
   const navItems: Array<{
     key: MainSection;
     label: string;
+    mobileLabel?: string;
     icon: React.ComponentType<{ className?: string }>;
   }> = [
-    { key: 'entry', label: 'বরাদ্দ এন্ট্রি', icon: Home },
+    { key: 'entry', label: 'বরাদ্দ এন্ট্রি', mobileLabel: 'বরাদ্দ', icon: Home },
     { key: 'do', label: 'ডিও', icon: ClipboardCheck },
     { key: 'registers', label: 'রেজিস্টার', icon: BookOpen },
     { key: 'reports', label: 'রিপোর্ট', icon: FileText },
+    { key: 'ai', label: 'AI ও পত্র', mobileLabel: 'AI পত্র', icon: Wand2 },
     { key: 'settings', label: 'সেটিংস', icon: Settings },
+  ];
+
+  const lsdNavItems: Array<{
+    key: LsdTabKey;
+    label: string;
+    icon: React.ComponentType<{ className?: string }>;
+  }> = [
+    { key: 'stock', label: 'মজুদ ও বিতরণ', icon: Warehouse },
+    { key: 'pakkhik', label: 'পাক্ষিক প্রতিবেদন', icon: FileText },
+    { key: 'settings', label: 'এলএসডি সেটিংস', icon: Settings },
+  ];
+
+  const accountsNavItems: Array<{
+    key: AccountsTabKey;
+    label: string;
+    icon: React.ComponentType<{ className?: string }>;
+  }> = [
+    { key: 'allocations', label: 'প্রাপ্ত বরাদ্দ', icon: Wallet },
+    { key: 'bills', label: 'বিল', icon: Receipt },
+    { key: 'withdrawals', label: 'বিল উত্তোলন', icon: CheckCircle2 },
+    { key: 'registers', label: 'রেজিস্টার', icon: BookOpen },
+    { key: 'schedules', label: 'ছক ও চাহিদা', icon: FileSpreadsheet },
+    { key: 'reports', label: 'রিপোর্ট ও সংগ্রহ', icon: Wheat },
   ];
 
   const officerTitle =
     store.googleUser?.displayName || store.db.officer.officerPlace || 'উজিরপুর, বরিশাল';
+  const moduleTheme = MODULE_THEMES[appModule];
+
+  useEffect(() => {
+    const metaTheme = document.querySelector('meta[name="theme-color"]');
+    if (metaTheme) {
+      metaTheme.setAttribute('content', moduleTheme.themeColorHex);
+    }
+  }, [moduleTheme.themeColorHex]);
 
   return (
-    <div className="relative min-h-screen bg-[#faf7f9] text-slate-900 pb-24 lg:pb-10">
+    <div
+      className={`relative min-h-screen flex flex-col ${moduleTheme.pageBg} text-slate-900 pb-20 lg:pb-0 transition-colors duration-300`}
+    >
       {/* Subtle food-grain / paddy-stalk watermark pattern across page canvas */}
       <svg
         aria-hidden="true"
@@ -493,7 +875,13 @@ function MainApplication() {
       >
         <defs>
           <pattern id="grain-motif-pattern" width="120" height="120" patternUnits="userSpaceOnUse">
-            <g fill="none" stroke="#E2136E" strokeWidth="1.2" strokeLinecap="round" strokeLinejoin="round">
+            <g
+              fill="none"
+              stroke={moduleTheme.watermarkStroke}
+              strokeWidth="1.2"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            >
               {/* Wheat / Paddy stalk */}
               <path d="M28 92 C32 68, 42 46, 56 26" />
               <ellipse cx="47" cy="36" rx="3.2" ry="6.2" transform="rotate(-28 47 36)" />
@@ -513,158 +901,309 @@ function MainApplication() {
         <rect width="100%" height="100%" fill="url(#grain-motif-pattern)" />
       </svg>
 
-      {/* Curved Magenta-Rose Header inspired by attached mobile palette */}
-      <header className="no-print relative z-10 overflow-hidden bg-gradient-to-br from-[#E2136E] via-[#CB1162] to-[#9E0B4B] text-white pt-4 pb-10 px-4 sm:px-6 shadow-md">
-        {/* Decorative rural crop fields, village hut & subtle food-grain stalks */}
-        <svg
-          aria-hidden="true"
-          viewBox="0 0 1440 130"
-          preserveAspectRatio="none"
-          className="pointer-events-none absolute bottom-0 left-0 right-0 h-16 w-full"
-        >
-          <path
-            fill="#ffffff"
-            fillOpacity="0.16"
-            d="M0,96L96,80C192,64,384,32,576,42.7C768,53,960,107,1152,106.7C1344,107,1400,69,1440,53.3L1440,130L0,130Z"
-          />
-          <path
-            fill="#880840"
-            fillOpacity="0.32"
-            d="M0,114L144,96C288,78,576,46,864,58C1152,70,1344,102,1440,114L1440,130L0,130Z"
-          />
-          {/* Subtle village hut & paddy-grain silhouettes */}
-          <g fill="#ffffff" fillOpacity="0.18">
-            <path d="M180 105 L202 88 L224 105 L224 122 L180 122 Z" />
-            <path d="M1195 104 L1215 90 L1235 104 L1235 120 L1195 120 Z" />
-          </g>
-          <g stroke="#ffffff" strokeOpacity="0.22" strokeWidth="1.6" fill="none" strokeLinecap="round">
-            <path d="M90 124 C95 106, 102 92, 110 78" />
-            <path d="M104 92 L96 86 M101 100 L110 95 M97 109 L89 103" />
-            <path d="M1320 124 C1325 106, 1332 92, 1340 78" />
-            <path d="M1334 92 L1326 86 M1331 100 L1340 95 M1327 109 L1319 103" />
-            <path d="M740 124 C744 108, 750 96, 758 84" />
-            <path d="M752 96 L744 90 M749 104 L758 99" />
-          </g>
-        </svg>
+      {/* Curved Branch-Themed Narrow Header (Slide Left/Right or Dropdown to Switch Branch) */}
+      <header
+        onTouchStart={(e) => {
+          const t = e.touches[0];
+          if (!t) return;
+          headerSwipeRef.current = { x: t.clientX, y: t.clientY, active: true };
+        }}
+        onTouchEnd={(e) => {
+          const start = headerSwipeRef.current;
+          headerSwipeRef.current = null;
+          const t = e.changedTouches[0];
+          if (!start?.active || !t) return;
+          const dx = t.clientX - start.x;
+          const dy = t.clientY - start.y;
+          if (Math.abs(dx) > 55 && Math.abs(dx) > Math.abs(dy) * 1.35) {
+            shiftModuleBySwipe(dx < 0 ? 'next' : 'prev');
+          }
+        }}
+        onPointerDown={(e) => {
+          if (e.pointerType !== 'mouse' || e.button !== 0) return;
+          headerSwipeRef.current = { x: e.clientX, y: e.clientY, active: true };
+        }}
+        onPointerUp={(e) => {
+          if (e.pointerType !== 'mouse') return;
+          const start = headerSwipeRef.current;
+          headerSwipeRef.current = null;
+          if (!start?.active) return;
+          const dx = e.clientX - start.x;
+          const dy = e.clientY - start.y;
+          if (Math.abs(dx) > 75 && Math.abs(dx) > Math.abs(dy) * 1.5) {
+            shiftModuleBySwipe(dx < 0 ? 'next' : 'prev');
+          }
+        }}
+        className={`no-print sticky top-0 z-40 bg-gradient-to-br ${moduleTheme.headerGradient} text-white pt-1.5 pb-2 px-3 sm:px-5 shadow-md transition-colors duration-300 select-none`}
+      >
+        {/* Decorative rural crop fields layer (overflow-hidden kept inside so dropdown never clips) */}
+        <div aria-hidden="true" className="pointer-events-none absolute inset-0 overflow-hidden">
+          <svg
+            viewBox="0 0 1440 130"
+            preserveAspectRatio="none"
+            className="pointer-events-none absolute bottom-0 left-0 right-0 h-5 w-full opacity-75"
+          >
+            <path
+              fill="#ffffff"
+              fillOpacity="0.18"
+              d="M0,96L96,80C192,64,384,32,576,42.7C768,53,960,107,1152,106.7C1344,107,1400,69,1440,53.3L1440,130L0,130Z"
+            />
+            <path
+              fill={moduleTheme.waveDarkFill}
+              fillOpacity="0.28"
+              d="M0,114L144,96C288,78,576,46,864,58C1152,70,1344,102,1440,114L1440,130L0,130Z"
+            />
+            <g fill="#ffffff" fillOpacity="0.18">
+              <path d="M180 105 L202 88 L224 105 L224 122 L180 122 Z" />
+              <path d="M1195 104 L1215 90 L1235 104 L1235 120 L1195 120 Z" />
+            </g>
+            <g stroke="#ffffff" strokeOpacity="0.22" strokeWidth="1.6" fill="none" strokeLinecap="round">
+              <path d="M90 124 C95 106, 102 92, 110 78" />
+              <path d="M104 92 L96 86 M101 100 L110 95 M97 109 L89 103" />
+              <path d="M1320 124 C1325 106, 1332 92, 1340 78" />
+              <path d="M1334 92 L1326 86 M1331 100 L1340 95 M1327 109 L1319 103" />
+            </g>
+          </svg>
+        </div>
 
         <div className="relative z-10 max-w-6xl mx-auto">
-          <div className="flex items-center justify-between gap-3">
-            {/* Avatar + Name + Balance Toggle Pill */}
-            <div className="flex items-center gap-3 min-w-0">
-              {store.googleUser?.photoURL ? (
+          <div className="flex items-center justify-between gap-2">
+            {/* Avatar + Name + (Upazila-only Balance Toggle Pill) */}
+            <div className="flex items-center gap-2 min-w-0">
+              {appModule === 'upazila' && store.googleUser?.photoURL ? (
                 <img
                   src={store.googleUser.photoURL}
                   alt={officerTitle}
                   referrerPolicy="no-referrer"
-                  className="h-11 w-11 rounded-full object-cover ring-2 ring-white/60 shrink-0 bg-white/10"
+                  className="h-8 w-8 sm:h-9 sm:w-9 rounded-full object-cover ring-2 ring-white/60 shrink-0 bg-white/10"
                 />
+              ) : appModule === 'lsd' ? (
+                <div className="h-8 w-8 sm:h-9 sm:w-9 rounded-xl bg-white/15 ring-2 ring-white/50 flex items-center justify-center shrink-0">
+                  <Warehouse className="h-4.5 w-4.5 text-white" />
+                </div>
+              ) : appModule === 'accounts' ? (
+                <div className="h-8 w-8 sm:h-9 sm:w-9 rounded-xl bg-white/15 ring-2 ring-white/50 flex items-center justify-center shrink-0">
+                  <Coins className="h-4.5 w-4.5 text-white" />
+                </div>
               ) : (
                 <img
                   src="/icon.svg"
                   alt="খাদ্যশস্য বরাদ্দ ও বিতরণ"
-                  className="h-11 w-11 rounded-2xl object-cover ring-2 ring-white/70 shrink-0 shadow-sm bg-[#0D6E4E]"
+                  className="h-8 w-8 sm:h-9 sm:w-9 rounded-xl object-cover ring-2 ring-white/70 shrink-0 shadow-sm bg-[#0D6E4E]"
                 />
               )}
 
               <div className="min-w-0">
-                <p className="text-base sm:text-lg font-bold leading-snug break-words">
-                  {officerTitle}
-                </p>
-                <p className="text-xs sm:text-sm text-rose-100 leading-snug break-words">
-                  {store.db.officer.officeLine1 || 'উপজেলা খাদ্য নিয়ন্ত্রকের কার্যালয়'}
-                </p>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <p className="text-xs sm:text-sm font-bold leading-tight truncate max-w-[185px] sm:max-w-none">
+                    {appModule === 'lsd'
+                      ? store.db.lsdSettings?.lsdName || 'শিকারপুর এলএসডি'
+                      : appModule === 'accounts'
+                        ? 'হিসাব ও অর্থ শাখা'
+                        : officerTitle}
+                  </p>
 
-                {/* Interactive Eye Pill -> reveals total Pending DO Issue quantity */}
-                {!balanceExpanded ? (
-                  <button
-                    type="button"
-                    onClick={() => setBalanceExpanded(true)}
-                    className="mt-1.5 inline-flex items-center gap-2 rounded-full bg-white text-[#E2136E] pl-1.5 pr-3.5 py-1 text-xs font-bold shadow-sm hover:bg-rose-50 transition-colors cursor-pointer min-h-[30px]"
-                  >
-                    <span className="h-5 w-5 rounded-full bg-[#E2136E] text-white flex items-center justify-center shrink-0">
-                      <Eye className="h-3 w-3" />
-                    </span>
-                    <span>দেখুন</span>
-                  </button>
-                ) : (
-                  <div className="mt-1.5 inline-flex items-center gap-1.5 rounded-full bg-white text-[#E2136E] pl-1.5 pr-1.5 py-0.5 text-xs font-bold shadow-sm min-h-[32px]">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setDoInitialCategory('ALL');
-                        setDoLockedCategory(null);
-                        setDoTab('do-issue');
-                        setSection('do');
-                      }}
-                      className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 font-bold cursor-pointer whitespace-nowrap tabular-nums ${
-                        pendingSummary.stageTotals.do > 0.0005
-                          ? 'bg-amber-50 hover:bg-amber-100 text-amber-900'
-                          : 'bg-rose-50 hover:bg-rose-100 text-[#E2136E]'
-                      }`}
-                    >
-                      <Clock className="h-3.5 w-3.5 shrink-0 text-amber-600" />
-                      <span>ডিও বাকি: {formatBnQty(pendingSummary.stageTotals.do)} মে.টন</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setBalanceExpanded(false)}
-                      aria-label="লুকান"
-                      className="h-5 w-5 rounded-full text-slate-400 hover:text-slate-700 hover:bg-slate-100 flex items-center justify-center cursor-pointer"
-                    >
-                      <X className="h-3 w-3" />
-                    </button>
-                  </div>
-                )}
+                  {/* Upazila-only Compact Inline Eye Pill */}
+                  {appModule === 'upazila' &&
+                    (!balanceExpanded ? (
+                      <button
+                        type="button"
+                        onClick={() => setBalanceExpanded(true)}
+                        className="inline-flex items-center gap-1 rounded-full bg-white text-[#E2136E] pl-1 pr-2.5 py-0.5 text-[11px] font-bold shadow-xs hover:bg-rose-50 transition-colors cursor-pointer min-h-[24px]"
+                      >
+                        <span className="h-4 w-4 rounded-full bg-[#E2136E] text-white flex items-center justify-center shrink-0">
+                          <Eye className="h-2.5 w-2.5" />
+                        </span>
+                        <span>দেখুন</span>
+                      </button>
+                    ) : (
+                      <div className="inline-flex items-center gap-1 rounded-full bg-white text-[#E2136E] pl-1 pr-1 py-0.5 text-[11px] font-bold shadow-xs min-h-[24px]">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setDoInitialCategory('ALL');
+                            setDoLockedCategory(null);
+                            setDoTab('do-issue');
+                            setSection('do');
+                          }}
+                          className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 font-bold cursor-pointer whitespace-nowrap tabular-nums ${
+                            pendingSummary.stageTotals.do > 0.0005
+                              ? 'bg-amber-50 hover:bg-amber-100 text-amber-900'
+                              : 'bg-rose-50 hover:bg-rose-100 text-[#E2136E]'
+                          }`}
+                        >
+                          <Clock className="h-3 w-3 shrink-0 text-amber-600" />
+                          <span>ডিও: {formatBnQty(pendingSummary.stageTotals.do)} মে.টন</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setBalanceExpanded(false)}
+                          aria-label="লুকান"
+                          className="h-4 w-4 rounded-full text-slate-400 hover:text-slate-700 hover:bg-slate-100 flex items-center justify-center cursor-pointer"
+                        >
+                          <X className="h-2.5 w-2.5" />
+                        </button>
+                      </div>
+                    ))}
+                </div>
+                <p className={`text-[10px] sm:text-[11px] ${moduleTheme.subtitleText} leading-tight truncate`}>
+                  {appModule === 'lsd'
+                    ? 'খাদ্য গুদামের মজুদ, বিতরণ ও পাক্ষিক প্রতিবেদন'
+                    : store.db.officer.officeLine1 || 'উপজেলা খাদ্য নিয়ন্ত্রকের কার্যালয়'}
+                </p>
               </div>
             </div>
 
-            {/* Right Action Circular Buttons & PWA Install */}
-            <div className="flex items-center gap-2 shrink-0">
+            {/* Right Compact Actions: Voice, AI Letter, Search, Sync & Single Hidden-Branch Dropdown */}
+            <div className="flex items-center gap-1 sm:gap-1.5 shrink-0">
               <div className="hidden sm:block">
                 <PWAInstallButton />
               </div>
               <button
                 type="button"
-                onClick={() => {
-                  setSearchQuery('');
-                  setSearchOpen(true);
-                }}
-                aria-label="খুঁজুন"
-                title="দ্রুত খুঁজুন"
-                className="h-10 w-10 rounded-full bg-white text-[#E2136E] flex items-center justify-center shadow-sm hover:bg-rose-50 cursor-pointer"
+                onClick={() => setVoiceModalOpen(true)}
+                aria-label="ভয়েস কমান্ড"
+                title="বাংলা ও বাংলিশ ভয়েস কমান্ড"
+                className={`h-7 sm:h-8 px-2 rounded-full bg-white ${moduleTheme.accentText} inline-flex items-center gap-1 shadow-xs ${moduleTheme.softHover} cursor-pointer transition-colors font-bold text-[11px]`}
               >
-                <Search className="h-4 w-4" />
+                <Mic className="h-3.5 w-3.5 shrink-0" />
+                <span className="hidden md:inline">ভয়েস</span>
               </button>
+              <button
+                type="button"
+                onClick={() => openAiStudio('writer')}
+                aria-label="AI পত্র ও OCR"
+                title="AI পত্র, টেমপ্লেট ও OCR"
+                className={`h-7 sm:h-8 px-2 rounded-full ${
+                  appModule === 'upazila' && section === 'ai'
+                    ? 'bg-amber-300 text-slate-900'
+                    : `bg-white ${moduleTheme.accentText} ${moduleTheme.softHover}`
+                } inline-flex items-center gap-1 shadow-xs cursor-pointer transition-colors font-bold text-[11px]`}
+              >
+                <Wand2 className="h-3.5 w-3.5 shrink-0" />
+                <span className="hidden md:inline">AI পত্র</span>
+              </button>
+              {appModule === 'upazila' && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSearchQuery('');
+                    setSearchOpen(true);
+                  }}
+                  aria-label="খুঁজুন"
+                  title="দ্রুত খুঁজুন"
+                  className={`h-7 w-7 sm:h-8 sm:w-8 rounded-full bg-white ${moduleTheme.accentText} flex items-center justify-center shadow-xs ${moduleTheme.softHover} cursor-pointer transition-colors`}
+                >
+                  <Search className="h-3.5 w-3.5" />
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => void handleQuickRefresh()}
                 aria-label="সিঙ্ক করুন"
                 title="গুগল শিট রিফ্রেশ"
-                className="h-10 w-10 rounded-full bg-white text-[#E2136E] flex items-center justify-center shadow-sm hover:bg-rose-50 cursor-pointer"
+                className={`h-7 w-7 sm:h-8 sm:w-8 rounded-full bg-white ${moduleTheme.accentText} flex items-center justify-center shadow-xs ${moduleTheme.softHover} cursor-pointer transition-colors`}
               >
-                <RefreshCw className={`h-4 w-4 ${store.isSyncingSheets ? 'animate-spin' : ''}`} />
+                <RefreshCw className={`h-3.5 w-3.5 ${store.isSyncingSheets ? 'animate-spin' : ''}`} />
               </button>
+
+              {/* Single Branch Dropdown Button (No Branch Icon/Name Shown Until Touched) */}
+              <div ref={moduleDropdownRef} className="relative">
+                <button
+                  type="button"
+                  onClick={() => setModuleMenuOpen((o) => !o)}
+                  aria-expanded={moduleMenuOpen}
+                  aria-haspopup="listbox"
+                  aria-label="শাখা পরিবর্তন করুন"
+                  title="শাখা নির্বাচন (অথবা হেডার বামে/ডানে স্লাইড করুন)"
+                  className="h-7 sm:h-8 px-2 rounded-full bg-black/25 hover:bg-black/35 border border-white/25 text-white inline-flex items-center gap-1 text-[11px] font-bold shadow-xs cursor-pointer transition-colors"
+                >
+                  <span>শাখা</span>
+                  <ChevronDown
+                    className={`h-3.5 w-3.5 transition-transform ${
+                      moduleMenuOpen ? 'rotate-180' : ''
+                    }`}
+                  />
+                </button>
+
+                {moduleMenuOpen && (
+                  <div
+                    role="listbox"
+                    aria-label="শাখাসমূহ"
+                    className="absolute right-0 top-full mt-1.5 w-44 rounded-2xl bg-white text-slate-800 shadow-xl border border-slate-200 p-1.5 z-50"
+                  >
+                    {(
+                      [
+                        { key: 'upazila', label: 'উপজেলা' },
+                        { key: 'lsd', label: 'এলএসডি' },
+                        { key: 'accounts', label: 'অর্থ' },
+                      ] as const
+                    ).map((m) => {
+                      const active = appModule === m.key;
+                      const btnTheme = MODULE_THEMES[m.key];
+                      return (
+                        <button
+                          key={m.key}
+                          type="button"
+                          role="option"
+                          aria-selected={active}
+                          onClick={() => {
+                            setAppModule(m.key);
+                            setSearchOpen(false);
+                            setModuleMenuOpen(false);
+                          }}
+                          className={`w-full min-h-[38px] flex items-center justify-between rounded-xl px-3 py-2 text-xs font-bold transition-colors cursor-pointer ${
+                            active
+                              ? `${btnTheme.mobileActiveBg} ${btnTheme.accentText}`
+                              : 'text-slate-700 hover:bg-slate-100'
+                          }`}
+                        >
+                          <span>{m.label}</span>
+                          {active && <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />}
+                        </button>
+                      );
+                    })}
+                    <div className="mt-1 pt-1 border-t border-slate-100 px-2 py-0.5 text-[10px] text-slate-400 text-center">
+                      হেডার স্লাইড করেও বদলানো যায়
+                    </div>
+                  </div>
+                )}
+              </div>
             </div>
           </div>
 
           {/* Mobile PWA Install Pill + Live Sheet Sync Status & Optional Sync Toast */}
-          <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2">
+          <div className="mt-1 flex flex-wrap items-center justify-between gap-1.5">
             <div className="sm:hidden">
               <PWAInstallButton />
             </div>
 
-            {store.sheetSyncState !== 'unlinked' && (
+            {(store.sheetSyncState !== 'unlinked' ||
+              countAllocationDatabaseRecords(store.db) > 0) && (
               <div className="flex items-center gap-1.5">
                 {store.sheetSyncState === 'syncing' ? (
-                  <span className="inline-flex items-center gap-1 rounded-full bg-white/20 px-2.5 py-1 text-[11px] font-bold text-white">
+                  <span className="inline-flex items-center gap-1 rounded-full bg-white/20 px-2.5 py-0.5 text-[10.5px] font-bold text-white">
                     <RefreshCw className="h-3 w-3 animate-spin" />
                     <span>শিটে সেভ হচ্ছে...</span>
                   </span>
+                ) : store.sheetSyncState === 'unlinked' ? (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setAppModule('upazila');
+                      setSettingsTab('sheets');
+                      setSection('settings');
+                    }}
+                    className="inline-flex items-center gap-1 rounded-full bg-amber-300 hover:bg-amber-200 px-2.5 py-0.5 text-[10.5px] font-bold text-slate-900 shadow-xs cursor-pointer"
+                  >
+                    <CloudUpload className="h-3 w-3" />
+                    <span>Google Sheet সংযুক্ত করুন</span>
+                  </button>
                 ) : store.sheetSyncState === 'needs_auth' ? (
                   <button
                     type="button"
                     onClick={() => void handleQuickRefresh()}
-                    className="inline-flex items-center gap-1 rounded-full bg-amber-300 hover:bg-amber-200 px-3 py-1 text-[11px] font-bold text-slate-900 shadow-xs cursor-pointer"
+                    className="inline-flex items-center gap-1 rounded-full bg-amber-300 hover:bg-amber-200 px-2.5 py-0.5 text-[10.5px] font-bold text-slate-900 shadow-xs cursor-pointer"
                   >
                     <CloudUpload className="h-3 w-3" />
                     <span>নতুন এন্ট্রি শিটে পাঠান (সাইন-ইন)</span>
@@ -674,7 +1213,7 @@ function MainApplication() {
                   <button
                     type="button"
                     onClick={() => void handleQuickRefresh()}
-                    className="inline-flex items-center gap-1 rounded-full bg-amber-300 hover:bg-amber-200 px-3 py-1 text-[11px] font-bold text-slate-900 shadow-xs cursor-pointer"
+                    className="inline-flex items-center gap-1 rounded-full bg-amber-300 hover:bg-amber-200 px-2.5 py-0.5 text-[10.5px] font-bold text-slate-900 shadow-xs cursor-pointer"
                   >
                     <CloudUpload className="h-3 w-3" />
                     <span>অপেক্ষমাণ এন্ট্রি শিটে সেভ করুন</span>
@@ -683,15 +1222,16 @@ function MainApplication() {
                   <button
                     type="button"
                     onClick={() => {
+                      setAppModule('upazila');
                       setSettingsTab('sheets');
                       setSection('settings');
                     }}
-                    className="inline-flex items-center gap-1 rounded-full bg-white/90 hover:bg-white px-2.5 py-1 text-[11px] font-bold text-rose-800 cursor-pointer"
+                    className="inline-flex items-center gap-1 rounded-full bg-white/90 hover:bg-white px-2.5 py-0.5 text-[10.5px] font-bold text-rose-800 cursor-pointer"
                   >
                     <span>শিট সিঙ্ক ত্রুটি · দেখুন</span>
                   </button>
                 ) : (
-                  <span className="inline-flex items-center gap-1 rounded-full bg-emerald-400/20 border border-emerald-200/35 px-2.5 py-1 text-[11px] font-bold text-white">
+                  <span className="inline-flex items-center gap-1 rounded-full bg-emerald-400/20 border border-emerald-200/35 px-2.5 py-0.5 text-[10.5px] font-bold text-white">
                     <CheckCircle2 className="h-3 w-3 text-emerald-200" />
                     <span>Google Sheet সিঙ্কড</span>
                   </span>
@@ -700,53 +1240,114 @@ function MainApplication() {
             )}
 
             {syncNotice && (
-              <div className="ml-auto rounded-full bg-white/20 backdrop-blur-sm px-3 py-1 text-[11px] font-bold text-white">
+              <div className="ml-auto rounded-full bg-white/20 backdrop-blur-sm px-2.5 py-0.5 text-[10.5px] font-bold text-white">
                 {syncNotice}
               </div>
             )}
           </div>
 
-          {/* Desktop Horizontal Navigation Bar */}
-          <nav
-            aria-label="মূল মেনু"
-            className="hidden lg:flex items-center gap-2 mt-4 pt-3 border-t border-white/15"
-          >
-            {navItems.map((item) => {
-              const Icon = item.icon;
-              const active = section === item.key;
-              const doPending = item.key === 'do' ? pendingSummary.stageTotals.do : 0;
-              return (
-                <button
-                  key={item.key}
-                  type="button"
-                  onClick={() => handleSwitchSection(item.key)}
-                  className={`min-h-[42px] inline-flex items-center gap-2 rounded-full px-4 py-2 text-xs font-bold transition-all cursor-pointer ${
-                    active
-                      ? 'bg-white text-[#E2136E] shadow-sm'
-                      : 'bg-white/12 text-white hover:bg-white/20'
-                  }`}
-                >
-                  <Icon className="h-4 w-4" />
-                  <span>{item.label}</span>
-                  {doPending > 0.0005 && (
-                    <span className="inline-flex items-center gap-0.5 rounded-full bg-amber-300 text-slate-900 px-1.5 py-0.5 text-[10px] font-bold leading-none tabular-nums">
-                      {formatCompactBnMt(doPending)} মে.টন
-                    </span>
-                  )}
-                </button>
-              );
-            })}
-          </nav>
+          {/* Desktop Horizontal Navigation Bar (Strictly Isolated Per Active Module) */}
+          {appModule === 'upazila' && (
+            <nav
+              aria-label="মূল মেনু"
+              className={`hidden lg:flex items-center gap-1.5 mt-1.5 pt-1.5 border-t ${moduleTheme.navDivider}`}
+            >
+              {navItems.map((item) => {
+                const Icon = item.icon;
+                const active = section === item.key;
+                const doPending = item.key === 'do' ? pendingSummary.stageTotals.do : 0;
+                return (
+                  <button
+                    key={item.key}
+                    type="button"
+                    onClick={() => handleSwitchSection(item.key)}
+                    className={`min-h-[30px] inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-[11.5px] font-bold transition-all cursor-pointer ${
+                      active
+                        ? `bg-white ${moduleTheme.accentText} shadow-sm`
+                        : 'bg-white/15 text-white hover:bg-white/25'
+                    }`}
+                  >
+                    <Icon className="h-3.5 w-3.5" />
+                    <span>{item.label}</span>
+                    {doPending > 0.0005 && (
+                      <span className="inline-flex items-center gap-0.5 rounded-full bg-amber-300 text-slate-900 px-1.5 py-0.5 text-[9.5px] font-bold leading-none tabular-nums">
+                        {formatCompactBnMt(doPending)} মে.টন
+                      </span>
+                    )}
+                  </button>
+                );
+              })}
+            </nav>
+          )}
+          {appModule === 'lsd' && (
+            <nav
+              aria-label="এলএসডি মেনু"
+              className={`hidden lg:flex items-center gap-1.5 mt-1.5 pt-1.5 border-t ${moduleTheme.navDivider}`}
+            >
+              {lsdNavItems.map((item) => {
+                const Icon = item.icon;
+                const active = lsdTab === item.key;
+                return (
+                  <button
+                    key={item.key}
+                    type="button"
+                    onClick={() => setLsdTab(item.key)}
+                    className={`min-h-[30px] inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-[11.5px] font-bold transition-all cursor-pointer ${
+                      active
+                        ? `bg-white ${moduleTheme.accentText} shadow-sm`
+                        : 'bg-white/15 text-white hover:bg-white/25'
+                    }`}
+                  >
+                    <Icon className="h-3.5 w-3.5" />
+                    <span>{item.label}</span>
+                  </button>
+                );
+              })}
+            </nav>
+          )}
+          {appModule === 'accounts' && (
+            <nav
+              aria-label="অর্থ মেনু"
+              className={`hidden lg:flex items-center gap-1.5 mt-1.5 pt-1.5 border-t ${moduleTheme.navDivider}`}
+            >
+              {[
+                ...accountsNavItems,
+                { key: 'settings' as const, label: 'সেটিংস', icon: Settings },
+              ].map((item) => {
+                const Icon = item.icon;
+                const active = accountsTab === item.key;
+                return (
+                  <button
+                    key={item.key}
+                    type="button"
+                    onClick={() => setAccountsTab(item.key)}
+                    className={`min-h-[30px] inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-[11.5px] font-bold transition-all cursor-pointer ${
+                      active
+                        ? `bg-white ${moduleTheme.accentText} shadow-sm`
+                        : 'bg-white/15 text-white hover:bg-white/25'
+                    }`}
+                  >
+                    <Icon className="h-3.5 w-3.5" />
+                    <span>{item.label}</span>
+                  </button>
+                );
+              })}
+            </nav>
+          )}
         </div>
       </header>
 
       {/* Main White Curved Canvas */}
-      <main className="app-print-shell relative z-10 -mt-5 max-w-6xl mx-auto px-0 sm:px-4">
-        <div className="app-print-canvas bg-white rounded-t-3xl sm:rounded-3xl shadow-[0_-6px_24px_rgba(226,19,110,0.08)] border border-rose-100/80 min-h-[calc(100vh-150px)] p-4 sm:p-6">
+      <main className="app-print-shell relative z-10 mt-2 sm:mt-2.5 flex-1 w-full max-w-6xl mx-auto px-0 sm:px-4">
+        <div
+          className={`app-print-canvas bg-white rounded-t-2xl sm:rounded-3xl ${moduleTheme.canvasShadow} border ${moduleTheme.canvasBorder} min-h-[calc(100vh-110px)] p-4 sm:p-6 transition-colors duration-300`}
+        >
           {(store.sheetSyncState === 'needs_write_confirm' ||
             store.sheetSyncState === 'needs_auth' ||
-            store.sheetSyncState === 'error') &&
-            section !== 'settings' && (
+            store.sheetSyncState === 'error' ||
+            (store.sheetSyncState === 'unlinked' &&
+              countAllocationDatabaseRecords(store.db) > 0)) &&
+            (appModule !== 'upazila' || section !== 'settings') && (
               <div
                 className={`no-print mb-4 rounded-2xl border px-3.5 py-2.5 text-xs flex flex-wrap items-center justify-between gap-2 ${
                   store.sheetSyncState === 'error'
@@ -755,15 +1356,29 @@ function MainApplication() {
                 }`}
               >
                 <div className="font-bold leading-snug">
-                  {store.sheetSyncState === 'needs_write_confirm'
-                    ? 'আপনার নতুন এন্ট্রি এখনো Google Sheet-এ যায়নি — প্রথমবার ডান পাশের বাটনে ক্লিক করে সেভ নিশ্চিত করুন (এরপর থেকে সব এন্ট্রি স্বয়ংক্রিয়ভাবে লাইভ সেভ হবে)।'
-                    : store.sheetSyncState === 'needs_auth'
-                      ? 'আপনার নতুন এন্ট্রি Google Sheet-এ পাঠাতে Google সাইন-ইন করুন অথবা সেটিংসের ৪ নম্বর ঘরে Apps Script Web App URL (/exec) সেভ করুন।'
-                      : store.sheetsConfig.lastSyncMessage ||
-                        'Google Sheet-এ সেভ করা যায়নি — সেটিংস থেকে Apps Script URL ও ডিপ্লয়মেন্ট যাচাই করুন।'}
+                  {store.sheetSyncState === 'unlinked'
+                    ? 'আপনার মূল Google Sheet এখনো সংযুক্ত নয় — ডান পাশের বাটনে ক্লিক করে শিট সংযুক্ত করুন যাতে সব এন্ট্রি সরাসরি শিটে সেভ হয়।'
+                    : store.sheetSyncState === 'needs_write_confirm'
+                      ? 'আপনার নতুন এন্ট্রি এখনো Google Sheet-এ যায়নি — প্রথমবার ডান পাশের বাটনে ক্লিক করে সেভ নিশ্চিত করুন (এরপর থেকে সব এন্ট্রি স্বয়ংক্রিয়ভাবে লাইভ সেভ হবে)।'
+                      : store.sheetSyncState === 'needs_auth'
+                        ? 'আপনার নতুন এন্ট্রি Google Sheet-এ পাঠাতে Google সাইন-ইন করুন।'
+                        : store.sheetsConfig.lastSyncMessage ||
+                          'Google Sheet-এ সেভ করা যায়নি।'}
                 </div>
                 <div className="flex flex-wrap items-center gap-2 shrink-0">
-                  {store.sheetSyncState === 'needs_auth' ? (
+                  {store.sheetSyncState === 'unlinked' ? (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setAppModule('upazila');
+                        setSettingsTab('sheets');
+                        setSection('settings');
+                      }}
+                      className="rounded-xl bg-[#E2136E] hover:bg-[#B80D58] px-3 py-1.5 text-[11px] font-bold text-white cursor-pointer"
+                    >
+                      Google Sheet সেটিংস খুলুন
+                    </button>
+                  ) : store.sheetSyncState === 'needs_auth' ? (
                     <>
                       <button
                         type="button"
@@ -776,6 +1391,7 @@ function MainApplication() {
                       <button
                         type="button"
                         onClick={() => {
+                          setAppModule('upazila');
                           setSettingsTab('sheets');
                           setSection('settings');
                         }}
@@ -808,6 +1424,7 @@ function MainApplication() {
                         <button
                           type="button"
                           onClick={() => {
+                            setAppModule('upazila');
                             setSettingsTab('sheets');
                             setSection('settings');
                           }}
@@ -822,8 +1439,84 @@ function MainApplication() {
               </div>
             )}
 
-          {/* SECTION 1: বরাদ্দ এন্ট্রি */}
-          {section === 'entry' && (
+          {/* MODULE: এলএসডি (Isolated Standalone LSD Workspace) */}
+          {appModule === 'lsd' && (
+            <LsdWorkspaceView
+              db={store.db}
+              activeTab={lsdTab}
+              onChangeTab={setLsdTab}
+              sheetSyncState={store.sheetSyncState}
+              isSyncingSheets={store.isSyncingSheets}
+              isGoogleSigningIn={store.isGoogleSigningIn}
+              hasGoogleToken={store.hasGoogleToken}
+              spreadsheetName={store.sheetsConfig.spreadsheetName}
+              hasPendingSheetSync={store.hasPendingSheetSync}
+              lastSyncMessage={store.sheetsConfig.lastSyncMessage}
+              onGoogleSignIn={store.handleGoogleSignIn}
+              onSaveToSheet={() =>
+                store.sheetSyncState === 'needs_write_confirm'
+                  ? store.requestPushToGoogleSheet()
+                  : store.pushToGoogleSheet()
+              }
+              onSyncFromSheet={() => store.syncFromGoogleSheet()}
+              onOpenSheetSettings={() => {
+                setAppModule('upazila');
+                setSettingsTab('sheets');
+                setSection('settings');
+              }}
+              onSaveReceiptSector={store.saveLsdReceiptSector}
+              onDeleteReceiptSector={store.deleteLsdReceiptSector}
+              onSaveKhamarsBatch={store.saveLsdKhamarsBatch}
+              onUpdateKhamar={store.updateLsdKhamar}
+              onDeleteKhamar={store.deleteLsdKhamar}
+              onAdjustShortfall={store.adjustLsdKhamarShortfall}
+              onRecordDelivery={store.recordLsdDelivery}
+              onRecordVInvoiceTransfer={store.recordLsdVInvoiceTransfer}
+              onRecordPaddyCrushing={store.recordLsdPaddyCrushing}
+              onDeleteDelivery={store.deleteLsdDelivery}
+              onSaveEmptyBagsBatch={store.saveLsdEmptyBagsBatch}
+              onUpdateEmptyBag={store.updateLsdEmptyBag}
+              onDeleteEmptyBag={store.deleteLsdEmptyBag}
+              onUpdateLsdSettings={store.updateLsdSettings}
+              onSaveReportMemo={store.saveReportMemo}
+              onUpdateTemplate={store.updateReportTemplate}
+              onResetTemplate={store.resetReportTemplate}
+              onUpdateOfficer={store.updateOfficerProfile}
+            />
+          )}
+
+          {/* MODULE: অর্থ (Isolated Standalone Accounts Workspace) */}
+          {appModule === 'accounts' && (
+            <AccountsWorkspaceView
+              db={store.db}
+              activeTab={accountsTab}
+              onChangeTab={setAccountsTab}
+              googleUser={store.googleUser}
+              hasGoogleToken={store.hasGoogleToken}
+              isSyncingSheets={store.isSyncingSheets}
+              onGoogleSignIn={store.handleGoogleSignIn}
+              onPushToSheet={store.requestPushToGoogleSheet}
+              onUpdateSettings={store.updateAccountsSettings}
+              onSaveProcRatesForFy={store.saveAccountsProcRatesForFy}
+              onAddSector={store.addAccountsSector}
+              onDeleteSector={store.deleteAccountsSector}
+              onSaveTaxRates={store.saveAccountsTaxRates}
+              onSaveReg1Rows={store.saveAccountsReg1Rows}
+              onSaveBill={store.saveAccountsBill}
+              onDeleteBill={store.deleteAccountsBill}
+              onSaveSalaryRows={store.saveAccountsSalaryRows}
+              onSavePayMasterEntry={store.saveAccountsPayMasterEntry}
+              onDeletePayMasterEntry={store.deleteAccountsPayMasterEntry}
+              onSaveKhaEntries={store.saveAccountsKhaEntries}
+              onSaveMexpMonth={store.saveAccountsMexpMonth}
+              onSaveNotesPrefix={store.saveAccountsNotesPrefix}
+              onScanDriveSheets={store.scanOldAccountsDriveSheets}
+              onImportOldSheet={store.importOldAccountsSpreadsheet}
+            />
+          )}
+
+          {/* MODULE: উপজেলা — SECTION 1: বরাদ্দ এন্ট্রি */}
+          {appModule === 'upazila' && section === 'entry' && (
             <>
               {showPendingWorkspace ? (
                 <PendingProjectsWorkspace
@@ -1129,6 +1822,56 @@ function MainApplication() {
                     </div>
                   </div>
 
+                  {(!hasPopulatedAccountsData(store.db.accounts) ||
+                    (store.db.ministryAllocations.length === 0 &&
+                      store.db.doIssues.length === 0)) && (
+                      <div className="rounded-2xl border border-emerald-200 bg-emerald-50/70 p-4 flex flex-wrap items-center justify-between gap-3">
+                        <div className="min-w-0">
+                          <div className="text-xs sm:text-sm font-bold text-emerald-950">
+                            উৎস শিট (আর্থিক হিসাব রেকর্ড) থেকে সকল ডেটা এনে অ্যাপ পূরণ করুন
+                          </div>
+                          <p className="text-[11px] text-emerald-900/85 mt-0.5">
+                            এক ক্লিকেই উৎস শিট থেকে অর্থ হিসাব ও অন্যান্য সংযুক্ত ডেটা এনে মূল অ্যাপের শিটে সেভ করুন।
+                          </p>
+                        </div>
+                        <div className="flex flex-wrap items-center gap-2 shrink-0">
+                          <button
+                            type="button"
+                            disabled={store.isSyncingSheets || store.isGoogleSigningIn}
+                            onClick={async () => {
+                              const r = await store.importAllFromSourceSheet();
+                              setSyncNotice(
+                                r.ok
+                                  ? r.message || 'উৎস শিট থেকে ডেটা পূরণ হয়েছে।'
+                                  : r.error || 'ডেটা আনা যায়নি।'
+                              );
+                              window.setTimeout(() => setSyncNotice(null), 8000);
+                            }}
+                            className="min-h-[40px] inline-flex items-center gap-1.5 rounded-xl bg-emerald-700 hover:bg-emerald-800 disabled:opacity-50 px-3.5 py-2 text-xs font-bold text-white cursor-pointer"
+                          >
+                            <RefreshCw
+                              className={`h-3.5 w-3.5 ${
+                                store.isSyncingSheets || store.isGoogleSigningIn
+                                  ? 'animate-spin'
+                                  : ''
+                              }`}
+                            />
+                            <span>উৎস শিট থেকে ডেটা পূরণ করুন</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setSettingsTab('sheets');
+                              setSection('settings');
+                            }}
+                            className="min-h-[40px] inline-flex items-center gap-1.5 rounded-xl border border-emerald-300 bg-white hover:bg-emerald-100 px-3 py-2 text-xs font-bold text-emerald-950 cursor-pointer"
+                          >
+                            <span>শিট সেটিংস</span>
+                          </button>
+                        </div>
+                      </div>
+                    )}
+
                   {/* Quick Features Strip */}
                   <div>
                     <h2 className="text-sm font-bold text-slate-800 mb-3">কুইক ফিচারসমূহ</h2>
@@ -1217,6 +1960,63 @@ function MainApplication() {
                           গুগল শিট সিঙ্ক
                         </span>
                       </button>
+
+                      <button
+                        type="button"
+                        onClick={() => openAiStudio('writer')}
+                        className="min-h-[68px] flex items-center gap-2.5 rounded-2xl border border-rose-200 bg-rose-50/70 p-3 text-left hover:border-rose-300 hover:bg-rose-100/60 transition-colors cursor-pointer"
+                      >
+                        <span className="h-10 w-10 rounded-full bg-[#E2136E] text-white flex items-center justify-center shrink-0">
+                          <Wand2 className="h-5 w-5" />
+                        </span>
+                        <span className="min-w-0">
+                          <span className="block text-xs font-bold text-slate-900 leading-snug">
+                            AI পত্র তৈরি
+                          </span>
+                          <span className="block text-[10.5px] font-bold text-[#B80D58] mt-0.5">
+                            {toBnDigits((store.db.letterTemplates || []).length)}টি টেমপ্লেট
+                          </span>
+                        </span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => openAiStudio('templates')}
+                        className="min-h-[68px] flex items-center gap-2.5 rounded-2xl border border-indigo-200 bg-indigo-50/70 p-3 text-left hover:border-indigo-300 hover:bg-indigo-100/60 transition-colors cursor-pointer"
+                      >
+                        <span className="h-10 w-10 rounded-full bg-indigo-600 text-white flex items-center justify-center shrink-0">
+                          <FileText className="h-5 w-5" />
+                        </span>
+                        <span className="text-xs font-bold text-slate-800 leading-snug">
+                          পত্রের টেমপ্লেট সেভ
+                        </span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => openAiStudio('ocr', { ocrMode: 'auto' })}
+                        className="min-h-[68px] flex items-center gap-2.5 rounded-2xl border border-teal-200 bg-teal-50/70 p-3 text-left hover:border-teal-300 hover:bg-teal-100/60 transition-colors cursor-pointer"
+                      >
+                        <span className="h-10 w-10 rounded-full bg-teal-600 text-white flex items-center justify-center shrink-0">
+                          <ScanText className="h-5 w-5" />
+                        </span>
+                        <span className="text-xs font-bold text-slate-800 leading-snug">
+                          চালান ও নথি OCR
+                        </span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => setVoiceModalOpen(true)}
+                        className="min-h-[68px] flex items-center gap-2.5 rounded-2xl border border-fuchsia-200 bg-fuchsia-50/70 p-3 text-left hover:border-fuchsia-300 hover:bg-fuchsia-100/60 transition-colors cursor-pointer"
+                      >
+                        <span className="h-10 w-10 rounded-full bg-fuchsia-600 text-white flex items-center justify-center shrink-0">
+                          <Mic className="h-5 w-5" />
+                        </span>
+                        <span className="text-xs font-bold text-slate-800 leading-snug">
+                          ভয়েস কমান্ড
+                        </span>
+                      </button>
                     </div>
                   </div>
 
@@ -1240,7 +2040,7 @@ function MainApplication() {
           )}
 
           {/* SECTION 2: ডিও */}
-          {section === 'do' && (
+          {appModule === 'upazila' && section === 'do' && (
             <DOWorkspaceView
               db={store.db}
               activeTab={doTab}
@@ -1260,7 +2060,7 @@ function MainApplication() {
           )}
 
           {/* SECTION 3: রেজিস্টার */}
-          {section === 'registers' && (
+          {appModule === 'upazila' && section === 'registers' && (
             <RegistersView
               db={store.db}
               activeRegisterId={activeRegisterId}
@@ -1272,7 +2072,7 @@ function MainApplication() {
           )}
 
           {/* SECTION 4: রিপোর্ট */}
-          {section === 'reports' && (
+          {appModule === 'upazila' && section === 'reports' && (
             <ReportsView
               db={store.db}
               activeReportId={activeReportId}
@@ -1284,8 +2084,23 @@ function MainApplication() {
             />
           )}
 
+          {/* SECTION 4.5: AI পত্র, টেমপ্লেট ও OCR স্টুডিও */}
+          {appModule === 'upazila' && section === 'ai' && (
+            <AiLetterAndOcrView
+              db={store.db}
+              appContextSummary={appContextSummary}
+              externalTrigger={externalAiTrigger}
+              onSaveLetterTemplate={store.saveLetterTemplate}
+              onDeleteLetterTemplate={store.deleteLetterTemplate}
+              onResetDefaultLetterTemplates={store.resetDefaultLetterTemplates}
+              onSaveGeneratedLetter={store.saveGeneratedLetter}
+              onDeleteGeneratedLetter={store.deleteGeneratedLetter}
+              onSaveChallan={store.saveChallan}
+            />
+          )}
+
           {/* SECTION 5: সেটিংস */}
-          {section === 'settings' && (
+          {appModule === 'upazila' && section === 'settings' && (
             <AllocationSettingsView
               db={store.db}
               sheetsConfig={store.sheetsConfig}
@@ -1311,6 +2126,8 @@ function MainApplication() {
               onGoogleSignOut={store.handleGoogleSignOut}
               onCancelGoogleSignIn={store.cancelGoogleSignIn}
               onAutoDetectDrive={store.autoDetectAndSyncDriveSheets}
+              onCreateMainSheet={store.createAndLinkMainSheet}
+              onImportFromSourceSheet={store.importAllFromSourceSheet}
               onSyncFromSheet={(id, chId, chGas, mainGas) =>
                 store.syncFromGoogleSheet(id, chId, chGas, undefined, mainGas)
               }
@@ -1345,47 +2162,125 @@ function MainApplication() {
         </div>
       </main>
 
-      {/* Mobile Fixed 5-Item Bottom Navigation Bar */}
+      {/* Desktop Branch-Themed Footer (Matches Active Branch Header Color) */}
+      <footer
+        className={`no-print hidden lg:block mt-5 bg-gradient-to-r ${moduleTheme.headerGradient} text-white border-t ${moduleTheme.navDivider} transition-colors duration-300`}
+      >
+        <div className="max-w-6xl mx-auto px-5 py-2.5 flex items-center justify-between gap-3 text-xs font-semibold">
+          <span className="truncate">
+            উপজেলা খাদ্য নিয়ন্ত্রকের কার্যালয় · {store.db.officer.officerPlace || 'উজিরপুর, বরিশাল'}
+          </span>
+          <span className="rounded-full bg-white/15 px-3 py-0.5 text-[11px] font-bold">
+            {moduleTheme.branchLabel}
+          </span>
+        </div>
+      </footer>
+
+      {/* Mobile Fixed Bottom Navigation Bar (Matches Active Branch Header Color) */}
       <nav
         aria-label="মোবাইল ন্যাভিগেশন"
-        className="no-print lg:hidden fixed bottom-0 left-0 right-0 z-40 bg-white/95 backdrop-blur-md border-t border-slate-200 px-1 py-1.5 shadow-[0_-4px_16px_rgba(0,0,0,0.06)]"
+        className={`no-print lg:hidden fixed bottom-0 left-0 right-0 z-40 bg-gradient-to-r ${moduleTheme.headerGradient} text-white border-t ${moduleTheme.navDivider} px-1 py-1.5 shadow-[0_-6px_20px_rgba(0,0,0,0.16)] transition-colors duration-300`}
       >
-        <div className="grid grid-cols-5 gap-1 max-w-md mx-auto">
-          {navItems.map((item) => {
-            const Icon = item.icon;
-            const active = section === item.key;
-            const doPending = item.key === 'do' ? pendingSummary.stageTotals.do : 0;
-            return (
-              <button
-                key={item.key}
-                type="button"
-                onClick={() => handleSwitchSection(item.key)}
-                className={`relative min-h-[48px] flex flex-col items-center justify-center gap-0.5 rounded-xl px-1 py-1 transition-colors cursor-pointer ${
-                  active ? 'text-[#E2136E] bg-rose-50/85' : 'text-slate-500 hover:text-slate-800'
-                }`}
-              >
-                <div className="relative inline-flex items-center justify-center">
-                  <Icon className={`h-5 w-5 ${active ? 'text-[#E2136E]' : 'text-slate-500'}`} />
-                  {doPending > 0.0005 && (
-                    <span
-                      title={`${formatBnQty(doPending)} মে.টন ডিও পেন্ডিং`}
-                      className="absolute -top-1.5 -right-3 rounded-full bg-amber-500 text-white border border-white px-1 py-0.5 text-[8.5px] font-bold leading-none tabular-nums"
-                    >
-                      {formatCompactBnMt(doPending)}
-                    </span>
-                  )}
-                </div>
-                <span className="text-[10px] font-bold leading-none whitespace-nowrap">
-                  {item.label}
-                </span>
-              </button>
-            );
-          })}
-        </div>
+        {appModule === 'upazila' && (
+          <div className="grid grid-cols-6 gap-0.5 max-w-lg mx-auto">
+            {navItems.map((item) => {
+              const Icon = item.icon;
+              const active = section === item.key;
+              const doPending = item.key === 'do' ? pendingSummary.stageTotals.do : 0;
+              return (
+                <button
+                  key={item.key}
+                  type="button"
+                  onClick={() => handleSwitchSection(item.key)}
+                  className={`relative min-h-[48px] flex flex-col items-center justify-center gap-0.5 rounded-xl px-0.5 py-1 transition-colors cursor-pointer ${
+                    active
+                      ? `${moduleTheme.accentText} ${moduleTheme.mobileActiveBg} shadow-sm`
+                      : 'text-white/85 hover:text-white hover:bg-white/15'
+                  }`}
+                >
+                  <div className="relative inline-flex items-center justify-center">
+                    <Icon
+                      className={`h-4 w-4 sm:h-5 sm:w-5 ${
+                        active ? moduleTheme.accentText : 'text-white/90'
+                      }`}
+                    />
+                    {doPending > 0.0005 && (
+                      <span
+                        title={`${formatBnQty(doPending)} মে.টন ডিও পেন্ডিং`}
+                        className="absolute -top-1.5 -right-3 rounded-full bg-amber-400 text-slate-950 border border-white px-1 py-0.5 text-[8px] font-bold leading-none tabular-nums"
+                      >
+                        {formatCompactBnMt(doPending)}
+                      </span>
+                    )}
+                  </div>
+                  <span className="text-[9px] sm:text-[10px] font-bold leading-none whitespace-nowrap">
+                    {item.mobileLabel || item.label}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+        )}
+        {appModule === 'lsd' && (
+          <div className="grid grid-cols-3 gap-1 max-w-md mx-auto">
+            {lsdNavItems.map((item) => {
+              const Icon = item.icon;
+              const active = lsdTab === item.key;
+              return (
+                <button
+                  key={item.key}
+                  type="button"
+                  onClick={() => setLsdTab(item.key)}
+                  className={`relative min-h-[48px] flex flex-col items-center justify-center gap-0.5 rounded-xl px-1 py-1 transition-colors cursor-pointer ${
+                    active
+                      ? `${moduleTheme.accentText} ${moduleTheme.mobileActiveBg} shadow-sm`
+                      : 'text-white/85 hover:text-white hover:bg-white/15'
+                  }`}
+                >
+                  <Icon
+                    className={`h-5 w-5 ${active ? moduleTheme.accentText : 'text-white/90'}`}
+                  />
+                  <span className="text-[10.5px] font-bold leading-none whitespace-nowrap">
+                    {item.label}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+        )}
+        {appModule === 'accounts' && (
+          <div className="grid grid-cols-6 gap-0.5 max-w-lg mx-auto">
+            {accountsNavItems.map((item) => {
+              const Icon = item.icon;
+              const active = accountsTab === item.key;
+              return (
+                <button
+                  key={item.key}
+                  type="button"
+                  onClick={() => setAccountsTab(item.key)}
+                  className={`relative min-h-[48px] flex flex-col items-center justify-center gap-0.5 rounded-xl px-0.5 py-1 transition-colors cursor-pointer ${
+                    active
+                      ? `${moduleTheme.accentText} ${moduleTheme.mobileActiveBg} shadow-sm`
+                      : 'text-white/85 hover:text-white hover:bg-white/15'
+                  }`}
+                >
+                  <Icon
+                    className={`h-4 w-4 sm:h-5 sm:w-5 ${
+                      active ? moduleTheme.accentText : 'text-white/90'
+                    }`}
+                  />
+                  <span className="text-[9px] sm:text-[10px] font-bold leading-none whitespace-nowrap">
+                    {item.label}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+        )}
       </nav>
 
-      {/* Quick Jump Search Modal */}
-      {searchOpen && (
+      {/* Quick Jump Search Modal (Upazila ONLY) */}
+      {appModule === 'upazila' && searchOpen && (
         <div
           role="dialog"
           aria-modal="true"
@@ -1508,6 +2403,22 @@ function MainApplication() {
         </div>
       )}
 
+      <VoiceCommandModal
+        open={voiceModalOpen}
+        onClose={() => setVoiceModalOpen(false)}
+        availableCategories={CATEGORIES.map((c) => c.category)}
+        availableRegisters={REPORT_TEMPLATE_CATALOG.filter((t) => t.kind === 'register').map(
+          (t) => ({ id: t.id, label: t.label })
+        )}
+        availableReports={REPORT_TEMPLATE_CATALOG.filter((t) => t.kind === 'report').map((t) => ({
+          id: t.id,
+          label: t.label,
+        }))}
+        savedTemplateNames={(store.db.letterTemplates || []).map((t) => t.name)}
+        appContextSummary={appContextSummary}
+        onExecuteCommand={handleExecuteVoiceCommand}
+      />
+
       <SheetWriteConfirmModal
         request={store.pendingWriteConfirmRequest}
         isBusy={store.isSyncingSheets}
@@ -1519,6 +2430,3 @@ function MainApplication() {
     </div>
   );
 }
-
-
-

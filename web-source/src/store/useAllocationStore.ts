@@ -3,10 +3,23 @@ import type { User } from 'firebase/auth';
 import {
   CATEGORY_BY_NAME,
   CHALLAN_CATEGORIES,
+  DEFAULT_LSD_RECEIPT_SECTORS,
+  DEFAULT_LSD_SETTINGS,
   DEFAULT_OFFICER_PROFILE,
   createDefaultTemplate,
   createDefaultTemplatesMap,
   REPORT_TEMPLATE_CATALOG,
+  type AccountBudgetHead,
+  type AccountTransaction,
+  type AccountsBill,
+  type AccountsKhaEntry,
+  type AccountsMexpMonth,
+  type AccountsOfficeSettings,
+  type AccountsPayMasterEntry,
+  type AccountsProcurementRates,
+  type AccountsReg1Row,
+  type AccountsSalaryRow,
+  type AccountsTaxRate,
   type AllocationCategory,
   type AllocationDatabase,
   type AllocationDbSnapshot,
@@ -21,6 +34,14 @@ import {
   type DealerSuballocation,
   type FireServiceEntry,
   type FoodDealer,
+  type GeneratedOfficialLetter,
+  type LsdCommodity,
+  type LsdDeliveryItem,
+  type LsdEmptyBagEntry,
+  type LsdKhamar,
+  type LsdKhamarAllocation,
+  type LsdReceiptSector,
+  type LsdSettings,
   type MillerEntry,
   type MinistryAllocation,
   type OMSDealer,
@@ -28,20 +49,32 @@ import {
   type ProjectEntry,
   type ReportTemplateConfig,
   type ReportTemplateId,
+  type SavedLetterTemplate,
+  type SavedOfficialArchiveDoc,
   type UNOSuballocation,
 } from '../types/allocation';
-import type { DriveSpreadsheetFile, SheetWriteConfirmRequest } from '../types/grain';
+import { createDefaultLetterTemplates } from '../shared/letterTemplates';
+import {
+  DEFAULT_ALLOCATION_APPS_SCRIPT_URL,
+  DEFAULT_ALLOCATION_SPREADSHEET_ID,
+  SOURCE_DATA_SPREADSHEET_ID,
+  type DriveSpreadsheetFile,
+  type SheetWriteConfirmRequest,
+} from '../types/grain';
 import { createEmptyAllocationDatabase } from '../shared/allocSampleData';
 import {
   ALLOC_SHEET_TABS,
   autoDetectAllocationSpreadsheets,
   countAllocationDatabaseRecords,
+  createNewMainAllocationSpreadsheet,
   fetchAllocationFromAppsScript,
   fetchAllocationFromOAuthSheet,
   fetchAllocationFromPublicSheet,
   fetchExternalChallansFromAppsScript,
   fetchExternalChallansFromSheet,
   deduplicateChallanRecords,
+  hasPopulatedAccountsData,
+  mergeAllocationDatabasesPreserveLocal,
   parsePastedChallanTableText,
   reconcileChallansAndDOs,
   recoverMissingChallansFromDOs,
@@ -49,8 +82,27 @@ import {
   writeAllocationDatabaseToAppsScript,
   writeAllocationDatabaseToOAuthSheet,
 } from '../shared/allocSheetsSync';
+import {
+  accNum,
+  detectAccountsMonthFromDate,
+  ensureAccountsData,
+  k2,
+} from '../shared/accountsEngine';
+import {
+  discoverAccountsSpreadsheets,
+  importAccountsFromExternalGoogleSheet,
+  type DiscoveredAccountsSpreadsheet,
+} from '../shared/accountsSheetsSync';
 import { getUnusedDoNumbers } from '../shared/allocReportEngine';
 import { triggerBlobDownload } from '../shared/downloadUtils';
+import {
+  applyKhamarShortfallWithCascade,
+  computeKhamarBalances,
+  extractReceiptYear,
+  getPendingDOsForLsd,
+  parseKhamalSerialAndCard,
+  simulateLsdDeliveryCascade,
+} from '../shared/lsdEngine';
 import {
   bnToEnDigits,
   fiscalYearLabel,
@@ -67,6 +119,7 @@ import {
   round3,
   toBnDigits,
   toIsoDateStr,
+  todayIsoDate,
   uid,
 } from '../shared/bnUtils';
 import {
@@ -89,6 +142,7 @@ const LEGACY_GRAIN_SHEETS_KEY = 'khaddo_stock_gsheets_config_v1';
 const PORTRAIT_MIGRATION_KEY = 'khaddo_boraddo_portrait_migrated_v1';
 const PURGE_SAMPLE_MIGRATION_KEY = 'khaddo_boraddo_purge_sample_v1';
 const CLEAN_TITLES_MIGRATION_KEY = 'khaddo_boraddo_clean_titles_v1';
+const EXISTING_BILLS_WITHDRAWN_MIGRATION_KEY = 'khaddo_accounts_existing_bills_withdrawn_v1';
 const MONTHLY_NO_COPY_MIGRATION_KEY = 'khaddo_boraddo_monthly_no_copy_v1';
 const CHALLAN_SIGN_EQUAL_MIGRATION_KEY = 'khaddo_boraddo_challan_sign_equal_v1';
 const ALLOC_ORDER_V2_MIGRATION_KEY = 'khaddo_boraddo_alloc_orders_v2';
@@ -355,14 +409,58 @@ function loadInitialDatabase(): AllocationDatabase {
         localStorage.setItem(ALLOC_ORDER_V2_MIGRATION_KEY, '1');
       }
 
+      const needsBillsWithdrawnMigration =
+        localStorage.getItem(EXISTING_BILLS_WITHDRAWN_MIGRATION_KEY) !== '1';
+      const hadPendingExistingBills =
+        needsBillsWithdrawnMigration &&
+        Boolean(parsed.accounts?.bills?.some((b) => !b.withdrawn));
+      const accountsSource =
+        needsBillsWithdrawnMigration && parsed.accounts
+          ? {
+              ...parsed.accounts,
+              settings: {
+                ...(parsed.accounts.settings || createEmptyAllocationDatabase().accounts!.settings),
+                billsCutoverV1: false,
+              },
+            }
+          : parsed.accounts;
+
       let dbObj: AllocationDatabase = {
         ...emptyBase,
         ...parsed,
         millers: Array.isArray(parsed.millers) ? parsed.millers : [],
         allocOrderForms: parsed.allocOrderForms || {},
+        lsdReceiptSectors:
+          Array.isArray(parsed.lsdReceiptSectors) && parsed.lsdReceiptSectors.length > 0
+            ? parsed.lsdReceiptSectors
+            : [...DEFAULT_LSD_RECEIPT_SECTORS],
+        lsdKhamars: Array.isArray(parsed.lsdKhamars) ? parsed.lsdKhamars : [],
+        lsdDeliveries: Array.isArray(parsed.lsdDeliveries) ? parsed.lsdDeliveries : [],
+        lsdEmptyBags: Array.isArray(parsed.lsdEmptyBags) ? parsed.lsdEmptyBags : [],
+        lsdSettings: {
+          ...DEFAULT_LSD_SETTINGS,
+          ...(parsed.lsdSettings || {}),
+        },
+        accounts: ensureAccountsData(accountsSource, officer),
+        accountTransactions: Array.isArray(parsed.accountTransactions)
+          ? parsed.accountTransactions
+          : [],
+        accountBudgets: Array.isArray(parsed.accountBudgets) ? parsed.accountBudgets : [],
         officer,
         templates: mergedTemplates,
+        letterTemplates:
+          Array.isArray(parsed.letterTemplates) && parsed.letterTemplates.length > 0
+            ? parsed.letterTemplates
+            : createDefaultLetterTemplates(officer),
+        savedLetters: Array.isArray(parsed.savedLetters) ? parsed.savedLetters : [],
+        officialArchives: Array.isArray(parsed.officialArchives) ? parsed.officialArchives : [],
       };
+      if (needsBillsWithdrawnMigration) {
+        localStorage.setItem(EXISTING_BILLS_WITHDRAWN_MIGRATION_KEY, '1');
+        if (hadPendingExistingBills) {
+          savePendingPushFlag(true);
+        }
+      }
 
       if (localStorage.getItem(PURGE_SAMPLE_MIGRATION_KEY) !== '1') {
         const cleanedMemos: Record<string, { no: string; date: string }> = {};
@@ -402,6 +500,7 @@ function loadInitialDatabase(): AllocationDatabase {
     localStorage.setItem(MONTHLY_NO_COPY_MIGRATION_KEY, '1');
     localStorage.setItem(CHALLAN_SIGN_EQUAL_MIGRATION_KEY, '1');
     localStorage.setItem(ALLOC_ORDER_V2_MIGRATION_KEY, '1');
+    localStorage.setItem(EXISTING_BILLS_WITHDRAWN_MIGRATION_KEY, '1');
     localStorage.setItem(STORAGE_DB_KEY, JSON.stringify(initial));
   } catch {
     // ignore quota error
@@ -412,15 +511,18 @@ function loadInitialDatabase(): AllocationDatabase {
 function loadInitialSheetsConfig(): AllocationSheetsConfig {
   const defaults: AllocationSheetsConfig = {
     enabled: true,
-    spreadsheetId: '',
-    spreadsheetName: '',
+    spreadsheetId: DEFAULT_ALLOCATION_SPREADSHEET_ID,
+    spreadsheetName: 'food office register all task',
+    sourceSpreadsheetId: SOURCE_DATA_SPREADSHEET_ID,
+    sourceSpreadsheetName: '',
     challanSpreadsheetId: '',
     challanSpreadsheetName: '',
     challanAppsScriptUrl: '',
-    appsScriptUrl: '',
+    appsScriptUrl: DEFAULT_ALLOCATION_APPS_SCRIPT_URL,
     apiSecret: '',
     autoSync: true,
     lastSyncStatus: 'idle',
+    importedSourceIds: [],
   };
 
   let parsed: Partial<AllocationSheetsConfig> | null = null;
@@ -459,15 +561,30 @@ function loadInitialSheetsConfig(): AllocationSheetsConfig {
     // ignore
   }
 
+  const resolvedMainId =
+    extractSpreadsheetId(parsed?.spreadsheetId || legacySpreadsheetId || '') ||
+    DEFAULT_ALLOCATION_SPREADSHEET_ID;
+  const resolvedMainName =
+    parsed?.spreadsheetName ||
+    legacySpreadsheetName ||
+    (resolvedMainId === DEFAULT_ALLOCATION_SPREADSHEET_ID ? 'food office register all task' : '');
+  const resolvedGasUrl =
+    String(parsed?.appsScriptUrl || legacyAppsScriptUrl || '').trim() ||
+    DEFAULT_ALLOCATION_APPS_SCRIPT_URL;
+
   return {
     ...defaults,
     ...(parsed || {}),
-    spreadsheetId: parsed?.spreadsheetId || legacySpreadsheetId,
-    spreadsheetName: parsed?.spreadsheetName || legacySpreadsheetName,
+    enabled: parsed?.enabled ?? true,
+    spreadsheetId: resolvedMainId,
+    spreadsheetName: resolvedMainName,
+    sourceSpreadsheetId:
+      extractSpreadsheetId(parsed?.sourceSpreadsheetId || '') || SOURCE_DATA_SPREADSHEET_ID,
     challanSpreadsheetId: parsed?.challanSpreadsheetId || legacyChallanId,
     challanSpreadsheetName: parsed?.challanSpreadsheetName || legacyChallanName,
-    appsScriptUrl: parsed?.appsScriptUrl || legacyAppsScriptUrl,
+    appsScriptUrl: resolvedGasUrl,
     autoSync: parsed?.autoSync ?? true,
+    importedSourceIds: Array.isArray(parsed?.importedSourceIds) ? parsed.importedSourceIds : [],
   };
 }
 
@@ -1038,6 +1155,9 @@ export function useAllocationStore() {
                 dcMemo: nextDcMemo,
                 dcMemoDate: nextDate,
                 allocationQty: nextQty,
+                ...(patch.scannedLetterId !== undefined
+                  ? { scannedLetterId: patch.scannedLetterId }
+                  : {}),
               }
             : d
         ),
@@ -1226,6 +1346,7 @@ export function useAllocationStore() {
       sourceMemo: string;
       unoMemo: string;
       unoDate: string;
+      scannedLetterId?: string;
       rows: Array<{
         dealerName: string;
         unionName: string;
@@ -1238,7 +1359,7 @@ export function useAllocationStore() {
         taxAmount: number;
       }>;
     }): ActionResult => {
-      const { category, sourceMemo, unoMemo, unoDate, rows } = payload;
+      const { category, sourceMemo, unoMemo, unoDate, scannedLetterId, rows } = payload;
       if (!sourceMemo || !unoDate) {
         return { ok: false, error: 'উৎস স্মারক ও তারিখ দিন।' };
       }
@@ -1275,6 +1396,7 @@ export function useAllocationStore() {
         allocationQty: round3(r.allocationQty),
         totalAmount: round2(r.totalAmount),
         taxAmount: round2(r.taxAmount),
+        ...(scannedLetterId ? { scannedLetterId } : {}),
         createdAt: now,
       }));
       setDb((prev) => ({
@@ -1295,7 +1417,7 @@ export function useAllocationStore() {
       patch: Partial<
         Pick<
           DealerSuballocation,
-          'unoMemo' | 'unoDate' | 'dealerName' | 'unionName' | 'allocationQty'
+          'unoMemo' | 'unoDate' | 'dealerName' | 'unionName' | 'allocationQty' | 'scannedLetterId'
         >
       >
     ): ActionResult => {
@@ -1340,6 +1462,9 @@ export function useAllocationStore() {
                 allocationQty: nextQty,
                 totalAmount: nextTotal,
                 taxAmount: nextTax,
+                ...(patch.scannedLetterId !== undefined
+                  ? { scannedLetterId: patch.scannedLetterId }
+                  : {}),
               }
             : r
         ),
@@ -1362,6 +1487,7 @@ export function useAllocationStore() {
       sourceMemo: string;
       unoMemo: string;
       unoDate: string;
+      scannedLetterId?: string;
       rows: Array<{
         unionName: string;
         recipientName: string;
@@ -1370,7 +1496,7 @@ export function useAllocationStore() {
         allocationQty: number;
       }>;
     }): ActionResult => {
-      const { category, sourceMemo, unoMemo, unoDate, rows } = payload;
+      const { category, sourceMemo, unoMemo, unoDate, scannedLetterId, rows } = payload;
       if (!sourceMemo || !unoMemo.trim() || !unoDate) {
         return { ok: false, error: 'স্মারক নং, ইউএনও স্মারক ও তারিখ সবগুলো দিন।' };
       }
@@ -1409,6 +1535,7 @@ export function useAllocationStore() {
         projectNo: r.projectNo,
         projectName: r.projectName,
         allocationQty: round3(r.allocationQty),
+        ...(scannedLetterId ? { scannedLetterId } : {}),
         createdAt: now,
       }));
       setDb((prev) => ({
@@ -1429,7 +1556,7 @@ export function useAllocationStore() {
       patch: Partial<
         Pick<
           UNOSuballocation,
-          'unoMemo' | 'unoDate' | 'unionName' | 'recipientName' | 'allocationQty'
+          'unoMemo' | 'unoDate' | 'unionName' | 'recipientName' | 'allocationQty' | 'scannedLetterId'
         >
       >
     ): ActionResult => {
@@ -1460,6 +1587,9 @@ export function useAllocationStore() {
                 unionName: (patch.unionName ?? u.unionName).trim() || u.unionName,
                 recipientName: (patch.recipientName ?? u.recipientName).trim() || u.recipientName,
                 allocationQty: nextQty,
+                ...(patch.scannedLetterId !== undefined
+                  ? { scannedLetterId: patch.scannedLetterId }
+                  : {}),
               }
             : u
         ),
@@ -2567,6 +2697,225 @@ export function useAllocationStore() {
     }));
   }, []);
 
+  const saveLetterTemplate = useCallback((tpl: SavedLetterTemplate): ActionResult => {
+    if (!tpl.name.trim()) {
+      return { ok: false, error: 'পত্র টেমপ্লেটের নাম লিখুন।' };
+    }
+    const nowIso = new Date().toISOString();
+    const entry: SavedLetterTemplate = {
+      ...tpl,
+      id: tpl.id || uid('ltpl'),
+      name: tpl.name.trim(),
+      createdAt: tpl.createdAt || nowIso,
+      updatedAt: nowIso,
+    };
+    setDb((prev) => {
+      const existing = prev.letterTemplates || createDefaultLetterTemplates(prev.officer);
+      const idx = existing.findIndex((x) => x.id === entry.id);
+      const next =
+        idx >= 0
+          ? existing.map((x) => (x.id === entry.id ? entry : x))
+          : [entry, ...existing];
+      return { ...prev, letterTemplates: next };
+    });
+    return { ok: true, message: `"${entry.name}" পত্র টেমপ্লেট সফলভাবে সেভ হয়েছে!` };
+  }, []);
+
+  const deleteLetterTemplate = useCallback((id: string) => {
+    setDb((prev) => {
+      const existing = prev.letterTemplates || [];
+      return {
+        ...prev,
+        letterTemplates: existing.filter((x) => x.id !== id),
+      };
+    });
+  }, []);
+
+  const resetDefaultLetterTemplates = useCallback((): ActionResult => {
+    setDb((prev) => {
+      const defaults = createDefaultLetterTemplates(prev.officer);
+      const customOnly = (prev.letterTemplates || []).filter(
+        (t) => !t.id.startsWith('ltpl-default-')
+      );
+      return {
+        ...prev,
+        letterTemplates: [...defaults, ...customOnly],
+      };
+    });
+    return { ok: true, message: 'ডিফল্ট পত্র টেমপ্লেটগুলো রিসেট করা হয়েছে (কাস্টম টেমপ্লেট অক্ষত রয়েছে)।' };
+  }, []);
+
+  const saveGeneratedLetter = useCallback((letter: GeneratedOfficialLetter): ActionResult => {
+    if (!letter.subject.trim() && !letter.body.trim()) {
+      return { ok: false, error: 'পত্রের বিষয় বা মূল লেখা খালি রাখা যাবে না।' };
+    }
+    const nowIso = new Date().toISOString();
+    const entry: GeneratedOfficialLetter = {
+      ...letter,
+      id: letter.id || uid('ltr'),
+      title: (letter.title || letter.subject || 'সরকারি পত্র').trim(),
+      createdAt: letter.createdAt || nowIso,
+      updatedAt: nowIso,
+    };
+    setDb((prev) => {
+      const existing = prev.savedLetters || [];
+      const idx = existing.findIndex((x) => x.id === entry.id);
+      const next =
+        idx >= 0
+          ? existing.map((x) => (x.id === entry.id ? entry : x))
+          : [entry, ...existing];
+      return { ...prev, savedLetters: next };
+    });
+    return { ok: true, message: 'পত্রটি সেভকৃত পত্রে সংরক্ষিত হয়েছে!' };
+  }, []);
+
+  const deleteGeneratedLetter = useCallback((id: string) => {
+    setDb((prev) => ({
+      ...prev,
+      savedLetters: (prev.savedLetters || []).filter((x) => x.id !== id),
+    }));
+  }, []);
+
+  const saveOfficialArchive = useCallback(
+    (
+      doc: Omit<SavedOfficialArchiveDoc, 'id' | 'createdAt' | 'updatedAt' | 'editCount' | 'isLocked'> & {
+        id?: string;
+        allowReplaceExistingUnlocked?: boolean;
+      }
+    ): ActionResult & { archiveId?: string; alreadyArchived?: boolean } => {
+      if (!String(doc.memoNo || '').trim()) {
+        return { ok: false, error: 'চূড়ান্ত সংরক্ষণের জন্য স্মারক / ভাউচার নম্বর দিন।' };
+      }
+      const nowIso = new Date().toISOString();
+      const normMemo = String(doc.memoNo || '').trim();
+      const normDate = String(doc.memoDate || '').trim();
+
+      let createdId = doc.id || uid('arch');
+      let alreadyLockedSame = false;
+
+      setDb((prev) => {
+        const existing = prev.officialArchives || [];
+        // Check if an identical frozen document already exists (same module + sectionKey + sourceEntityId + memoNo + memoDate)
+        const dup = existing.find(
+          (x) =>
+            x.module === doc.module &&
+            x.sectionKey === doc.sectionKey &&
+            (doc.sourceEntityId ? x.sourceEntityId === doc.sourceEntityId : true) &&
+            x.memoNo.trim() === normMemo &&
+            x.memoDate.trim() === normDate
+        );
+        if (dup) {
+          createdId = dup.id;
+          // If it's a TR-21 newly transitioning to final approved (withdrawn) OR explicitly allowed, update only when not yet final approved -> final approved
+          if (doc.isFinalApproved && !dup.isFinalApproved) {
+            const updated: SavedOfficialArchiveDoc = {
+              ...dup,
+              title: doc.title,
+              periodLabel: doc.periodLabel,
+              orientation: doc.orientation,
+              isFinalApproved: true,
+              isLocked: true,
+              frozenPayload: doc.frozenPayload,
+              updatedAt: nowIso,
+            };
+            return {
+              ...prev,
+              officialArchives: existing.map((x) => (x.id === dup.id ? updated : x)),
+            };
+          }
+          alreadyLockedSame = true;
+          return prev;
+        }
+
+        const entry: SavedOfficialArchiveDoc = {
+          id: createdId,
+          module: doc.module,
+          sectionKey: doc.sectionKey,
+          sectionLabel: doc.sectionLabel,
+          title: doc.title.trim() || doc.sectionLabel,
+          memoNo: normMemo,
+          memoDate: normDate,
+          fy: doc.fy,
+          periodLabel: doc.periodLabel,
+          snapshotKind: doc.snapshotKind,
+          orientation: doc.orientation,
+          isLocked: true,
+          isFinalApproved: Boolean(doc.isFinalApproved),
+          editCount: 0,
+          sourceEntityId: doc.sourceEntityId,
+          frozenPayload: doc.frozenPayload,
+          createdAt: nowIso,
+          updatedAt: nowIso,
+        };
+        return {
+          ...prev,
+          officialArchives: [entry, ...existing],
+        };
+      });
+
+      return {
+        ok: true,
+        archiveId: createdId,
+        alreadyArchived: alreadyLockedSame,
+        message: alreadyLockedSame
+          ? 'এই স্মারকের পত্রটি ইতিমধ্যে অপরিবর্তনীয়ভাবে «পূর্ববর্তী পত্র»-এ সংরক্ষিত আছে।'
+          : 'পত্রটি «পূর্ববর্তী পত্র» শাখায় স্থায়ী ও অপরিবর্তনীয়ভাবে সেভ হয়েছে!',
+      };
+    },
+    []
+  );
+
+  const updateOfficialArchiveIntentional = useCallback(
+    (
+      id: string,
+      patch: {
+        memoNo?: string;
+        memoDate?: string;
+        title?: string;
+        periodLabel?: string;
+        frozenPayload: unknown;
+      }
+    ): ActionResult => {
+      const target = (dbRef.current.officialArchives || []).find((x) => x.id === id);
+      if (!target) {
+        return { ok: false, error: 'সংরক্ষিত পত্রটি পাওয়া যায়নি।' };
+      }
+      const nowIso = new Date().toISOString();
+      setDb((prev) => ({
+        ...prev,
+        officialArchives: (prev.officialArchives || []).map((item) =>
+          item.id === id
+            ? {
+                ...item,
+                memoNo: patch.memoNo !== undefined ? patch.memoNo.trim() : item.memoNo,
+                memoDate: patch.memoDate !== undefined ? patch.memoDate.trim() : item.memoDate,
+                title: patch.title !== undefined ? patch.title.trim() : item.title,
+                periodLabel:
+                  patch.periodLabel !== undefined ? patch.periodLabel : item.periodLabel,
+                frozenPayload: patch.frozenPayload,
+                isLocked: true,
+                editCount: (item.editCount || 0) + 1,
+                updatedAt: nowIso,
+              }
+            : item
+        ),
+      }));
+      return {
+        ok: true,
+        message: 'ইচ্ছাকৃত সংশোধন সফলভাবে সেভ হয়েছে এবং পত্রটি পুনরায় লক করা হয়েছে!',
+      };
+    },
+    []
+  );
+
+  const deleteOfficialArchive = useCallback((id: string): ActionResult => {
+    setDb((prev) => ({
+      ...prev,
+      officialArchives: (prev.officialArchives || []).filter((x) => x.id !== id),
+    }));
+    return { ok: true, message: 'সংরক্ষিত পত্রটি তালিকা থেকে মুছে ফেলা হয়েছে।' };
+  }, []);
+
   const saveAllocOrderForm = useCallback((key: string, patch: Partial<AllocOrderFormFields>) => {
     setDb((prev) => {
       const cur = prev.allocOrderForms?.[key] || {
@@ -2593,6 +2942,1693 @@ export function useAllocationStore() {
       };
     });
   }, []);
+
+  // --- LSD Operations ---
+  const saveLsdReceiptSector = useCallback(
+    (sector: Omit<LsdReceiptSector, 'id'>, existingId?: string): ActionResult => {
+      const name = sector.name.trim();
+      if (!name) return { ok: false, error: 'প্রাপ্তি খাতের নাম লিখুন।' };
+      const khamalCode =
+        sector.khamalCode !== undefined ? sector.khamalCode.trim() : undefined;
+      setDb((prev) => {
+        const list =
+          prev.lsdReceiptSectors && prev.lsdReceiptSectors.length > 0
+            ? prev.lsdReceiptSectors
+            : [...DEFAULT_LSD_RECEIPT_SECTORS];
+        if (existingId) {
+          return {
+            ...prev,
+            lsdReceiptSectors: list.map((s) =>
+              s.id === existingId
+                ? {
+                    ...s,
+                    ...sector,
+                    name,
+                    khamalCode: khamalCode !== undefined ? khamalCode : s.khamalCode,
+                    id: existingId,
+                  }
+                : s
+            ),
+          };
+        }
+        const nextOrder =
+          list.reduce((mx, x) => Math.max(mx, Number(x.order) || 0), 0) + 1;
+        return {
+          ...prev,
+          lsdReceiptSectors: [
+            ...list,
+            {
+              ...sector,
+              name,
+              khamalCode: khamalCode ?? '',
+              order: sector.order || nextOrder,
+              id: uid('lsec'),
+            },
+          ],
+        };
+      });
+      return { ok: true, message: 'এলএসডি প্রাপ্তি খাত সংরক্ষিত হয়েছে!' };
+    },
+    []
+  );
+
+  const deleteLsdReceiptSector = useCallback((id: string) => {
+    setDb((prev) => ({
+      ...prev,
+      lsdReceiptSectors: (prev.lsdReceiptSectors || DEFAULT_LSD_RECEIPT_SECTORS).filter(
+        (s) => s.id !== id
+      ),
+    }));
+  }, []);
+
+  const saveLsdKhamarsBatch = useCallback(
+    (
+      rows: Array<
+        Omit<LsdKhamar, 'id' | 'createdAt' | 'shortfallQty'> & {
+          shortfallQty?: number;
+        }
+      >
+    ): ActionResult => {
+      const validRows = rows.filter(
+        (r) =>
+          r.khamarNo.trim() &&
+          (Number(r.initialBags) > 0 || Number(r.initialQty) > 0)
+      );
+      if (validRows.length === 0) {
+        return {
+          ok: false,
+          error: 'অন্তত একটি খামালের নম্বর, বস্তা ও পরিমাণ (মে.টন) প্রদান করুন।',
+        };
+      }
+
+      // Enforce unique serial per commodity per year
+      const curKhamars = dbRef.current.lsdKhamars || [];
+      const existingSerialKeys = new Set<string>();
+      for (const k of curKhamars) {
+        const parsed = parseKhamalSerialAndCard(k);
+        if (parsed.serial !== null && parsed.serial > 0) {
+          existingSerialKeys.add(
+            `${k.commodity}::${extractReceiptYear(k.receiptDate)}::${parsed.serial}`
+          );
+        }
+      }
+      const batchSerialKeys = new Set<string>();
+      for (const r of validRows) {
+        const parsed = parseKhamalSerialAndCard(r);
+        if (parsed.serial !== null && parsed.serial > 0) {
+          const yr = extractReceiptYear(r.receiptDate);
+          const key = `${r.commodity}::${yr}::${parsed.serial}`;
+          if (existingSerialKeys.has(key) || batchSerialKeys.has(key)) {
+            return {
+              ok: false,
+              error: `${toBnDigits(yr)} সালে ${r.commodity}-এর খামাল সিরিয়াল নং ${toBnDigits(parsed.serial)} ইতিমধ্যে ব্যবহৃত হয়েছে। একই বছরে একই সিরিয়াল দ্বিতীয়বার ব্যবহার করা যাবে না।`,
+            };
+          }
+          batchSerialKeys.add(key);
+        }
+      }
+
+      const nowIso = new Date().toISOString();
+      const newItems: LsdKhamar[] = validRows.map((r) => {
+        const parsed = parseKhamalSerialAndCard(r);
+        return {
+          ...r,
+          id: uid('khm'),
+          khamarNo: r.khamarNo.trim(),
+          khamalCode: r.khamalCode?.trim() || parsed.code || undefined,
+          khamalSerial: r.khamalSerial ?? (parsed.serial ?? undefined),
+          khamalCardNo: r.khamalCardNo?.trim() || parsed.cardNo || undefined,
+          godownNo: r.godownNo.trim() || '০১',
+          receiptDate: r.receiptDate || todayIsoDate(),
+          initialBags: Math.max(0, Math.round(Number(r.initialBags) || 0)),
+          initialQty: round3(Math.max(0, Number(r.initialQty) || 0)),
+          shortfallQty: round3(Math.max(0, Number(r.shortfallQty) || 0)),
+          createdAt: nowIso,
+        };
+      });
+      setDb((prev) => ({
+        ...prev,
+        lsdKhamars: [...(prev.lsdKhamars || []), ...newItems],
+      }));
+      const cfg = sheetsConfigRef.current;
+      const tId = extractSpreadsheetId(cfg.spreadsheetId);
+      const gUrl = String(cfg.appsScriptUrl || '').trim();
+      const tKey = getWriteTargetKey(tId, gUrl);
+      const hasAuthOrGas = Boolean(gUrl || ((tokenRef.current || getGoogleAccessToken()) && tId));
+      const confirmed = Boolean(tKey && (cfg.writeConfirmedSheetIds || []).includes(tKey));
+      const sheetWarn =
+        cfg.autoSync === false
+          ? 'অটো-সিঙ্ক বন্ধ থাকায় এন্ট্রিটি শুধু অ্যাপে আছে; Google Sheet-এ পাঠাতে "শিটে সেভ করুন" চাপুন।'
+          : !tId && !gUrl
+            ? 'মূল Google Sheet সংযুক্ত না থাকায় এন্ট্রিটি শুধু অ্যাপে আছে।'
+            : !hasAuthOrGas || !confirmed
+              ? 'Google Sheet-এ স্বয়ংক্রিয় সেভ চালু করতে উপরের "এখনই Google Sheet-এ সেভ করুন" বাটনে একবার নিশ্চিত করুন।'
+              : undefined;
+      return {
+        ok: true,
+        message: `${toBnDigits(newItems.length)}টি খামাল এলএসডি মজুদে যুক্ত হয়েছে!`,
+        warning: sheetWarn,
+      };
+    },
+    []
+  );
+
+  const updateLsdKhamar = useCallback(
+    (id: string, patch: Partial<Omit<LsdKhamar, 'id'>>): ActionResult => {
+      const curKhamars = dbRef.current.lsdKhamars || [];
+      const existing = curKhamars.find((k) => k.id === id);
+      if (existing) {
+        const merged = { ...existing, ...patch };
+        const parsed = parseKhamalSerialAndCard(merged);
+        if (parsed.serial !== null && parsed.serial > 0) {
+          const yr = extractReceiptYear(merged.receiptDate);
+          const duplicate = curKhamars.find((other) => {
+            if (other.id === id) return false;
+            if (other.commodity !== merged.commodity) return false;
+            if (extractReceiptYear(other.receiptDate) !== yr) return false;
+            return parseKhamalSerialAndCard(other).serial === parsed.serial;
+          });
+          if (duplicate) {
+            return {
+              ok: false,
+              error: `${toBnDigits(yr)} সালে ${merged.commodity}-এর সিরিয়াল নং ${toBnDigits(parsed.serial)} অন্য একটি খামালে (${toBnDigits(duplicate.khamarNo)}) ব্যবহৃত আছে।`,
+            };
+          }
+        }
+      }
+
+      setDb((prev) => ({
+        ...prev,
+        lsdKhamars: (prev.lsdKhamars || []).map((k) =>
+          k.id === id
+            ? {
+                ...k,
+                ...patch,
+                initialBags:
+                  patch.initialBags !== undefined
+                    ? Math.max(0, Math.round(Number(patch.initialBags) || 0))
+                    : k.initialBags,
+                initialQty:
+                  patch.initialQty !== undefined
+                    ? round3(Math.max(0, Number(patch.initialQty) || 0))
+                    : k.initialQty,
+              }
+            : k
+        ),
+      }));
+      return { ok: true, message: 'খামালের তথ্য হালনাগাদ হয়েছে।' };
+    },
+    []
+  );
+
+  const deleteLsdKhamar = useCallback((id: string): ActionResult => {
+    const curDb = dbRef.current;
+    const isUsed = (curDb.lsdDeliveries || []).some((d) =>
+      (d.khamarAllocations || []).some((a) => a.khamarId === id)
+    );
+    if (isUsed) {
+      return {
+        ok: false,
+        error:
+          'এই খামাল থেকে ইতিমধ্যে ডিও বিতরণ রেকর্ড করা আছে। আগে সংশ্লিষ্ট বিতরণ মুছুন।',
+      };
+    }
+    setDb((prev) => ({
+      ...prev,
+      lsdKhamars: (prev.lsdKhamars || []).filter((k) => k.id !== id),
+    }));
+    return { ok: true, message: 'খামালটি মুছে ফেলা হয়েছে।' };
+  }, []);
+
+  const adjustLsdKhamarShortfall = useCallback(
+    (
+      khamarId: string,
+      shortfallQty: number,
+      shortfallDate: string,
+      shortfallNote?: string,
+      preferredNextKhamarIds: string[] = []
+    ): ActionResult => {
+      const curDb = dbRef.current;
+      const res = applyKhamarShortfallWithCascade(
+        curDb.lsdKhamars || [],
+        curDb.lsdDeliveries || [],
+        khamarId,
+        shortfallQty,
+        shortfallDate,
+        shortfallNote,
+        preferredNextKhamarIds
+      );
+      if (!res.ok) {
+        return { ok: false, error: res.error || 'ঘাটতি সমন্বয় করা যায়নি।' };
+      }
+      setDb((prev) => ({
+        ...prev,
+        lsdKhamars: res.khamars,
+        lsdDeliveries: res.deliveries,
+      }));
+      if (res.shiftedQty > 0.0005) {
+        return {
+          ok: true,
+          message: `ঘাটতি সমন্বয় হয়েছে! অতিরিক্ত ${toBnDigits(res.shiftedQty)} মে.টন স্বয়ংক্রিয়ভাবে পরবর্তী খামালে স্থানান্তর হয়েছে (${res.shiftedDetails.join('; ')})।`,
+        };
+      }
+      return { ok: true, message: 'গুদাম ঘাটতি সফলভাবে সমন্বয় হয়েছে।' };
+    },
+    []
+  );
+
+  const recordLsdDelivery = useCallback(
+    (
+      doIds: string[],
+      orderedKhamarIds: string[],
+      deliveryDate: string,
+      note?: string
+    ): ActionResult => {
+      if (doIds.length === 0) {
+        return { ok: false, error: 'অন্তত একটি ডিও নির্বাচন করুন।' };
+      }
+      if (orderedKhamarIds.length === 0) {
+        return { ok: false, error: 'অন্তত একটি খামাল নির্বাচন করুন।' };
+      }
+      const curDb = dbRef.current;
+      const khamars = curDb.lsdKhamars || [];
+      const deliveries = curDb.lsdDeliveries || [];
+      const { pendingDos } = getPendingDOsForLsd(curDb.doIssues, deliveries);
+      const selectedPending = pendingDos.filter((p) => doIds.includes(p.doIssue.id));
+      if (selectedPending.length === 0) {
+        return { ok: false, error: 'নির্বাচিত ডিওগুলোতে অবশিষ্ট পরিমাণ নেই।' };
+      }
+      const balances = computeKhamarBalances(khamars, deliveries);
+      const sim = simulateLsdDeliveryCascade(selectedPending, orderedKhamarIds, balances);
+      if (sim.totalAllocatedQty <= 0.0005) {
+        return {
+          ok: false,
+          error:
+            'নির্বাচিত খামালগুলোতে নির্বাচিত ডিও-এর পণ্য (চাল/গম) অনুযায়ী পর্যাপ্ত মজুদ ব্যালেন্স নেই।',
+        };
+      }
+
+      const nowIso = new Date().toISOString();
+      const created: LsdDeliveryItem[] = sim.plans
+        .filter((p) => p.allocatedQty > 0.0005)
+        .map((p) => ({
+          id: uid('ldel'),
+          deliveryType: 'do',
+          deliveryDate: deliveryDate || todayIsoDate(),
+          doId: p.doItem.doIssue.id,
+          doNo: p.doItem.doIssue.doNo,
+          category: p.doItem.doIssue.category,
+          commodity: p.doItem.commodity,
+          recipientName: p.doItem.doIssue.recipientName,
+          totalRequestedQty: p.doItem.remainingQty,
+          khamarAllocations: p.allocations,
+          note: note?.trim() || undefined,
+          createdAt: nowIso,
+        }));
+
+      setDb((prev) => ({
+        ...prev,
+        lsdDeliveries: [...(prev.lsdDeliveries || []), ...created],
+      }));
+
+      const cfg = sheetsConfigRef.current;
+      const tId = extractSpreadsheetId(cfg.spreadsheetId);
+      const gUrl = String(cfg.appsScriptUrl || '').trim();
+      const tKey = getWriteTargetKey(tId, gUrl);
+      const hasAuthOrGas = Boolean(gUrl || ((tokenRef.current || getGoogleAccessToken()) && tId));
+      const confirmed = Boolean(tKey && (cfg.writeConfirmedSheetIds || []).includes(tKey));
+      const sheetWarn =
+        cfg.autoSync === false
+          ? 'অটো-সিঙ্ক বন্ধ থাকায় বিতরণটি শুধু অ্যাপে আছে; Google Sheet-এ পাঠাতে "শিটে সেভ করুন" চাপুন।'
+          : !tId && !gUrl
+            ? 'মূল Google Sheet সংযুক্ত না থাকায় বিতরণটি শুধু অ্যাপে আছে।'
+            : !hasAuthOrGas || !confirmed
+              ? 'Google Sheet-এ সেভ হতে উপরের "এখনই Google Sheet-এ সেভ করুন" বাটনে একবার নিশ্চিত করুন।'
+              : undefined;
+
+      if (sim.totalUnfilledQty > 0.0005) {
+        return {
+          ok: true,
+          message: `${toBnDigits(created.length)}টি ডিও-এর বিপরীতে ${toBnDigits(sim.totalAllocatedQty)} মে.টন বিতরণ হয়েছে (${toBnDigits(sim.totalUnfilledQty)} মে.টন ব্যালেন্স স্বল্পতায় অবশিষ্ট রইলো)।`,
+          warning: sheetWarn,
+        };
+      }
+      return {
+        ok: true,
+        message: `${toBnDigits(created.length)}টি ডিও-এর মোট ${toBnDigits(sim.totalAllocatedQty)} মে.টন খামাল থেকে বিতরণ সম্পন্ন হয়েছে!`,
+        warning: sheetWarn,
+      };
+    },
+    []
+  );
+
+  const recordLsdVInvoiceTransfer = useCallback(
+    (params: {
+      vInvoiceNo: string;
+      destinationCenter: string;
+      commodity: LsdCommodity;
+      deliveryDate: string;
+      allocations: Array<{ khamarId: string; bags: number; qty: number }>;
+      note?: string;
+    }): ActionResult => {
+      const cleanInv = params.vInvoiceNo.trim();
+      const cleanCenter = params.destinationCenter.trim();
+      if (!cleanInv) {
+        return { ok: false, error: 'ভি ইনভয়েস নং প্রদান করুন।' };
+      }
+      if (!cleanCenter) {
+        return { ok: false, error: 'যে কেন্দ্রে প্রেরণ করা হয়েছে সেই কেন্দ্রের নাম লিখুন।' };
+      }
+      if (!params.allocations || params.allocations.length === 0) {
+        return { ok: false, error: 'অন্তত একটি খামাল নির্বাচন করুন।' };
+      }
+
+      const curDb = dbRef.current;
+      const balances = computeKhamarBalances(
+        curDb.lsdKhamars || [],
+        curDb.lsdDeliveries || []
+      );
+      const balMap = new Map(balances.map((b) => [b.khamar.id, b]));
+      const builtAllocs: LsdKhamarAllocation[] = [];
+
+      for (const req of params.allocations) {
+        const b = balMap.get(req.khamarId);
+        if (!b) continue;
+        const bags = Math.max(0, Math.round(Number(req.bags) || 0));
+        const qty = round3(Math.max(0, Number(req.qty) || 0));
+        if (bags <= 0 && qty <= 0.0005) continue;
+        if (qty > b.verifiedQty + 0.0005) {
+          return {
+            ok: false,
+            error: `খামাল ${toBnDigits(b.khamar.khamarNo)}-এ পর্যাপ্ত মজুদ (${toBnDigits(b.verifiedQty)} মে.টন) নেই।`,
+          };
+        }
+        if (bags > b.verifiedBags) {
+          return {
+            ok: false,
+            error: `খামাল ${toBnDigits(b.khamar.khamarNo)}-এ ${toBnDigits(b.verifiedBags)}টির বেশি বস্তা নেই।`,
+          };
+        }
+        builtAllocs.push({
+          khamarId: b.khamar.id,
+          khamarNo: b.khamar.khamarNo,
+          godownNo: b.khamar.godownNo,
+          bags,
+          qty,
+        });
+      }
+
+      if (builtAllocs.length === 0) {
+        return { ok: false, error: 'সঠিক বস্তা ও পরিমাণ (মে.টন) প্রদান করুন।' };
+      }
+
+      const totalQty = round3(builtAllocs.reduce((s, a) => s + a.qty, 0));
+      const newItem: LsdDeliveryItem = {
+        id: uid('ldel'),
+        deliveryType: 'v-invoice',
+        deliveryDate: params.deliveryDate || todayIsoDate(),
+        doId: '',
+        doNo: toBnDigits(cleanInv),
+        vInvoiceNo: toBnDigits(cleanInv),
+        destinationCenter: cleanCenter,
+        category: 'অন্য কেন্দ্রে প্রেরণ',
+        commodity: params.commodity,
+        recipientName: cleanCenter,
+        totalRequestedQty: totalQty,
+        khamarAllocations: builtAllocs,
+        note: params.note?.trim() || undefined,
+        createdAt: new Date().toISOString(),
+      };
+
+      setDb((prev) => ({
+        ...prev,
+        lsdDeliveries: [...(prev.lsdDeliveries || []), newItem],
+      }));
+
+      const cfg = sheetsConfigRef.current;
+      const tId = extractSpreadsheetId(cfg.spreadsheetId);
+      const gUrl = String(cfg.appsScriptUrl || '').trim();
+      const tKey = getWriteTargetKey(tId, gUrl);
+      const hasAuthOrGas = Boolean(gUrl || ((tokenRef.current || getGoogleAccessToken()) && tId));
+      const confirmed = Boolean(tKey && (cfg.writeConfirmedSheetIds || []).includes(tKey));
+      const sheetWarn =
+        !tId && !gUrl
+          ? 'মূল Google Sheet সংযুক্ত না থাকায় এন্ট্রিটি শুধু অ্যাপে আছে।'
+          : !hasAuthOrGas || !confirmed || cfg.autoSync === false
+            ? 'Google Sheet-এ পাঠাতে উপরের "এখনই Google Sheet-এ সেভ করুন" বাটনে একবার নিশ্চিত করুন।'
+            : undefined;
+
+      return {
+        ok: true,
+        message: `ভি ইনভয়েস ${toBnDigits(cleanInv)} মূলে ${cleanCenter}-এ ${toBnDigits(totalQty)} মে.টন প্রেরণ সংরক্ষিত হয়েছে!`,
+        warning: sheetWarn,
+      };
+    },
+    []
+  );
+
+  const recordLsdPaddyCrushing = useCallback(
+    (params: {
+      millName: string;
+      deliveryDate: string;
+      allocations: Array<{ khamarId: string; bags: number; qty: number }>;
+      note?: string;
+    }): ActionResult => {
+      const cleanMill = params.millName.trim();
+      if (!cleanMill) {
+        return { ok: false, error: 'ক্রাশিংয়ের জন্য মিলের নাম নির্বাচন বা লিখুন।' };
+      }
+      if (!params.allocations || params.allocations.length === 0) {
+        return { ok: false, error: 'অন্তত একটি ধানের খামাল নির্বাচন করুন।' };
+      }
+
+      const curDb = dbRef.current;
+      const balances = computeKhamarBalances(
+        curDb.lsdKhamars || [],
+        curDb.lsdDeliveries || []
+      );
+      const balMap = new Map(balances.map((b) => [b.khamar.id, b]));
+      const builtAllocs: LsdKhamarAllocation[] = [];
+
+      for (const req of params.allocations) {
+        const b = balMap.get(req.khamarId);
+        if (!b || b.khamar.commodity !== 'ধান') continue;
+        const bags = Math.max(0, Math.round(Number(req.bags) || 0));
+        const qty = round3(Math.max(0, Number(req.qty) || 0));
+        if (bags <= 0 && qty <= 0.0005) continue;
+        if (qty > b.verifiedQty + 0.0005) {
+          return {
+            ok: false,
+            error: `খামাল ${toBnDigits(b.khamar.khamarNo)}-এ পর্যাপ্ত ধান (${toBnDigits(b.verifiedQty)} মে.টন) নেই।`,
+          };
+        }
+        if (bags > b.verifiedBags) {
+          return {
+            ok: false,
+            error: `খামাল ${toBnDigits(b.khamar.khamarNo)}-এ ${toBnDigits(b.verifiedBags)}টির বেশি বস্তা নেই।`,
+          };
+        }
+        builtAllocs.push({
+          khamarId: b.khamar.id,
+          khamarNo: b.khamar.khamarNo,
+          godownNo: b.khamar.godownNo,
+          bags,
+          qty,
+        });
+      }
+
+      if (builtAllocs.length === 0) {
+        return { ok: false, error: 'সঠিক ধানের খামাল, বস্তা ও পরিমাণ প্রদান করুন।' };
+      }
+
+      const totalQty = round3(builtAllocs.reduce((s, a) => s + a.qty, 0));
+      const totalBags = builtAllocs.reduce((s, a) => s + a.bags, 0);
+      const newItem: LsdDeliveryItem = {
+        id: uid('ldel'),
+        deliveryType: 'crushing',
+        deliveryDate: params.deliveryDate || todayIsoDate(),
+        doId: '',
+        doNo: 'ক্রাশিং',
+        millName: cleanMill,
+        category: 'ধান ক্রাশিং',
+        commodity: 'ধান',
+        recipientName: cleanMill,
+        totalRequestedQty: totalQty,
+        khamarAllocations: builtAllocs,
+        note: params.note?.trim() || undefined,
+        createdAt: new Date().toISOString(),
+      };
+
+      setDb((prev) => ({
+        ...prev,
+        lsdDeliveries: [...(prev.lsdDeliveries || []), newItem],
+      }));
+
+      const cfg = sheetsConfigRef.current;
+      const tId = extractSpreadsheetId(cfg.spreadsheetId);
+      const gUrl = String(cfg.appsScriptUrl || '').trim();
+      const tKey = getWriteTargetKey(tId, gUrl);
+      const hasAuthOrGas = Boolean(gUrl || ((tokenRef.current || getGoogleAccessToken()) && tId));
+      const confirmed = Boolean(tKey && (cfg.writeConfirmedSheetIds || []).includes(tKey));
+      const sheetWarn =
+        !tId && !gUrl
+          ? 'মূল Google Sheet সংযুক্ত না থাকায় এন্ট্রিটি শুধু অ্যাপে আছে।'
+          : !hasAuthOrGas || !confirmed || cfg.autoSync === false
+            ? 'Google Sheet-এ পাঠাতে উপরের "এখনই Google Sheet-এ সেভ করুন" বাটনে একবার নিশ্চিত করুন।'
+            : undefined;
+
+      return {
+        ok: true,
+        message: `${cleanMill}-এ ক্রাশিংয়ের জন্য ${toBnDigits(builtAllocs.length)}টি খামালের ${toBnDigits(totalBags)} বস্তা (${toBnDigits(totalQty)} মে.টন) ধান প্রেরণ সংরক্ষিত হয়েছে!`,
+        warning: sheetWarn,
+      };
+    },
+    []
+  );
+
+  const deleteLsdDelivery = useCallback((id: string) => {
+    setDb((prev) => ({
+      ...prev,
+      lsdDeliveries: (prev.lsdDeliveries || []).filter((d) => d.id !== id),
+    }));
+  }, []);
+
+  const updateLsdSettings = useCallback((patch: Partial<LsdSettings>) => {
+    setDb((prev) => ({
+      ...prev,
+      lsdSettings: {
+        ...DEFAULT_LSD_SETTINGS,
+        ...(prev.lsdSettings || {}),
+        ...patch,
+      },
+    }));
+  }, []);
+
+  const saveLsdEmptyBagsBatch = useCallback(
+    (rows: Array<Omit<LsdEmptyBagEntry, 'id' | 'createdAt'>>): ActionResult => {
+      const validRows = rows.filter((r) => {
+        const bags = Math.max(0, Math.round(Number(r.bags) || 0));
+        const shortfall = Math.max(0, Math.round(Number(r.shortfallBags) || 0));
+        return bags > 0 || shortfall > 0;
+      });
+      if (validRows.length === 0) {
+        return { ok: false, error: 'অনুগ্রহ করে খালি বস্তার সঠিক সংখ্যা প্রদান করুন।' };
+      }
+      const nowIso = new Date().toISOString();
+      const newItems: LsdEmptyBagEntry[] = validRows.map((r) => ({
+        id: uid('ebg'),
+        godownNo: (r.godownNo || '').trim() || '০১',
+        bagType: r.bagType === '৩০ কেজি' ? '৩০ কেজি' : '৫০ কেজি',
+        entryDate: r.entryDate || todayIsoDate(),
+        direction: r.direction === 'বিতরণ' ? 'বিতরণ' : 'প্রাপ্তি',
+        bags: Math.max(0, Math.round(Number(r.bags) || 0)),
+        shortfallBags: Math.max(0, Math.round(Number(r.shortfallBags) || 0)) || undefined,
+        sourceOrNote: r.sourceOrNote?.trim() || undefined,
+        createdAt: nowIso,
+      }));
+      setDb((prev) => ({
+        ...prev,
+        lsdEmptyBags: [...(prev.lsdEmptyBags || []), ...newItems],
+      }));
+      const cfg = sheetsConfigRef.current;
+      const tId = extractSpreadsheetId(cfg.spreadsheetId);
+      const gUrl = String(cfg.appsScriptUrl || '').trim();
+      const tKey = getWriteTargetKey(tId, gUrl);
+      const hasAuthOrGas = Boolean(gUrl || ((tokenRef.current || getGoogleAccessToken()) && tId));
+      const confirmed = Boolean(tKey && (cfg.writeConfirmedSheetIds || []).includes(tKey));
+      const sheetWarn =
+        !tId && !gUrl
+          ? 'মূল Google Sheet সংযুক্ত না থাকায় এন্ট্রিটি শুধু অ্যাপে আছে।'
+          : !hasAuthOrGas || !confirmed || cfg.autoSync === false
+            ? 'Google Sheet-এ পাঠাতে উপরের "এখনই Google Sheet-এ সেভ করুন" বাটনে একবার নিশ্চিত করুন।'
+            : undefined;
+      return {
+        ok: true,
+        message: `${toBnDigits(newItems.length)}টি খালি বস্তার এন্ট্রি সংরক্ষিত হয়েছে!`,
+        warning: sheetWarn,
+      };
+    },
+    []
+  );
+
+  const updateLsdEmptyBag = useCallback(
+    (id: string, patch: Partial<Omit<LsdEmptyBagEntry, 'id'>>): ActionResult => {
+      setDb((prev) => ({
+        ...prev,
+        lsdEmptyBags: (prev.lsdEmptyBags || []).map((item) =>
+          item.id === id
+            ? {
+                ...item,
+                ...patch,
+                godownNo:
+                  patch.godownNo !== undefined
+                    ? patch.godownNo.trim() || '০১'
+                    : item.godownNo,
+                bags:
+                  patch.bags !== undefined
+                    ? Math.max(0, Math.round(Number(patch.bags) || 0))
+                    : item.bags,
+                shortfallBags:
+                  patch.shortfallBags !== undefined
+                    ? Math.max(0, Math.round(Number(patch.shortfallBags) || 0)) || undefined
+                    : item.shortfallBags,
+                sourceOrNote:
+                  patch.sourceOrNote !== undefined
+                    ? patch.sourceOrNote.trim() || undefined
+                    : item.sourceOrNote,
+              }
+            : item
+        ),
+      }));
+      return { ok: true, message: 'খালি বস্তার তথ্য হালনাগাদ হয়েছে।' };
+    },
+    []
+  );
+
+  const deleteLsdEmptyBag = useCallback((id: string): ActionResult => {
+    setDb((prev) => ({
+      ...prev,
+      lsdEmptyBags: (prev.lsdEmptyBags || []).filter((item) => item.id !== id),
+    }));
+    return { ok: true, message: 'খালি বস্তার এন্ট্রিটি মুছে ফেলা হয়েছে।' };
+  }, []);
+
+  // --- Accounts Operations (`অর্থ`) ---
+  const saveAccountTransaction = useCallback(
+    (tx: Omit<AccountTransaction, 'id' | 'createdAt'>, existingId?: string): ActionResult => {
+      if (!tx.head.trim() || !(Number(tx.amount) > 0)) {
+        return { ok: false, error: 'খাতের নাম এবং সঠিক টাকার পরিমাণ লিখুন।' };
+      }
+      setDb((prev) => {
+        const list = prev.accountTransactions || [];
+        if (existingId) {
+          return {
+            ...prev,
+            accountTransactions: list.map((x) =>
+              x.id === existingId ? { ...x, ...tx, head: tx.head.trim() } : x
+            ),
+          };
+        }
+        return {
+          ...prev,
+          accountTransactions: [
+            ...list,
+            {
+              ...tx,
+              head: tx.head.trim(),
+              amount: Number(tx.amount) || 0,
+              id: uid('actx'),
+              createdAt: new Date().toISOString(),
+            },
+          ],
+        };
+      });
+      return { ok: true, message: 'হিসাব এন্ট্রি সংরক্ষিত হয়েছে!' };
+    },
+    []
+  );
+
+  const deleteAccountTransaction = useCallback((id: string) => {
+    setDb((prev) => ({
+      ...prev,
+      accountTransactions: (prev.accountTransactions || []).filter((x) => x.id !== id),
+    }));
+  }, []);
+
+  const saveAccountBudgetHead = useCallback(
+    (head: Omit<AccountBudgetHead, 'id'>, existingId?: string): ActionResult => {
+      if (!head.headName.trim()) {
+        return { ok: false, error: 'বাজেট খাতের নাম লিখুন।' };
+      }
+      setDb((prev) => {
+        const list = prev.accountBudgets || [];
+        if (existingId) {
+          return {
+            ...prev,
+            accountBudgets: list.map((b) =>
+              b.id === existingId ? { ...head, id: existingId } : b
+            ),
+          };
+        }
+        return {
+          ...prev,
+          accountBudgets: [...list, { ...head, id: uid('abud') }],
+        };
+      });
+      return { ok: true, message: 'বাজেট খাত সংরক্ষিত হয়েছে!' };
+    },
+    []
+  );
+
+  const deleteAccountBudgetHead = useCallback((id: string) => {
+    setDb((prev) => ({
+      ...prev,
+      accountBudgets: (prev.accountBudgets || []).filter((b) => b.id !== id),
+    }));
+  }, []);
+
+  // --- Full Accounts System (`হিসাব ও অর্থ শাখা`) ---
+  const updateAccountsSettings = useCallback(
+    (patch: Partial<AccountsOfficeSettings>): ActionResult => {
+      if (patch.fy !== undefined) {
+        const cleanFy = bnToEnDigits(patch.fy).trim();
+        if (!/^\d{4}-\d{4}$/.test(cleanFy)) {
+          return { ok: false, error: 'অর্থবছর 2025-2026 এই ধরনে লিখুন।' };
+        }
+        patch = { ...patch, fy: cleanFy };
+      }
+      if (patch.officeId !== undefined) {
+        patch = { ...patch, officeId: bnToEnDigits(patch.officeId).trim() };
+      }
+      setDb((prev) => {
+        const acc = ensureAccountsData(prev.accounts, prev.officer);
+        return {
+          ...prev,
+          accounts: {
+            ...acc,
+            settings: {
+              ...acc.settings,
+              ...patch,
+            },
+          },
+        };
+      });
+      return { ok: true, message: 'অর্থ শাখার সেটিংস সেভ হয়েছে।' };
+    },
+    []
+  );
+
+  const saveAccountsProcRatesForFy = useCallback(
+    (fy: string, rates: AccountsProcurementRates): ActionResult => {
+      const cleanFy = bnToEnDigits(fy).trim();
+      if (!/^\d{4}-\d{4}$/.test(cleanFy)) {
+        return { ok: false, error: 'সঠিক অর্থবছর নির্বাচন করুন।' };
+      }
+      const cleanRates: AccountsProcurementRates = {
+        bd: Number(rates.bd) || 0,
+        ad: Number(rates.ad) || 0,
+        bc: Number(rates.bc) || 0,
+        ac: Number(rates.ac) || 0,
+      };
+      setDb((prev) => {
+        const acc = ensureAccountsData(prev.accounts, prev.officer);
+        return {
+          ...prev,
+          accounts: {
+            ...acc,
+            settings: {
+              ...acc.settings,
+              procRatesDefault: cleanRates,
+              procRatesByFy: {
+                ...(acc.settings.procRatesByFy || {}),
+                [cleanFy]: cleanRates,
+              },
+            },
+          },
+        };
+      });
+      return { ok: true, message: `${toBnDigits(cleanFy)} অর্থবছরের ধান ও চালের সংগ্রহ মূল্য সেভ হয়েছে।` };
+    },
+    []
+  );
+
+  const addAccountsSector = useCallback((code: string, name: string): ActionResult => {
+    const cleanCode = bnToEnDigits(code).trim();
+    const cleanName = name.trim();
+    if (!cleanCode || !cleanName) {
+      return { ok: false, error: 'অর্থনৈতিক কোড এবং খাতের নাম দিন।' };
+    }
+    const curAcc = ensureAccountsData(dbRef.current.accounts, dbRef.current.officer);
+    if (curAcc.sectors.some((s) => s.code === cleanCode)) {
+      return { ok: false, error: `কোড ${toBnDigits(cleanCode)} ইতিমধ্যে রয়েছে।` };
+    }
+    setDb((prev) => {
+      const acc = ensureAccountsData(prev.accounts, prev.officer);
+      return {
+        ...prev,
+        accounts: {
+          ...acc,
+          sectors: [...acc.sectors, { code: cleanCode, name: cleanName }],
+        },
+      };
+    });
+    return { ok: true, message: 'নতুন অর্থনৈতিক খাত যোগ হয়েছে।' };
+  }, []);
+
+  const deleteAccountsSector = useCallback((code: string): ActionResult => {
+    const cleanCode = bnToEnDigits(code).trim();
+    setDb((prev) => {
+      const acc = ensureAccountsData(prev.accounts, prev.officer);
+      return {
+        ...prev,
+        accounts: {
+          ...acc,
+          sectors: acc.sectors.filter((s) => s.code !== cleanCode),
+        },
+      };
+    });
+    return { ok: true, message: 'খাত মুছে ফেলা হয়েছে।' };
+  }, []);
+
+  const saveAccountsTaxRates = useCallback(
+    (taxRates: Record<string, AccountsTaxRate>): ActionResult => {
+      setDb((prev) => {
+        const acc = ensureAccountsData(prev.accounts, prev.officer);
+        return {
+          ...prev,
+          accounts: {
+            ...acc,
+            taxRates,
+          },
+        };
+      });
+      return { ok: true, message: 'মূসক ও আয়কর হার সেভ হয়েছে।' };
+    },
+    []
+  );
+
+  const saveAccountsReg1Rows = useCallback(
+    (fy: string, code: string, rows: AccountsReg1Row[]): ActionResult => {
+      const cleanFy = bnToEnDigits(fy).trim();
+      const cleanCode = bnToEnDigits(code).trim();
+      const filtered = rows
+        .filter(
+          (r) =>
+            r.date ||
+            r.allotNo ||
+            Number(r.allot) !== 0 ||
+            r.billNo ||
+            Number(r.billAmt) > 0 ||
+            r.sig
+        )
+        .map((r) => ({
+          ...r,
+          id: r.id || uid('reg1'),
+          fy: cleanFy,
+          code: cleanCode,
+          allot: Number(r.allot) || 0,
+          billAmt: Number(r.billAmt) || 0,
+        }));
+
+      setDb((prev) => {
+        const acc = ensureAccountsData(prev.accounts, prev.officer);
+        const others = acc.reg1.filter(
+          (r) =>
+            !(
+              bnToEnDigits(r.fy).trim() === cleanFy &&
+              bnToEnDigits(r.code).trim() === cleanCode
+            )
+        );
+        return {
+          ...prev,
+          accounts: {
+            ...acc,
+            reg1: [...others, ...filtered],
+          },
+        };
+      });
+      return { ok: true, message: 'রেজিস্টার-১ সেভ হয়েছে।' };
+    },
+    []
+  );
+
+  const saveAccountsBill = useCallback(
+    (bill: Omit<AccountsBill, 'id'> & { id?: string }): ActionResult & { billId?: string } => {
+      const billId = bill.id || uid('abill');
+      const cleanFy = bnToEnDigits(bill.fy).trim();
+      const cleanCode = bnToEnDigits(bill.code).trim();
+      const cleanItems = (bill.items || []).map((i) => ({
+        desc: String(i.desc || ''),
+        amt: Number(i.amt) || 0,
+      }));
+      const cleanDeds = (bill.deds || []).map((d) => ({
+        code: bnToEnDigits(d.code || '').trim(),
+        name: String(d.name || ''),
+        amt: Number(d.amt) || 0,
+        manual: Boolean(d.manual),
+      }));
+      const withdrawDate = String(bill.withdrawDate || '').trim();
+      const isWithdrawn = Boolean(bill.withdrawn);
+      const resolvedWithdrawMonth = isWithdrawn
+        ? String(
+            bill.withdrawMonth ||
+              detectAccountsMonthFromDate(withdrawDate || bill.tokenDate || bill.voucherDate || '') ||
+              ''
+          ).trim()
+        : String(bill.withdrawMonth || '').trim();
+
+      const cleanBreakdown = Array.isArray(bill.salaryBreakdown)
+        ? bill.salaryBreakdown
+            .map((sb) => ({
+              code: bnToEnDigits(sb.code || '').trim(),
+              name: String(sb.name || ''),
+              amt: k2(Number(sb.amt) || 0),
+            }))
+            .filter((sb) => sb.code && sb.amt > 0)
+        : undefined;
+      const cleanEmpNames = Array.isArray(bill.salaryEmployeeNames)
+        ? bill.salaryEmployeeNames.map((n) => String(n || '').trim()).filter(Boolean)
+        : undefined;
+
+      const savedBill: AccountsBill = {
+        ...bill,
+        id: billId,
+        fy: cleanFy,
+        code: cleanCode,
+        prev: Number(bill.prev) || 0,
+        extra: Number(bill.extra) || 0,
+        reduce: Number(bill.reduce) || 0,
+        purta: Number(bill.purta) || 0,
+        items: cleanItems,
+        deds: cleanDeds,
+        ...(bill.billKind ? { billKind: bill.billKind } : {}),
+        ...(cleanBreakdown && cleanBreakdown.length > 0 ? { salaryBreakdown: cleanBreakdown } : {}),
+        ...(cleanEmpNames && cleanEmpNames.length > 0 ? { salaryEmployeeNames: cleanEmpNames } : {}),
+        withdrawn: isWithdrawn,
+        withdrawDate,
+        withdrawMonth: resolvedWithdrawMonth,
+        createdAt: bill.createdAt || new Date().toISOString(),
+      };
+      const isSalaryBill =
+        savedBill.billKind === 'salary' &&
+        Array.isArray(savedBill.salaryBreakdown) &&
+        savedBill.salaryBreakdown.length > 0;
+      const gross = k2(cleanItems.reduce((t, i) => t + i.amt, 0));
+      const baseVoucherLabel = savedBill.voucher
+        ? `${savedBill.voucher}${savedBill.voucherDate ? ` তাং-${savedBill.voucherDate}` : ''}`
+        : savedBill.title || (isSalaryBill ? 'বেতন বিল' : 'টি.আর. বিল');
+      const tokenPart =
+        isWithdrawn && savedBill.token
+          ? ` [টোকেন: ${savedBill.token}${savedBill.tokenDate ? ` তাং-${savedBill.tokenDate}` : ''}]`
+          : '';
+      const billNoLabel = `${baseVoucherLabel}${tokenPart}`.trim();
+
+      const targetAllocEntries: Array<{ code: string; name: string; amt: number }> = isSalaryBill
+        ? savedBill.salaryBreakdown!.map((sb) => ({
+            code: bnToEnDigits(sb.code).trim(),
+            name: sb.name,
+            amt: k2(accNum(sb.amt)),
+          }))
+        : cleanCode
+          ? [{ code: cleanCode, name: savedBill.title || '', amt: gross }]
+          : [];
+
+      const isBillAppId = (rawId: unknown) => {
+        const s = String(rawId || '');
+        return s === billId || s.startsWith(`${billId}::`);
+      };
+
+      setDb((prev) => {
+        const acc = ensureAccountsData(prev.accounts, prev.officer);
+        const billIdx = acc.bills.findIndex((b) => b.id === billId);
+        const finalBill: AccountsBill = {
+          ...savedBill,
+          createdAt:
+            bill.createdAt ||
+            (billIdx >= 0 ? acc.bills[billIdx].createdAt : undefined) ||
+            savedBill.createdAt,
+        };
+        const nextBills =
+          billIdx >= 0
+            ? acc.bills.map((b, i) => (i === billIdx ? finalBill : b))
+            : [...acc.bills, finalBill];
+
+        // Sync linked row(s) into Register-1 automatically (1 per economic code)
+        const existingLinkedByCode = new Map<string, AccountsReg1Row>();
+        for (const r of acc.reg1) {
+          if (r.billId === billId) {
+            existingLinkedByCode.set(bnToEnDigits(r.code).trim(), r);
+          }
+        }
+        const withdrawRegDate = isWithdrawn
+          ? withdrawDate || savedBill.tokenDate || savedBill.voucherDate || ''
+          : '';
+        const rebuiltLinkedRows: AccountsReg1Row[] = targetAllocEntries.map((entry) => {
+          const prevRow = existingLinkedByCode.get(entry.code);
+          if (prevRow) {
+            return {
+              ...prevRow,
+              fy: cleanFy,
+              code: entry.code,
+              date: isWithdrawn ? withdrawRegDate || prevRow.date : prevRow.date,
+              billNo: billNoLabel,
+              billAmt: entry.amt,
+            };
+          }
+          return {
+            id: uid('reg1'),
+            fy: cleanFy,
+            code: entry.code,
+            date: withdrawRegDate,
+            allotNo: '',
+            allot: 0,
+            billNo: billNoLabel,
+            billAmt: entry.amt,
+            sig: '',
+            billId,
+          };
+        });
+        const nextReg1 = [
+          ...acc.reg1.filter((r) => r.billId !== billId),
+          ...rebuiltLinkedRows,
+        ];
+
+        // Sync Monthly Expenditure (`acc.mexp`) when withdrawn
+        let alreadyUpToDateInTarget = false;
+        if (isWithdrawn && resolvedWithdrawMonth) {
+          const hasAnyOtherMonth = acc.mexp.some(
+            (mEntry) =>
+              (bnToEnDigits(mEntry.fy).trim() !== cleanFy ||
+                mEntry.month !== resolvedWithdrawMonth) &&
+              (mEntry.approved || []).some((a) => isBillAppId(a.id))
+          );
+          if (!hasAnyOtherMonth) {
+            const targetMonth = acc.mexp.find(
+              (mEntry) =>
+                bnToEnDigits(mEntry.fy).trim() === cleanFy &&
+                mEntry.month === resolvedWithdrawMonth
+            );
+            if (targetMonth) {
+              const existingApps = (targetMonth.approved || []).filter((a) => isBillAppId(a.id));
+              if (
+                existingApps.length === targetAllocEntries.length &&
+                targetAllocEntries.every((te) => {
+                  const found = existingApps.find(
+                    (ea) => bnToEnDigits(ea.code || '').trim() === te.code
+                  );
+                  return Boolean(found) && Math.abs(accNum(found!.amt) - te.amt) < 0.001;
+                })
+              ) {
+                alreadyUpToDateInTarget = true;
+              }
+            }
+          }
+        }
+
+        let nextMexp: AccountsMexpMonth[] = alreadyUpToDateInTarget
+          ? acc.mexp
+          : acc.mexp.map((mEntry) => {
+              const prevApps = (mEntry.approved || []).filter((a) => isBillAppId(a.id));
+              if (prevApps.length === 0) return mEntry;
+              const subtractByCode = new Map<string, number>();
+              for (const pa of prevApps) {
+                const c = bnToEnDigits(pa.code || '').trim();
+                if (c) subtractByCode.set(c, k2((subtractByCode.get(c) || 0) + accNum(pa.amt)));
+              }
+              const updatedRows = (mEntry.rows || []).map((r) => {
+                const c = bnToEnDigits(r.code).trim();
+                const dec = subtractByCode.get(c) || 0;
+                return dec > 0 ? { ...r, cur: Math.max(0, k2(accNum(r.cur) - dec)) } : r;
+              });
+              return {
+                ...mEntry,
+                rows: updatedRows,
+                approved: (mEntry.approved || []).filter((a) => !isBillAppId(a.id)),
+              };
+            });
+
+        if (isWithdrawn && resolvedWithdrawMonth && !alreadyUpToDateInTarget && targetAllocEntries.length > 0) {
+          const targetIdx = nextMexp.findIndex(
+            (m) => bnToEnDigits(m.fy).trim() === cleanFy && m.month === resolvedWithdrawMonth
+          );
+          const addByCode = new Map<string, { name: string; amt: number }>();
+          for (const te of targetAllocEntries) {
+            const sName =
+              acc.sectors.find((s) => bnToEnDigits(s.code).trim() === te.code)?.name ||
+              te.name ||
+              'অন্যান্য খাত';
+            const prev = addByCode.get(te.code);
+            addByCode.set(te.code, {
+              name: sName,
+              amt: k2((prev?.amt || 0) + te.amt),
+            });
+          }
+          const newApprovedList =
+            !isSalaryBill && targetAllocEntries.length === 1
+              ? [{ id: billId, code: targetAllocEntries[0].code, amt: targetAllocEntries[0].amt }]
+              : Array.from(addByCode.entries()).map(([code, v]) => ({
+                  id: `${billId}::${code}`,
+                  code,
+                  amt: v.amt,
+                }));
+
+          if (targetIdx >= 0) {
+            const target = nextMexp[targetIdx];
+            const existingRowCodes = new Set(
+              (target.rows || []).map((r) => bnToEnDigits(r.code).trim())
+            );
+            const updatedRows = (target.rows || []).map((r) => {
+              const c = bnToEnDigits(r.code).trim();
+              const add = addByCode.get(c);
+              return add ? { ...r, cur: k2(accNum(r.cur) + add.amt) } : r;
+            });
+            for (const [code, v] of addByCode.entries()) {
+              if (!existingRowCodes.has(code)) {
+                updatedRows.push({ code, name: v.name, cur: v.amt, note: '' });
+              }
+            }
+            nextMexp = nextMexp.map((m, i) =>
+              i === targetIdx
+                ? {
+                    ...m,
+                    rows: updatedRows,
+                    approved: [
+                      ...(m.approved || []).filter((a) => !isBillAppId(a.id)),
+                      ...newApprovedList,
+                    ],
+                  }
+                : m
+            );
+          } else {
+            const baseRows = acc.sectors.map((s) => {
+              const sCode = bnToEnDigits(s.code).trim();
+              const add = addByCode.get(sCode);
+              return {
+                code: sCode,
+                name: s.name,
+                cur: add ? add.amt : 0,
+                note: '',
+              };
+            });
+            const baseCodes = new Set(baseRows.map((r) => r.code));
+            for (const [code, v] of addByCode.entries()) {
+              if (!baseCodes.has(code)) {
+                baseRows.push({ code, name: v.name, cur: v.amt, note: '' });
+              }
+            }
+            nextMexp = [
+              ...nextMexp,
+              {
+                id: `${cleanFy}::${resolvedWithdrawMonth}`,
+                fy: cleanFy,
+                month: resolvedWithdrawMonth,
+                meta: {},
+                rows: baseRows,
+                approved: newApprovedList,
+              },
+            ];
+          }
+        }
+
+        return {
+          ...prev,
+          accounts: {
+            ...acc,
+            bills: nextBills,
+            reg1: nextReg1,
+            mexp: nextMexp,
+          },
+        };
+      });
+
+      return {
+        ok: true,
+        billId,
+        message:
+          isWithdrawn && resolvedWithdrawMonth
+            ? `বিল উত্তোলন সেভ হয়েছে, রেজিস্টার-১ ও ${resolvedWithdrawMonth} মাসের প্রকৃত ব্যয়ে যুক্ত হয়েছে।`
+            : isSalaryBill
+              ? 'বেতন বিল জমা নেওয়া হয়েছে — এখন «বিল উত্তোলন» মেনুতে দেখাবে।'
+              : 'বিল সেভ হয়েছে এবং রেজিস্টার-১ স্বয়ংক্রিয়ভাবে হালনাগাদ হয়েছে।',
+      };
+    },
+    []
+  );
+
+  const deleteAccountsBill = useCallback((billId: string): ActionResult => {
+    const isBillAppId = (rawId: unknown) => {
+      const s = String(rawId || '');
+      return s === billId || s.startsWith(`${billId}::`);
+    };
+    setDb((prev) => {
+      const acc = ensureAccountsData(prev.accounts, prev.officer);
+      const nextMexp = acc.mexp.map((mEntry) => {
+        const prevApps = (mEntry.approved || []).filter((a) => isBillAppId(a.id));
+        if (prevApps.length === 0) return mEntry;
+        const subtractByCode = new Map<string, number>();
+        for (const pa of prevApps) {
+          const c = bnToEnDigits(pa.code || '').trim();
+          if (c) subtractByCode.set(c, k2((subtractByCode.get(c) || 0) + accNum(pa.amt)));
+        }
+        return {
+          ...mEntry,
+          rows: (mEntry.rows || []).map((r) => {
+            const c = bnToEnDigits(r.code).trim();
+            const dec = subtractByCode.get(c) || 0;
+            return dec > 0 ? { ...r, cur: Math.max(0, k2(accNum(r.cur) - dec)) } : r;
+          }),
+          approved: (mEntry.approved || []).filter((a) => !isBillAppId(a.id)),
+        };
+      });
+      return {
+        ...prev,
+        accounts: {
+          ...acc,
+          bills: acc.bills.filter((b) => b.id !== billId),
+          reg1: acc.reg1.filter((r) => r.billId !== billId),
+          mexp: nextMexp,
+        },
+      };
+    });
+    return { ok: true, message: 'বিল এবং সংশ্লিষ্ট রেজিস্টার/ব্যয় এন্ট্রি মুছে ফেলা হয়েছে।' };
+  }, []);
+
+  const saveAccountsSalaryRows = useCallback(
+    (fy: string, rows: AccountsSalaryRow[]): ActionResult => {
+      const cleanFy = bnToEnDigits(fy).trim();
+      const cleaned = rows
+        .filter(
+          (r) =>
+            r.name.trim() ||
+            r.desig.trim() ||
+            Number(r.monthly) > 0 ||
+            Number(r.annual) > 0 ||
+            (r.c || []).some((x) => Number(x) > 0)
+        )
+        .map((r) => ({
+          ...r,
+          id: r.id || uid('sal'),
+          fy: cleanFy,
+          monthly: Number(r.monthly) || 0,
+          annual: Number(r.annual) || 0,
+          c: Array.from({ length: 16 }, (_, j) => Number(r.c?.[j]) || 0),
+        }));
+      setDb((prev) => {
+        const acc = ensureAccountsData(prev.accounts, prev.officer);
+        const others = acc.salary.filter((r) => bnToEnDigits(r.fy).trim() !== cleanFy);
+        return {
+          ...prev,
+          accounts: {
+            ...acc,
+            salary: [...others, ...cleaned],
+          },
+        };
+      });
+      return { ok: true, message: 'ছক-ক (বেতন-ভাতা) সেভ হয়েছে।' };
+    },
+    []
+  );
+
+  const saveAccountsPayMasterEntry = useCallback(
+    (entry: Omit<AccountsPayMasterEntry, 'id'> & { id?: string }): ActionResult => {
+      if (!entry.name.trim()) {
+        return { ok: false, error: 'কর্মকর্তা/কর্মচারীর নাম দিন।' };
+      }
+      const cleanFy = bnToEnDigits(entry.fy).trim();
+      const entryId = entry.id || uid('pm');
+      const cleaned: AccountsPayMasterEntry = {
+        ...entry,
+        id: entryId,
+        fy: cleanFy,
+        name: entry.name.trim(),
+        items: (entry.items || [])
+          .filter((x) => x.code && Number(x.amt) > 0)
+          .map((x) => ({
+            code: bnToEnDigits(x.code).trim(),
+            name: x.name || '',
+            amt: Number(x.amt) || 0,
+          })),
+      };
+      setDb((prev) => {
+        const acc = ensureAccountsData(prev.accounts, prev.officer);
+        const exists = acc.payMaster.some((p) => p.id === entryId);
+        return {
+          ...prev,
+          accounts: {
+            ...acc,
+            payMaster: exists
+              ? acc.payMaster.map((p) => (p.id === entryId ? cleaned : p))
+              : [...acc.payMaster, cleaned],
+          },
+        };
+      });
+      return { ok: true, message: 'বেতন মাস্টার এন্ট্রি সেভ হয়েছে।' };
+    },
+    []
+  );
+
+  const deleteAccountsPayMasterEntry = useCallback((id: string): ActionResult => {
+    setDb((prev) => {
+      const acc = ensureAccountsData(prev.accounts, prev.officer);
+      return {
+        ...prev,
+        accounts: {
+          ...acc,
+          payMaster: acc.payMaster.filter((p) => p.id !== id),
+        },
+      };
+    });
+    return { ok: true, message: 'বেতন মাস্টার থেকে মুছে ফেলা হয়েছে।' };
+  }, []);
+
+  const saveAccountsKhaEntries = useCallback(
+    (fy: string, entries: AccountsKhaEntry[]): ActionResult => {
+      const cleanFy = bnToEnDigits(fy).trim();
+      const cleaned = entries
+        .filter((e) => Number(e.arrears) > 0 || Number(e.demand) > 0 || e.remark.trim())
+        .map((e) => ({
+          ...e,
+          id: e.id || `${cleanFy}::${e.code}`,
+          fy: cleanFy,
+          code: bnToEnDigits(e.code).trim(),
+          arrears: Number(e.arrears) || 0,
+          demand: Number(e.demand) || 0,
+        }));
+      setDb((prev) => {
+        const acc = ensureAccountsData(prev.accounts, prev.officer);
+        const others = acc.kha.filter((k) => bnToEnDigits(k.fy).trim() !== cleanFy);
+        return {
+          ...prev,
+          accounts: {
+            ...acc,
+            kha: [...others, ...cleaned],
+          },
+        };
+      });
+      return { ok: true, message: 'ছক-খ চাহিদা সেভ হয়েছে।' };
+    },
+    []
+  );
+
+  const saveAccountsMexpMonth = useCallback((monthEntry: AccountsMexpMonth): ActionResult => {
+    const cleanFy = bnToEnDigits(monthEntry.fy).trim();
+    const id = `${cleanFy}::${monthEntry.month}`;
+    const cleaned: AccountsMexpMonth = {
+      ...monthEntry,
+      id,
+      fy: cleanFy,
+      rows: (monthEntry.rows || [])
+        .filter((r) => Number(r.cur) > 0 || r.note.trim())
+        .map((r) => ({
+          code: bnToEnDigits(r.code).trim(),
+          name: r.name || '',
+          cur: Number(r.cur) || 0,
+          note: r.note || '',
+        })),
+      approved: (monthEntry.approved || []).map((a) => ({
+        id: String(a.id),
+        code: bnToEnDigits(a.code).trim(),
+        amt: Number(a.amt) || 0,
+      })),
+    };
+    setDb((prev) => {
+      const acc = ensureAccountsData(prev.accounts, prev.officer);
+      const exists = acc.mexp.some((m) => m.id === id);
+      return {
+        ...prev,
+        accounts: {
+          ...acc,
+          mexp: exists
+            ? acc.mexp.map((m) => (m.id === id ? cleaned : m))
+            : [...acc.mexp, cleaned],
+        },
+      };
+    });
+    return { ok: true, message: `${monthEntry.month} মাসের প্রকৃত ব্যয় সেভ হয়েছে।` };
+  }, []);
+
+  const saveAccountsNotesPrefix = useCallback(
+    (fy: string, prefix: string, values: Record<string, string>): ActionResult => {
+      const cleanFy = bnToEnDigits(fy).trim();
+      setDb((prev) => {
+        const acc = ensureAccountsData(prev.accounts, prev.officer);
+        const kept = acc.notes.filter(
+          (n) => !(bnToEnDigits(n.fy).trim() === cleanFy && n.key.startsWith(prefix))
+        );
+        const added = Object.entries(values)
+          .filter(([, v]) => String(v ?? '').trim() !== '')
+          .map(([k, v]) => {
+            const fullKey = `${prefix}${k}`;
+            return {
+              id: `${cleanFy}::${fullKey}`,
+              fy: cleanFy,
+              key: fullKey,
+              value: String(v),
+            };
+          });
+        return {
+          ...prev,
+          accounts: {
+            ...acc,
+            notes: [...kept, ...added],
+          },
+        };
+      });
+      return { ok: true, message: 'তথ্য সেভ হয়েছে।' };
+    },
+    []
+  );
+
+  const scanOldAccountsDriveSheets = useCallback(async (): Promise<{
+    ok: boolean;
+    candidates?: DiscoveredAccountsSpreadsheet[];
+    error?: string;
+  }> => {
+    const token = tokenRef.current ?? getGoogleAccessToken();
+    if (!token) {
+      return {
+        ok: false,
+        error: 'গুগল ড্রাইভে আপনার শেয়ারকৃত শিট খুঁজতে আগে Google Sign-In করুন।',
+      };
+    }
+    try {
+      const candidates = await discoverAccountsSpreadsheets(token);
+      return { ok: true, candidates };
+    } catch (err) {
+      return {
+        ok: false,
+        error: err instanceof Error ? err.message : 'গুগল ড্রাইভ স্ক্যান করা যায়নি।',
+      };
+    }
+  }, []);
+
+  const importOldAccountsSpreadsheet = useCallback(
+    async (rawIdOrUrl: string): Promise<ActionResult> => {
+      const token = tokenRef.current ?? getGoogleAccessToken();
+      const curDb = dbRef.current;
+      recordAutoSnapshot(curDb, 'পুরোনো অর্থ শিট থেকে ডেটা ইমপোর্টের আগে');
+      try {
+        const res = await importAccountsFromExternalGoogleSheet({
+          rawSpreadsheetIdOrUrl: rawIdOrUrl,
+          accessToken: token,
+          currentAccounts: ensureAccountsData(curDb.accounts, curDb.officer),
+          officer: curDb.officer,
+        });
+        setDb((prev) => ({
+          ...prev,
+          accounts: res.accounts,
+        }));
+        const summary = [
+          res.counts.reg1 ? `রেজিস্টার-১: ${toBnDigits(res.counts.reg1)}` : '',
+          res.counts.bills ? `বিল: ${toBnDigits(res.counts.bills)}` : '',
+          res.counts.mexpMonths ? `মাসিক ব্যয়: ${toBnDigits(res.counts.mexpMonths)} মাস` : '',
+          res.counts.payMaster ? `বেতন মাস্টার: ${toBnDigits(res.counts.payMaster)}` : '',
+          res.counts.salary ? `বেতন ছক: ${toBnDigits(res.counts.salary)}` : '',
+          res.counts.kha ? `ছক-খ: ${toBnDigits(res.counts.kha)}` : '',
+        ]
+          .filter(Boolean)
+          .join(', ');
+        return {
+          ok: true,
+          message: `"${res.title}" থেকে সফলভাবে ইমপোর্ট হয়েছে (${res.matchedTabNames.length}টি ট্যাব${summary ? ` — ${summary}` : ''})। এখন সব ডেটা মূল Google Sheet-এ আলাদা ট্যাবে সেভ করার জন্য প্রস্তুত।`,
+        };
+      } catch (err) {
+        return {
+          ok: false,
+          error:
+            err instanceof Error
+              ? err.message
+              : 'পুরোনো অর্থ শিট থেকে ডেটা আনা যায়নি।',
+        };
+      }
+    },
+    [recordAutoSnapshot]
+  );
+
+  const importAllFromSourceSheet = useCallback(
+    async (rawSourceIdOrUrl?: string, tokenOverride?: string | null): Promise<ActionResult> => {
+      const cfg = sheetsConfigRef.current;
+      const curDb = dbRef.current;
+      const sourceId = extractSpreadsheetId(
+        rawSourceIdOrUrl ?? cfg.sourceSpreadsheetId ?? SOURCE_DATA_SPREADSHEET_ID
+      );
+      if (!sourceId) {
+        return { ok: false, error: 'উৎস Google Sheet ID বা লিংক দিন।' };
+      }
+
+      setIsSyncingSheets(true);
+      setGoogleAuthError(null);
+      recordAutoSnapshot(curDb, 'উৎস শিট থেকে ডেটা পূরণের আগে');
+
+      try {
+        const token = tokenOverride ?? tokenRef.current ?? getGoogleAccessToken();
+        const gasFallback = String(cfg.appsScriptUrl || DEFAULT_ALLOCATION_APPS_SCRIPT_URL).trim();
+        let nextDb = curDb;
+        let sourceTitle = cfg.sourceSpreadsheetName || '';
+        let importedAny = false;
+        let matchedTabsCount = 0;
+        let primaryErr: unknown = null;
+
+        // 1. Try reading Allocation, DO, Challan, Dealers & LSD tabs from source sheet (OAuth -> Public -> Apps Script fallback)
+        try {
+          let allocRes: {
+            db: AllocationDatabase;
+            title: string;
+            tabsFound: string[];
+            matchedTabNames: string[];
+          };
+          if (token) {
+            try {
+              allocRes = await fetchAllocationFromOAuthSheet(token, sourceId, curDb);
+            } catch (oauthErr) {
+              if (oauthErr instanceof GoogleAuthExpiredError) {
+                clearGoogleAccessToken();
+                setGoogleAccessToken(null);
+                tokenRef.current = null;
+              }
+              if (gasFallback) {
+                allocRes = await fetchAllocationFromAppsScript(gasFallback, sourceId, curDb);
+              } else {
+                throw oauthErr;
+              }
+            }
+          } else {
+            try {
+              allocRes = await fetchAllocationFromPublicSheet(sourceId, curDb);
+            } catch (pubErr) {
+              if (gasFallback) {
+                allocRes = await fetchAllocationFromAppsScript(gasFallback, sourceId, curDb);
+              } else {
+                throw pubErr;
+              }
+            }
+          }
+
+          if (allocRes.title) sourceTitle = allocRes.title;
+          // Guard: Accounts workbooks also have a "Settings" tab; ignore Settings-only match so we don't clobber Officer/LSD settings
+          const nonSettingsMatched = (allocRes.matchedTabNames || []).filter(
+            (n) => n.trim().toLowerCase() !== 'settings'
+          );
+          if (nonSettingsMatched.length > 0) {
+            nextDb = mergeAllocationDatabasesPreserveLocal(curDb, allocRes.db, {
+              deletedChallanKeys: deletedChallanKeysRef.current,
+            }).merged;
+            matchedTabsCount += nonSettingsMatched.length;
+            importedAny = true;
+          }
+        } catch (err) {
+          primaryErr = err;
+        }
+
+        // 2. If challans were not yet filled from Step 1, try Challan reader (ignoring expected empty errors)
+        if (!importedAny || nextDb.challans.length === curDb.challans.length) {
+          try {
+            const extChallan = await fetchExternalChallansFromSheet(sourceId, token);
+            if (extChallan.title && !sourceTitle) sourceTitle = extChallan.title;
+            if (extChallan.challans.length > 0) {
+              nextDb = {
+                ...nextDb,
+                challans: sortChallansCleanly(
+                  deduplicateChallanRecords([...nextDb.challans, ...extChallan.challans])
+                ),
+              };
+              importedAny = true;
+              matchedTabsCount += 1;
+            }
+          } catch (err) {
+            if (!primaryErr) primaryErr = err;
+            if (err instanceof GoogleAuthExpiredError) {
+              clearGoogleAccessToken();
+              setGoogleAccessToken(null);
+              tokenRef.current = null;
+            }
+          }
+        }
+
+        // 3. Import Accounts (`হিসাব ও অর্থ শাখা`) tabs with Apps Script fallback
+        try {
+          const accRes = await importAccountsFromExternalGoogleSheet({
+            rawSpreadsheetIdOrUrl: sourceId,
+            accessToken: tokenRef.current,
+            appsScriptUrl: gasFallback,
+            currentAccounts: ensureAccountsData(nextDb.accounts, nextDb.officer),
+            officer: nextDb.officer,
+          });
+          if (accRes.title && !sourceTitle) sourceTitle = accRes.title;
+          if (accRes.matchedTabNames.length > 0) {
+            nextDb = {
+              ...nextDb,
+              accounts: accRes.accounts,
+            };
+            importedAny = true;
+            matchedTabsCount += accRes.matchedTabNames.length;
+          }
+        } catch (err) {
+          if (err instanceof GoogleAuthExpiredError) {
+            clearGoogleAccessToken();
+            setGoogleAccessToken(null);
+            tokenRef.current = null;
+          }
+          if (!primaryErr) primaryErr = err;
+        }
+
+        if (!importedAny) {
+          throw primaryErr || new Error('উৎস Google Sheet থেকে কোনো ডেটা পাওয়া যায়নি।');
+        }
+
+        nextDb = mergeAllocationDatabasesPreserveLocal(curDb, nextDb, {
+          deletedChallanKeys: deletedChallanKeysRef.current,
+        }).merged;
+        nextDb = reconcileChallansAndDOs({
+          ...nextDb,
+          challans: sortChallansCleanly(deduplicateChallanRecords(nextDb.challans)),
+        });
+
+        if (countAllocationDatabaseRecords(nextDb) > 0) {
+          hadNonEmptyDbRef.current = true;
+        }
+        touchedMainChallansRef.current = true;
+        lastSyncedDbJsonRef.current = '';
+        savePendingPushFlag(true);
+        setHasPendingSheetSync(true);
+        dbRef.current = nextDb;
+        setDb(nextDb);
+
+        const accCount =
+          (nextDb.accounts?.reg1?.length || 0) +
+          (nextDb.accounts?.bills?.length || 0) +
+          (nextDb.accounts?.payMaster?.length || 0) +
+          (nextDb.accounts?.mexp?.length || 0);
+        const summaryDetails = `মন্ত্রণালয় ${toBnDigits(nextDb.ministryAllocations.length)}, ডিও ${toBnDigits(
+          nextDb.doIssues.length
+        )}, চালান ${toBnDigits(nextDb.challans.length)}, এলএসডি ${toBnDigits(
+          (nextDb.lsdKhamars || []).length + (nextDb.lsdDeliveries || []).length
+        )}, অর্থ ${toBnDigits(accCount)}`;
+
+        setSheetsConfig((prev) => {
+          const prevImported = prev.importedSourceIds || [];
+          const nextImported = prevImported.includes(sourceId)
+            ? prevImported
+            : [...prevImported, sourceId];
+          return {
+            ...prev,
+            enabled: true,
+            sourceSpreadsheetId: sourceId,
+            sourceSpreadsheetName: sourceTitle || prev.sourceSpreadsheetName,
+            importedSourceIds: nextImported,
+            lastSourceSyncAt: new Date().toISOString(),
+            lastSyncStatus: 'ok',
+            lastSyncMessage: `${sourceTitle || 'উৎস শিট'} থেকে ডেটা (${toBnDigits(
+              matchedTabsCount
+            )}টি ট্যাব · ${summaryDetails}) পূরণ হয়েছে — মূল শিটে সেভের জন্য প্রস্তুত`,
+          };
+        });
+
+        return {
+          ok: true,
+          message: `"${sourceTitle || sourceId}" থেকে সকল ডেটা সফলভাবে এনে পূরণ করা হয়েছে (${summaryDetails})!`,
+        };
+      } catch (err) {
+        if (err instanceof GoogleAuthExpiredError) {
+          clearGoogleAccessToken();
+          setGoogleAccessToken(null);
+          tokenRef.current = null;
+        }
+        const msg =
+          err instanceof Error ? err.message : 'উৎস Google Sheet থেকে ডেটা আনা যায়নি।';
+        setSheetsConfig((prev) => ({
+          ...prev,
+          sourceSpreadsheetId: sourceId,
+          lastSyncStatus: 'error',
+          lastSyncMessage: msg,
+        }));
+        return { ok: false, error: msg };
+      } finally {
+        setIsSyncingSheets(false);
+      }
+    },
+    [recordAutoSnapshot]
+  );
 
   const syncFromGoogleSheet = useCallback(
     async (
@@ -2634,7 +4670,20 @@ export function useAllocationStore() {
             spreadsheetId?: string;
           };
           if (token && targetId) {
-            res = await fetchAllocationFromOAuthSheet(token, targetId, curDb);
+            try {
+              res = await fetchAllocationFromOAuthSheet(token, targetId, curDb);
+            } catch (oauthErr) {
+              if (oauthErr instanceof GoogleAuthExpiredError) {
+                clearGoogleAccessToken();
+                setGoogleAccessToken(null);
+                tokenRef.current = null;
+              }
+              if (mainGasUrl) {
+                res = await fetchAllocationFromAppsScript(mainGasUrl, targetId, curDb);
+              } else {
+                throw oauthErr;
+              }
+            }
           } else if (targetId) {
             try {
               res = await fetchAllocationFromPublicSheet(targetId, curDb);
@@ -2677,36 +4726,29 @@ export function useAllocationStore() {
           }
         }
 
-        // Preserve any unsynced local-only challans (chln-/ch-rec-/ch-paste-) so Pull never silently wipes local entries
-        const hadUnsyncedLocal =
-          loadPendingPushFlag() || JSON.stringify(curDb) !== lastSyncedDbJsonRef.current;
-        const pulledChallanKeySet = new Set(
-          nextDb.challans.map((c) => {
-            const n = normChallanNo(c.challanNo);
-            return n ? `${n}::${c.challanType}` : `id::${c.id}`;
-          })
+        // Preserve unsynced local records (LSD বিতরণ, খামাল, খালি বস্তা, চালান, ডিও, বরাদ্দ, অর্থ ইত্যাদি)
+        const hasNewerLocalLsd = (curDb.lsdDeliveries || []).some(
+          (d) => !cfg.lastSyncAt || (d.createdAt && d.createdAt > cfg.lastSyncAt)
         );
-        const preservedLocalChallans = hadUnsyncedLocal
-          ? curDb.challans.filter((c) => {
-              const n = normChallanNo(c.challanNo);
-              const key = n ? `${n}::${c.challanType}` : `id::${c.id}`;
-              if (deletedChallanKeysRef.current.has(key)) return false;
-              if (pulledChallanKeySet.has(key)) return false;
-              return (
-                c.id.startsWith('chln-') ||
-                c.id.startsWith('ch-rec-') ||
-                c.id.startsWith('ch-paste-') ||
-                hadUnsyncedLocal
-              );
-            })
-          : [];
-        if (preservedLocalChallans.length > 0) {
-          nextDb = {
-            ...nextDb,
-            challans: sortChallansCleanly(
-              deduplicateChallanRecords([...nextDb.challans, ...preservedLocalChallans])
-            ),
-          };
+        const hadUnsyncedLocal =
+          loadPendingPushFlag() ||
+          !cfg.lastSyncAt ||
+          hasNewerLocalLsd ||
+          JSON.stringify(curDb) !== lastSyncedDbJsonRef.current;
+
+        let preservedLocalCount = 0;
+        if (hadUnsyncedLocal && countAllocationDatabaseRecords(curDb) > 0) {
+          const mergeRes = mergeAllocationDatabasesPreserveLocal(curDb, nextDb, {
+            deletedChallanKeys: deletedChallanKeysRef.current,
+          });
+          nextDb = mergeRes.merged;
+          preservedLocalCount = mergeRes.preservedCount;
+        } else if (
+          !hasPopulatedAccountsData(nextDb.accounts) &&
+          hasPopulatedAccountsData(curDb.accounts)
+        ) {
+          nextDb = { ...nextDb, accounts: curDb.accounts };
+          preservedLocalCount = 1;
         }
 
         nextDb = {
@@ -2717,7 +4759,7 @@ export function useAllocationStore() {
         if (countAllocationDatabaseRecords(nextDb) > 0) {
           hadNonEmptyDbRef.current = true;
         }
-        if (preservedLocalChallans.length > 0) {
+        if (preservedLocalCount > 0) {
           lastSyncedDbJsonRef.current = '';
           touchedMainChallansRef.current = true;
           savePendingPushFlag(true);
@@ -2728,11 +4770,14 @@ export function useAllocationStore() {
           savePendingPushFlag(false);
           setHasPendingSheetSync(false);
         }
+        dbRef.current = nextDb;
         setDb(nextDb);
 
         const summaryDetails = `মন্ত্রণালয় ${toBnDigits(nextDb.ministryAllocations.length)}, উপবরাদ্দ ${toBnDigits(
           nextDb.dealerSuballocations.length + nextDb.unoSuballocations.length
-        )}, ডিও ${toBnDigits(nextDb.doIssues.length)}, চালান ${toBnDigits(nextDb.challans.length)}`;
+        )}, ডিও ${toBnDigits(nextDb.doIssues.length)}, চালান ${toBnDigits(
+          nextDb.challans.length
+        )}, এলএসডি বিতরণ ${toBnDigits((nextDb.lsdDeliveries || []).length)}`;
 
         const hasMainSource = Boolean(resolvedSheetId || mainGasUrl);
         const syncMsg = hasMainSource
@@ -2776,6 +4821,7 @@ export function useAllocationStore() {
         if (err instanceof GoogleAuthExpiredError) {
           clearGoogleAccessToken();
           setGoogleAccessToken(null);
+          tokenRef.current = null;
         }
         const msg = err instanceof Error ? err.message : 'Google Sheet সিঙ্ক ব্যর্থ হয়েছে।';
         setSheetsConfig((prev) => ({
@@ -2789,7 +4835,7 @@ export function useAllocationStore() {
         setIsSyncingSheets(false);
       }
     },
-    []
+    [recordAutoSnapshot]
   );
 
   const pushToGoogleSheet = useCallback(
@@ -2828,19 +4874,8 @@ export function useAllocationStore() {
         };
       }
 
-      const hasExternalChallanSource = Boolean(
-        extractSpreadsheetId(cfg.challanSpreadsheetId || '') ||
-          String(cfg.challanAppsScriptUrl || '').trim()
-      );
-      const hasManualChallans = curDb.challans.some(
-        (c) =>
-          c.id.startsWith('chln-') ||
-          c.id.startsWith('ch-rec-') ||
-          c.id.startsWith('ch-paste-')
-      );
       const writeOpts = {
-        skipChallansTab:
-          hasExternalChallanSource && !hasManualChallans && !touchedMainChallansRef.current,
+        skipChallansTab: false,
         allowEmptyOverwrite: hadNonEmptyDbRef.current,
         deletedChallanKeys: Array.from(deletedChallanKeysRef.current),
       };
@@ -2974,6 +5009,7 @@ export function useAllocationStore() {
           `ডিলার ও ইউএনও উপবরাদ্দ: ${toBnDigits(curDb.dealerSuballocations.length + curDb.unoSuballocations.length)}টি (প্রকল্প ${toBnDigits(curDb.projects.length)}টি)`,
           `ডিও বই ও ইস্যু: ${toBnDigits(curDb.doBooks.length)}টি বই, ${toBnDigits(curDb.doIssues.length)}টি ডিও`,
           `ট্রেজারি চালান ও ডিলার তালিকা: ${toBnDigits(curDb.challans.length)}টি চালান, ${toBnDigits(curDb.foodDealers.length + curDb.omsDealers.length)} জন ডিলার`,
+          `এলএসডি গুদাম ও হিসাব: ${toBnDigits((curDb.lsdKhamars || []).length)}টি খামাল, ${toBnDigits((curDb.lsdDeliveries || []).length)}টি বিতরণ, ${toBnDigits((curDb.lsdEmptyBags || []).length)}টি খালি বস্তা`,
         ],
         isDestructive: true,
         confirmLabel: 'নিশ্চিত ও Google Sheet-এ সেভ করুন',
@@ -3114,6 +5150,54 @@ export function useAllocationStore() {
     [syncFromGoogleSheet]
   );
 
+  const createAndLinkMainSheet = useCallback(
+    async (title?: string): Promise<ActionResult> => {
+      const token = tokenRef.current ?? getGoogleAccessToken();
+      if (!token) {
+        return {
+          ok: false,
+          error: 'নতুন Google Sheet তৈরি করতে প্রথমে গুগল সাইন-ইন করুন।',
+        };
+      }
+      setIsSyncingSheets(true);
+      try {
+        const created = await createNewMainAllocationSpreadsheet(token, title);
+        const key = getWriteTargetKey(created.spreadsheetId, sheetsConfigRef.current.appsScriptUrl || '');
+        setSheetsConfig((prev) => ({
+          ...prev,
+          enabled: true,
+          spreadsheetId: created.spreadsheetId,
+          spreadsheetName: created.title,
+          writeConfirmedSheetIds: key
+            ? Array.from(new Set([...(prev.writeConfirmedSheetIds || []), key]))
+            : prev.writeConfirmedSheetIds,
+          lastSyncStatus: 'ok',
+          lastSyncMessage: `নতুন মূল শিট "${created.title}" সংযুক্ত হয়েছে`,
+        }));
+        if (countAllocationDatabaseRecords(dbRef.current) > 0) {
+          await pushToGoogleSheet(sheetsConfigRef.current.appsScriptUrl, created.spreadsheetId, token);
+        }
+        return {
+          ok: true,
+          message: `নতুন মূল Google Sheet "${created.title}" তৈরি ও সংযুক্ত হয়েছে!`,
+        };
+      } catch (err) {
+        if (err instanceof GoogleAuthExpiredError) {
+          clearGoogleAccessToken();
+          setGoogleAccessToken(null);
+          tokenRef.current = null;
+        }
+        return {
+          ok: false,
+          error: err instanceof Error ? err.message : 'নতুন Google Sheet তৈরি করা যায়নি।',
+        };
+      } finally {
+        setIsSyncingSheets(false);
+      }
+    },
+    [pushToGoogleSheet]
+  );
+
   const handleGoogleSignIn = useCallback(async (): Promise<ActionResult> => {
     setIsGoogleSigningIn(true);
     setGoogleAuthError(null);
@@ -3126,27 +5210,10 @@ export function useAllocationStore() {
       const cfg = sheetsConfigRef.current;
       const targetId = extractSpreadsheetId(cfg.spreadsheetId);
       const gasUrl = String(cfg.appsScriptUrl || '').trim();
-      const pendingLocal =
-        loadPendingPushFlag() || JSON.stringify(dbRef.current) !== lastSyncedDbJsonRef.current;
-
-      if (pendingLocal && targetId) {
-        const targetKey = getWriteTargetKey(targetId, gasUrl);
-        const isConfirmed = Boolean(targetKey && (cfg.writeConfirmedSheetIds || []).includes(targetKey));
-        if (isConfirmed) {
-          const pushRes = await pushToGoogleSheet(gasUrl, targetId, accessToken);
-          return pushRes.ok
-            ? { ok: true, message: 'Google সাইন-ইন ও অপেক্ষমাণ সকল এন্ট্রি শিটে সেভ হয়েছে!' }
-            : pushRes;
-        }
-        return {
-          ok: true,
-          message: 'Google সাইন-ইন সম্পন্ন! অপেক্ষমাণ এন্ট্রি শিটে পাঠাতে "শিটে সেভ করুন" নিশ্চিত করুন।',
-        };
-      }
 
       if (
-        cfg.spreadsheetId ||
-        cfg.appsScriptUrl ||
+        targetId ||
+        gasUrl ||
         cfg.challanSpreadsheetId ||
         cfg.challanAppsScriptUrl
       ) {
@@ -3160,7 +5227,42 @@ export function useAllocationStore() {
       } else {
         await autoDetectAndSyncDriveSheets(accessToken);
       }
-      return { ok: true, message: 'Google সাইন-ইন ও শিট সংযোগ সম্পন্ন হয়েছে।' };
+
+      const postSyncCfg = sheetsConfigRef.current;
+      const srcId = extractSpreadsheetId(postSyncCfg.sourceSpreadsheetId || SOURCE_DATA_SPREADSHEET_ID);
+      const needsAccountsFill = !hasPopulatedAccountsData(dbRef.current.accounts);
+      const needsAllocFill =
+        dbRef.current.ministryAllocations.length === 0 &&
+        dbRef.current.dcAllocations.length === 0 &&
+        dbRef.current.dealerSuballocations.length === 0 &&
+        dbRef.current.unoSuballocations.length === 0 &&
+        dbRef.current.doIssues.length === 0;
+
+      if (srcId && (needsAllocFill || (needsAccountsFill && !(postSyncCfg.importedSourceIds || []).includes(srcId)))) {
+        const srcRes = await importAllFromSourceSheet(srcId, accessToken);
+        if (!srcRes.ok) {
+          return {
+            ok: false,
+            error: srcRes.error || 'উৎস শিট থেকে ডেটা আনা যায়নি।',
+          };
+        }
+      }
+
+      const finalTargetId = extractSpreadsheetId(sheetsConfigRef.current.spreadsheetId);
+      const finalGasUrl = String(sheetsConfigRef.current.appsScriptUrl || '').trim();
+      const targetKey = getWriteTargetKey(finalTargetId, finalGasUrl);
+      const isConfirmed = Boolean(
+        targetKey && (sheetsConfigRef.current.writeConfirmedSheetIds || []).includes(targetKey)
+      );
+      const pendingLocal =
+        loadPendingPushFlag() || JSON.stringify(dbRef.current) !== lastSyncedDbJsonRef.current;
+
+      if (pendingLocal && (finalTargetId || finalGasUrl) && isConfirmed) {
+        const pushRes = await pushToGoogleSheet(finalGasUrl, finalTargetId, accessToken);
+        if (!pushRes.ok) return pushRes;
+      }
+
+      return { ok: true, message: 'Google সাইন-ইন ও সকল শিট সিঙ্ক সম্পন্ন হয়েছে।' };
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Google সাইন-ইন ব্যর্থ হয়েছে।';
       setGoogleAuthError(msg);
@@ -3168,7 +5270,7 @@ export function useAllocationStore() {
     } finally {
       setIsGoogleSigningIn(false);
     }
-  }, [autoDetectAndSyncDriveSheets, pushToGoogleSheet, syncFromGoogleSheet]);
+  }, [autoDetectAndSyncDriveSheets, importAllFromSourceSheet, pushToGoogleSheet, syncFromGoogleSheet]);
 
   const handleGoogleSignOut = useCallback(async () => {
     await googleLogout();
@@ -3188,28 +5290,50 @@ export function useAllocationStore() {
   useEffect(() => {
     if (initialAutoSyncDoneRef.current) return;
     initialAutoSyncDoneRef.current = true;
-    const cfg = sheetsConfigRef.current;
-    // Never overwrite unsynced local entries on startup!
-    if (loadPendingPushFlag()) {
-      setHasPendingSheetSync(true);
-      return;
-    }
-    if (
-      cfg.autoSync !== false &&
-      (cfg.spreadsheetId ||
-        cfg.appsScriptUrl ||
-        cfg.challanSpreadsheetId ||
-        cfg.challanAppsScriptUrl)
-    ) {
-      void syncFromGoogleSheet(
-        cfg.spreadsheetId,
-        cfg.challanSpreadsheetId,
-        cfg.challanAppsScriptUrl,
-        undefined,
-        cfg.appsScriptUrl
-      );
-    }
-  }, [syncFromGoogleSheet]);
+
+    const runInitialStartupSync = async () => {
+      const cfg = sheetsConfigRef.current;
+      if (loadPendingPushFlag()) {
+        setHasPendingSheetSync(true);
+      }
+
+      if (
+        cfg.autoSync !== false &&
+        (cfg.spreadsheetId ||
+          cfg.appsScriptUrl ||
+          cfg.challanSpreadsheetId ||
+          cfg.challanAppsScriptUrl)
+      ) {
+        await syncFromGoogleSheet(
+          cfg.spreadsheetId,
+          cfg.challanSpreadsheetId,
+          cfg.challanAppsScriptUrl,
+          undefined,
+          cfg.appsScriptUrl
+        );
+      }
+
+      const postCfg = sheetsConfigRef.current;
+      const srcId = extractSpreadsheetId(postCfg.sourceSpreadsheetId || SOURCE_DATA_SPREADSHEET_ID);
+      const needsAccountsFill = !hasPopulatedAccountsData(dbRef.current.accounts);
+      const needsAllocFill =
+        dbRef.current.ministryAllocations.length === 0 &&
+        dbRef.current.dcAllocations.length === 0 &&
+        dbRef.current.dealerSuballocations.length === 0 &&
+        dbRef.current.unoSuballocations.length === 0 &&
+        dbRef.current.doIssues.length === 0;
+
+      if (
+        postCfg.autoSync !== false &&
+        srcId &&
+        (needsAllocFill || (needsAccountsFill && !(postCfg.importedSourceIds || []).includes(srcId)))
+      ) {
+        await importAllFromSourceSheet(srcId, tokenRef.current);
+      }
+    };
+
+    void runInitialStartupSync();
+  }, [importAllFromSourceSheet, syncFromGoogleSheet]);
 
   const scheduleAutoPush = useCallback(() => {
     const cfg = sheetsConfigRef.current;
@@ -3224,10 +5348,10 @@ export function useAllocationStore() {
     const currentJson = JSON.stringify(dbRef.current);
     const isDirty = currentJson !== lastSyncedDbJsonRef.current;
 
-    if (hasWriteTarget && isDirty) {
+    if (isDirty) {
       savePendingPushFlag(true);
       setHasPendingSheetSync(true);
-    } else if (!isDirty) {
+    } else {
       savePendingPushFlag(false);
       setHasPendingSheetSync(false);
     }
@@ -3358,8 +5482,25 @@ export function useAllocationStore() {
         reconcileChallansAndDOs({
           ...emptyBase,
           ...source,
+          lsdReceiptSectors:
+            Array.isArray(source.lsdReceiptSectors) && source.lsdReceiptSectors.length > 0
+              ? source.lsdReceiptSectors
+              : emptyBase.lsdReceiptSectors,
+          lsdKhamars: Array.isArray(source.lsdKhamars) ? source.lsdKhamars : [],
+          lsdDeliveries: Array.isArray(source.lsdDeliveries) ? source.lsdDeliveries : [],
+          lsdEmptyBags: Array.isArray(source.lsdEmptyBags) ? source.lsdEmptyBags : [],
+          lsdSettings: {
+            ...DEFAULT_LSD_SETTINGS,
+            ...(source.lsdSettings || {}),
+          },
           officer: nextOfficer,
           templates: { ...defaultTpls, ...(source.templates || {}) },
+          letterTemplates:
+            Array.isArray(source.letterTemplates) && source.letterTemplates.length > 0
+              ? source.letterTemplates
+              : emptyBase.letterTemplates,
+          savedLetters: Array.isArray(source.savedLetters) ? source.savedLetters : [],
+          officialArchives: Array.isArray(source.officialArchives) ? source.officialArchives : [],
         })
       );
       if (parsed.sheetsConfig) {
@@ -3490,6 +5631,7 @@ export function useAllocationStore() {
       recordAutoSnapshot(dbRef.current, 'সম্পূর্ণ স্ন্যাপশট রিস্টোরের আগে');
       const restored = reconcileChallansAndDOs({
         ...snap.db,
+        lsdEmptyBags: Array.isArray(snap.db.lsdEmptyBags) ? snap.db.lsdEmptyBags : [],
         challans: sortChallansCleanly(deduplicateChallanRecords(snap.db.challans || [])),
       });
       touchedMainChallansRef.current = true;
@@ -3515,6 +5657,7 @@ export function useAllocationStore() {
         ...emptyBase,
         officer: prev.officer,
         templates: prev.templates,
+        letterTemplates: prev.letterTemplates,
       };
       lastSyncedDbJsonRef.current = JSON.stringify(cleared);
       return cleared;
@@ -3587,12 +5730,56 @@ export function useAllocationStore() {
     updateReportTemplate,
     resetReportTemplate,
     saveReportMemo,
+    saveLetterTemplate,
+    deleteLetterTemplate,
+    resetDefaultLetterTemplates,
+    saveGeneratedLetter,
+    deleteGeneratedLetter,
+    saveOfficialArchive,
+    updateOfficialArchiveIntentional,
+    deleteOfficialArchive,
     saveAllocOrderForm,
+    saveLsdReceiptSector,
+    deleteLsdReceiptSector,
+    saveLsdKhamarsBatch,
+    updateLsdKhamar,
+    deleteLsdKhamar,
+    adjustLsdKhamarShortfall,
+    recordLsdDelivery,
+    recordLsdVInvoiceTransfer,
+    recordLsdPaddyCrushing,
+    deleteLsdDelivery,
+    saveLsdEmptyBagsBatch,
+    updateLsdEmptyBag,
+    deleteLsdEmptyBag,
+    updateLsdSettings,
+    saveAccountTransaction,
+    deleteAccountTransaction,
+    saveAccountBudgetHead,
+    deleteAccountBudgetHead,
+    updateAccountsSettings,
+    saveAccountsProcRatesForFy,
+    addAccountsSector,
+    deleteAccountsSector,
+    saveAccountsTaxRates,
+    saveAccountsReg1Rows,
+    saveAccountsBill,
+    deleteAccountsBill,
+    saveAccountsSalaryRows,
+    saveAccountsPayMasterEntry,
+    deleteAccountsPayMasterEntry,
+    saveAccountsKhaEntries,
+    saveAccountsMexpMonth,
+    saveAccountsNotesPrefix,
+    scanOldAccountsDriveSheets,
+    importOldAccountsSpreadsheet,
     handleGoogleSignIn,
     handleGoogleSignOut,
     cancelGoogleSignIn,
+    importAllFromSourceSheet,
     syncFromGoogleSheet,
     autoDetectAndSyncDriveSheets,
+    createAndLinkMainSheet,
     pushToGoogleSheet,
     requestPushToGoogleSheet,
     exportBackupJson,
@@ -3603,6 +5790,3 @@ export function useAllocationStore() {
     clearAllLocalData,
   };
 }
-
-
-
