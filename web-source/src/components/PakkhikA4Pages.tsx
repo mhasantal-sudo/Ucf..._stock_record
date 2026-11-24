@@ -2,6 +2,7 @@ import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 're
 import type { LsdCommodity } from '../types/allocation';
 import { formatBnDate, formatBnQty, toBnDigits } from '../shared/bnUtils';
 import type { FrozenPakkhikPayload } from '../shared/officialArchiveUtils';
+import { OfficialDualLogoHeader } from './OfficialDualLogoHeader';
 
 const MM_TO_PX = 96 / 25.4;
 
@@ -358,24 +359,26 @@ export const PakkhikA4Pages: React.FC<PakkhikA4PagesProps> = ({
 
   const renderDocHeader = (isMeasure = false) => (
     <div {...(isMeasure ? { 'data-m': 'doc-header' } : {})} className="text-slate-950 font-nikosh">
-      <div className="text-center leading-snug mb-2">
-        {template.govLine && (
-          <div style={{ fontSize: `${fontPt + 4}pt` }} className="font-bold">
-            {toBnDigits(template.govLine)}
-          </div>
-        )}
-        {template.office1 && (
-          <div style={{ fontSize: `${fontPt + 2.5}pt` }} className="font-bold">
-            {toBnDigits(template.office1)}
-          </div>
-        )}
-        {template.office2 && (
-          <div style={{ fontSize: `${fontPt + 0.5}pt` }}>{toBnDigits(template.office2)}।</div>
-        )}
-        {template.office3 && (
-          <div style={{ fontSize: `${fontPt}pt` }}>{toBnDigits(template.office3)}</div>
-        )}
-      </div>
+      <OfficialDualLogoHeader officer={officer} mode="report" className="mb-2">
+        <div className="text-center leading-snug">
+          {template.govLine && (
+            <div style={{ fontSize: `${fontPt + 4}pt` }} className="font-bold">
+              {toBnDigits(template.govLine)}
+            </div>
+          )}
+          {template.office1 && (
+            <div style={{ fontSize: `${fontPt + 2.5}pt` }} className="font-bold">
+              {toBnDigits(template.office1)}
+            </div>
+          )}
+          {template.office2 && (
+            <div style={{ fontSize: `${fontPt + 0.5}pt` }}>{toBnDigits(template.office2)}।</div>
+          )}
+          {template.office3 && (
+            <div style={{ fontSize: `${fontPt}pt` }}>{toBnDigits(template.office3)}</div>
+          )}
+        </div>
+      </OfficialDualLogoHeader>
 
       <div
         style={{ fontSize: `${fontPt}pt` }}

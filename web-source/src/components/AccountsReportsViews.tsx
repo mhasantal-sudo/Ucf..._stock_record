@@ -26,7 +26,9 @@ import type {
   AccountsReg1Row,
   AccountsSalaryRow,
   AllocationDatabase,
+  OfficerProfileSettings,
 } from '../types/allocation';
+import { OfficialDualLogoHeader } from './OfficialDualLogoHeader';
 import {
   ACCOUNTS_MONTHS,
   MXL_GROUPS,
@@ -67,20 +69,24 @@ function AccountsOfficialHeader({
   fy,
   fyCustom,
   title,
+  officer,
 }: {
   office: string;
   officeId: string;
   fy: string;
   fyCustom?: string;
   title: React.ReactNode;
+  officer?: OfficerProfileSettings;
 }) {
   return (
-    <div className="text-center leading-relaxed mb-3">
-      <div className="text-xs sm:text-sm">অফিসের নামঃ {office}</div>
-      <div className="text-xs sm:text-sm">অফিস আইডি নং-{toBnDigits(officeId || '------')}</div>
-      <div className="text-xs sm:text-sm">অর্থবছরঃ {toBnDigits(fyCustom || fy)}</div>
-      <div className="text-sm sm:text-base font-bold mt-1">{title}</div>
-    </div>
+    <OfficialDualLogoHeader officer={officer} mode="report" className="mb-3">
+      <div className="text-center leading-relaxed">
+        <div className="text-xs sm:text-sm">অফিসের নামঃ {office}</div>
+        <div className="text-xs sm:text-sm">অফিস আইডি নং-{toBnDigits(officeId || '------')}</div>
+        <div className="text-xs sm:text-sm">অর্থবছরঃ {toBnDigits(fyCustom || fy)}</div>
+        <div className="text-sm sm:text-base font-bold mt-1">{title}</div>
+      </div>
+    </OfficialDualLogoHeader>
   );
 }
 
@@ -472,6 +478,7 @@ export const Reg1View: React.FC<{
         className="rounded-2xl border border-slate-200 bg-white p-4 sm:p-5 overflow-x-auto"
       >
         <AccountsOfficialHeader
+          officer={db.officer}
           office={accounts.settings.office}
           officeId={accounts.settings.officeId}
           fy={normFy}
@@ -781,6 +788,7 @@ export const Reg2View: React.FC<{
         className="rounded-2xl border border-slate-200 bg-white p-4 sm:p-5 overflow-x-auto"
       >
         <AccountsOfficialHeader
+          officer={db.officer}
           office={accounts.settings.office}
           officeId={accounts.settings.officeId}
           fy={normFy}
@@ -1020,6 +1028,7 @@ export const SalaryScheduleView: React.FC<{
         className="rounded-2xl border border-slate-200 bg-white p-4 overflow-x-auto"
       >
         <AccountsOfficialHeader
+          officer={db.officer}
           office={accounts.settings.office}
           officeId={accounts.settings.officeId}
           fy={normFy}
@@ -1602,6 +1611,7 @@ export const KhaScheduleView: React.FC<{
         className="rounded-2xl border border-slate-200 bg-white p-4 overflow-x-auto"
       >
         <AccountsOfficialHeader
+          officer={db.officer}
           office={accounts.settings.office}
           officeId={accounts.settings.officeId}
           fy={normFy}
@@ -1910,6 +1920,7 @@ export const SurrenderView: React.FC<{
           </div>
         )}
         <AccountsOfficialHeader
+          officer={db.officer}
           office={accounts.settings.office}
           officeId={accounts.settings.officeId}
           fy={normFy}
@@ -2174,6 +2185,7 @@ export const ProcurementDemandView: React.FC<{
         className="rounded-2xl border border-slate-200 bg-white p-4 overflow-x-auto"
       >
         <AccountsOfficialHeader
+          officer={db.officer}
           office={accounts.settings.office}
           officeId={accounts.settings.officeId}
           fy={normFy}
@@ -2956,11 +2968,13 @@ export const MexpView: React.FC<{
         ref={sheetRef}
         className="rounded-2xl border border-slate-200 bg-white p-5 sm:p-6 overflow-x-auto text-xs"
       >
-        <div className="text-center leading-relaxed mb-3">
-          <div className="text-sm sm:text-base font-bold">গণপ্রজাতন্ত্রী বাংলাদেশ সরকার</div>
-          <div>{officeLine1}</div>
-          {officeLine2 && <div>{officeLine2}</div>}
-        </div>
+        <OfficialDualLogoHeader officer={db.officer} mode="report" className="mb-3">
+          <div className="text-center leading-relaxed">
+            <div className="text-sm sm:text-base font-bold">গণপ্রজাতন্ত্রী বাংলাদেশ সরকার</div>
+            <div>{officeLine1}</div>
+            {officeLine2 && <div>{officeLine2}</div>}
+          </div>
+        </OfficialDualLogoHeader>
 
         <div className="flex flex-wrap justify-between items-center gap-3 mb-2">
           <div>
@@ -3483,10 +3497,12 @@ export const ReimbursementReportView: React.FC<{
         ref={sheetRef}
         className="rounded-2xl border border-slate-200 bg-white p-4 sm:p-5 overflow-x-auto text-xs"
       >
-        <div className="text-center leading-relaxed mb-3">
-          <div className="text-sm sm:text-base font-bold">গণপ্রজাতন্ত্রী বাংলাদেশ সরকার</div>
-          <div>{accounts.settings.office}</div>
-        </div>
+        <OfficialDualLogoHeader officer={db.officer} mode="report" className="mb-3">
+          <div className="text-center leading-relaxed">
+            <div className="text-sm sm:text-base font-bold">গণপ্রজাতন্ত্রী বাংলাদেশ সরকার</div>
+            <div>{accounts.settings.office}</div>
+          </div>
+        </OfficialDualLogoHeader>
 
         <div className="flex flex-wrap justify-between items-center gap-3 mb-2">
           <div>

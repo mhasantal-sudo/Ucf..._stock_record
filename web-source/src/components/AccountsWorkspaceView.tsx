@@ -76,7 +76,7 @@ import {
   k2,
   listAvailableFys,
 } from '../shared/accountsEngine';
-import { bnToEnDigits, toBnDigits } from '../shared/bnUtils';
+import { bnToEnDigits, getEffectiveDefaultFy, listFiscalYearOptions, toBnDigits } from '../shared/bnUtils';
 import { AccountsTr21BillView } from './AccountsTr21BillView';
 import { AccountsBillWithdrawalView } from './AccountsBillWithdrawalView';
 import {
@@ -233,7 +233,25 @@ export const AccountsWorkspaceView: React.FC<AccountsWorkspaceViewProps> = ({
   const tab = activeTab ?? internalTab;
   const setTab = onChangeTab ?? setInternalTab;
 
-  const [selectedFy, setSelectedFy] = useState<string>(() => accounts.settings.fy);
+  const toAccountsFyFormat = (raw: string): string => {
+    const en = bnToEnDigits(raw).trim();
+    const m4 = en.match(/^(\d{4})-(\d{4})$/);
+    if (m4) return `${m4[1]}-${m4[2]}`;
+    const m2 = en.match(/^(\d{4})-(\d{2})$/);
+    if (m2) return `${m2[1]}-${m2[1].slice(0, 2)}${m2[2]}`;
+    return en;
+  };
+
+  const globalDefaultAccountsFy = useMemo(() => {
+    if (db.officer?.defaultFiscalYear && db.officer.defaultFiscalYear !== 'AUTO') {
+      const converted = toAccountsFyFormat(db.officer.defaultFiscalYear);
+      if (/^\d{4}-\d{4}$/.test(converted)) return converted;
+    }
+    const autoConverted = toAccountsFyFormat(getEffectiveDefaultFy(db.officer));
+    return /^\d{4}-\d{4}$/.test(autoConverted) ? autoConverted : accounts.settings.fy;
+  }, [db.officer, accounts.settings.fy]);
+
+  const [selectedFy, setSelectedFy] = useState<string>(() => globalDefaultAccountsFy || accounts.settings.fy);
   const [feedback, setFeedback] = useState<{ ok: boolean; text: string } | null>(null);
 
   // Per-tab local navigation states
@@ -268,10 +286,12 @@ export const AccountsWorkspaceView: React.FC<AccountsWorkspaceViewProps> = ({
   };
 
   useEffect(() => {
-    if (accounts.settings.fy && !selectedFy) {
+    if (globalDefaultAccountsFy) {
+      setSelectedFy(globalDefaultAccountsFy);
+    } else if (accounts.settings.fy && !selectedFy) {
       setSelectedFy(accounts.settings.fy);
     }
-  }, [accounts.settings.fy, selectedFy]);
+  }, [globalDefaultAccountsFy, accounts.settings.fy]);
 
   // Reset detail selection cleanly when top tab changes so clicking menus shows icon grids as expected
   useEffect(() => {
@@ -282,7 +302,14 @@ export const AccountsWorkspaceView: React.FC<AccountsWorkspaceViewProps> = ({
     if (tab !== 'reports') setActiveReport(null);
   }, [tab]);
 
-  const availableFys = useMemo(() => listAvailableFys(accounts), [accounts]);
+  const availableFys = useMemo(() => {
+    const base = new Set(listAvailableFys(accounts));
+    for (const fy of listFiscalYearOptions(db)) {
+      const conv = toAccountsFyFormat(fy);
+      if (/^\d{4}-\d{4}$/.test(conv)) base.add(conv);
+    }
+    return Array.from(base).sort();
+  }, [accounts, db]);
   const normFy = bnToEnDigits(selectedFy || accounts.settings.fy).trim();
 
   const fyPayMaster = useMemo(

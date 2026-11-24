@@ -14,6 +14,7 @@ import type {
   ReportTemplateConfig,
 } from '../types/allocation';
 import { formatBnDate, toBnDigits } from '../shared/bnUtils';
+import { OfficialDualLogoHeader } from './OfficialDualLogoHeader';
 
 export interface DocColumnLeaf {
   key: string;
@@ -35,6 +36,7 @@ export interface DocRowData {
   cells: Record<string, string>;
   hasSignature?: boolean;
   highlight?: 'excess' | 'deficit' | 'none';
+  isSubtotalRow?: boolean;
 }
 
 export interface DocTotalRow {
@@ -95,6 +97,8 @@ export interface OfficialA4DocumentProps {
   toolbarExtra?: React.ReactNode;
   hideDefaultToolbar?: boolean;
   compactSinglePage?: boolean;
+  leadingPages?: React.ReactNode;
+  leadingPageCount?: number;
 }
 
 interface PageSlice {
@@ -188,6 +192,11 @@ function computeSliceRowSpans(
   for (let col = 0; col < mergeDepth; col++) {
     let i = 0;
     while (i < sliceLen) {
+      if (rows[start + i]?.isSubtotalRow) {
+        spans[i][col] = 1;
+        i++;
+        continue;
+      }
       const val = rows[start + i]?.groupValues?.[col] ?? '';
       if (!val || val === '—') {
         spans[i][col] = 1;
@@ -196,6 +205,7 @@ function computeSliceRowSpans(
       }
       let j = i + 1;
       while (j < sliceLen) {
+        if (rows[start + j]?.isSubtotalRow) break;
         let sameAllParents = true;
         for (let p = 0; p <= col; p++) {
           const prevV = rows[start + i]?.groupValues?.[p] ?? '';
@@ -219,20 +229,29 @@ function computeSliceRowSpans(
   return spans;
 }
 
-function computeGlobalSerials(rows: DocRowData[], mergeDepth: number): number[] {
+function computeGlobalSerials(
+  rows: DocRowData[],
+  mergeDepth: number,
+  serialPerRow = false
+): number[] {
   if (rows.length === 0) return [];
-  if (mergeDepth <= 0) {
-    return rows.map((_, i) => i + 1);
-  }
   const serials: number[] = [];
   let seq = 0;
+  let lastDataIdx = -1;
   for (let i = 0; i < rows.length; i++) {
-    if (i === 0) {
-      seq = 1;
+    if (rows[i]?.isSubtotalRow) {
+      serials.push(0);
+      // Reset serial numbering per month so each month starts from ১ per dealer/row list
+      seq = 0;
+      lastDataIdx = -1;
+      continue;
+    }
+    if (serialPerRow || mergeDepth <= 0 || lastDataIdx === -1) {
+      seq++;
     } else {
       let sameAll = true;
       for (let p = 0; p < mergeDepth; p++) {
-        const prevV = rows[i - 1]?.groupValues?.[p] ?? '';
+        const prevV = rows[lastDataIdx]?.groupValues?.[p] ?? '';
         const curV = rows[i]?.groupValues?.[p] ?? '';
         if (!curV || curV === '—' || prevV !== curV) {
           sameAll = false;
@@ -242,6 +261,7 @@ function computeGlobalSerials(rows: DocRowData[], mergeDepth: number): number[] 
       if (!sameAll) seq++;
     }
     serials.push(seq);
+    lastDataIdx = i;
   }
   return serials;
 }
@@ -285,6 +305,8 @@ export const OfficialA4Document = React.forwardRef<OfficialA4DocumentHandle, Off
       toolbarExtra,
       hideDefaultToolbar = false,
       compactSinglePage = false,
+      leadingPages,
+      leadingPageCount = 0,
     },
     ref
   ) => {
@@ -335,8 +357,8 @@ export const OfficialA4Document = React.forwardRef<OfficialA4DocumentHandle, Off
 
     const headerStruct = useMemo(() => getGroupColSpans(visibleColumns), [visibleColumns]);
     const globalSerials = useMemo(
-      () => computeGlobalSerials(rows, effectiveMergeDepth),
-      [rows, effectiveMergeDepth]
+      () => computeGlobalSerials(rows, effectiveMergeDepth, serialPerRow),
+      [rows, effectiveMergeDepth, serialPerRow]
     );
 
     const resolvedColWidths = useMemo(() => {
@@ -439,6 +461,7 @@ export const OfficialA4Document = React.forwardRef<OfficialA4DocumentHandle, Off
       const seen = new Set<string>();
       const out: Array<{ colIdx: number; text: string }> = [];
       for (const r of rows) {
+        if (r.isSubtotalRow) continue;
         for (let colIdx = 0; colIdx < effectiveMergeDepth; colIdx++) {
           const leafKey = visibleLeaves[colIdx]?.key || '';
           const text = toBnDigits(r.cells[leafKey] ?? '—');
@@ -509,6 +532,10 @@ export const OfficialA4Document = React.forwardRef<OfficialA4DocumentHandle, Off
           for (let col = effectiveMergeDepth - 1; col >= 0; col--) {
             let i = 0;
             while (i < len) {
+              if (rows[start + i]?.isSubtotalRow) {
+                i++;
+                continue;
+              }
               const val = rows[start + i]?.groupValues?.[col] ?? '';
               if (!val || val === '—') {
                 i++;
@@ -516,6 +543,7 @@ export const OfficialA4Document = React.forwardRef<OfficialA4DocumentHandle, Off
               }
               let j = i + 1;
               while (j < len) {
+                if (rows[start + j]?.isSubtotalRow) break;
                 let sameAllParents = true;
                 for (let p = 0; p <= col; p++) {
                   const prevV = rows[start + i]?.groupValues?.[p] ?? '';
@@ -815,34 +843,40 @@ export const OfficialA4Document = React.forwardRef<OfficialA4DocumentHandle, Off
 
     const renderHeaderBlock = () => (
       <div data-measure="doc-header" style={{ display: 'flow-root' }} className="text-slate-950 font-nikosh">
-        <div className={`text-center leading-snug ${compactSinglePage ? 'mb-1' : 'mb-2'}`}>
-          {template.govLine && (
-            <div style={{ fontSize: `${fontPt + 0.5}pt` }} className="font-bold">
-              {toBnDigits(template.govLine)}
-            </div>
-          )}
-          {template.office1 && (
-            <div style={{ fontSize: `${fontPt + 2}pt` }} className="font-bold">
-              {toBnDigits(template.office1)}
-            </div>
-          )}
-          {template.office2 && (
-            <div style={{ fontSize: `${fontPt + 0.5}pt` }} className="font-semibold">
-              {toBnDigits(template.office2)}
-            </div>
-          )}
-          {template.office3 && (
-            <div style={{ fontSize: `${fontPt}pt` }}>{toBnDigits(template.office3)}</div>
-          )}
-          {template.reportTitle && (
-            <div
-              style={{ fontSize: `${fontPt + 1.5}pt` }}
-              className={`font-bold ${compactSinglePage ? 'mt-0.5' : 'mt-1.5'} inline-block border-b border-slate-800 px-3 pb-0.5`}
-            >
-              {toBnDigits(template.reportTitle)}
-            </div>
-          )}
-        </div>
+        <OfficialDualLogoHeader
+          officer={officer}
+          mode={template.kind}
+          className={compactSinglePage ? 'mb-1' : 'mb-2'}
+        >
+          <div className="text-center leading-snug">
+            {template.govLine && (
+              <div style={{ fontSize: `${fontPt + 0.5}pt` }} className="font-bold">
+                {toBnDigits(template.govLine)}
+              </div>
+            )}
+            {template.office1 && (
+              <div style={{ fontSize: `${fontPt + 2}pt` }} className="font-bold">
+                {toBnDigits(template.office1)}
+              </div>
+            )}
+            {template.office2 && (
+              <div style={{ fontSize: `${fontPt + 0.5}pt` }} className="font-semibold">
+                {toBnDigits(template.office2)}
+              </div>
+            )}
+            {template.office3 && (
+              <div style={{ fontSize: `${fontPt}pt` }}>{toBnDigits(template.office3)}</div>
+            )}
+            {template.reportTitle && (
+              <div
+                style={{ fontSize: `${fontPt + 1.5}pt` }}
+                className={`font-bold ${compactSinglePage ? 'mt-0.5' : 'mt-1.5'} inline-block border-b border-slate-800 px-3 pb-0.5`}
+              >
+                {toBnDigits(template.reportTitle)}
+              </div>
+            )}
+          </div>
+        </OfficialDualLogoHeader>
 
         {!(hideTopMemoRow ?? template.hideTopMemoRow) && (showRecipientBlock || memoNo !== undefined) && (
           <div
@@ -1199,16 +1233,20 @@ export const OfficialA4Document = React.forwardRef<OfficialA4DocumentHandle, Off
           <tbody>
             {sliceRows.map((row, localIdx) => {
               const globalIdx = slice.rowStart + localIdx;
-              const serialNum = serialPerRow
-                ? globalIdx + 1
+              const isSub = Boolean(row.isSubtotalRow);
+              const serialNum = isSub
+                ? 0
                 : (globalSerials[globalIdx] ?? globalIdx + 1);
-              const serialSpan = serialPerRow
+              const serialSpan = isSub
                 ? 1
-                : effectiveMergeDepth > 0
-                  ? (spans[localIdx]?.[effectiveMergeDepth - 1] ?? 1)
-                  : 1;
-              const bgClass =
-                row.highlight === 'excess'
+                : serialPerRow
+                  ? 1
+                  : effectiveMergeDepth > 0
+                    ? (spans[localIdx]?.[effectiveMergeDepth - 1] ?? 1)
+                    : 1;
+              const bgClass = isSub
+                ? 'bg-amber-50/85 font-bold text-slate-950'
+                : row.highlight === 'excess'
                   ? 'bg-emerald-50/60'
                   : row.highlight === 'deficit'
                     ? 'bg-rose-50/60'
@@ -1221,12 +1259,12 @@ export const OfficialA4Document = React.forwardRef<OfficialA4DocumentHandle, Off
                       rowSpan={serialSpan > 1 ? serialSpan : undefined}
                       className="text-center font-semibold"
                     >
-                      {toBnDigits(serialNum)}
+                      {isSub ? '—' : toBnDigits(serialNum)}
                     </td>
                   )}
                   {visibleLeaves.map((leaf, leafIdx) => {
                     if (leafIdx < effectiveMergeDepth) {
-                      const span = spans[localIdx]?.[leafIdx] ?? 1;
+                      const span = isSub ? 1 : (spans[localIdx]?.[leafIdx] ?? 1);
                       if (span === 0) return null;
                       return (
                         <td
@@ -1241,7 +1279,7 @@ export const OfficialA4Document = React.forwardRef<OfficialA4DocumentHandle, Off
                           }
                           style={{ whiteSpace: 'pre-line' }}
                         >
-                          {toBnDigits(row.cells[leaf.key] ?? '—')}
+                          {toBnDigits(row.cells[leaf.key] ?? (isSub ? '' : '—'))}
                         </td>
                       );
                     }
@@ -1255,7 +1293,7 @@ export const OfficialA4Document = React.forwardRef<OfficialA4DocumentHandle, Off
                             minWidth: `${Math.max(isLandscape ? 76 : 56, Math.round(sigHeight * 2.8))}px`,
                           }}
                         >
-                          {row.hasSignature && template.showSignature && sigSrc ? (
+                          {!isSub && row.hasSignature && template.showSignature && sigSrc ? (
                             <div className="flex justify-center items-center py-0.5">
                               <img
                                 src={sigSrc}
@@ -1289,7 +1327,7 @@ export const OfficialA4Document = React.forwardRef<OfficialA4DocumentHandle, Off
                           whiteSpace: compactSinglePage ? 'nowrap' : 'pre-line',
                         }}
                       >
-                        {toBnDigits(row.cells[leaf.key] ?? '—')}
+                        {toBnDigits(row.cells[leaf.key] ?? (isSub ? '' : '—'))}
                       </td>
                     );
                   })}
@@ -1319,7 +1357,7 @@ export const OfficialA4Document = React.forwardRef<OfficialA4DocumentHandle, Off
                             ? 'text-center'
                             : 'text-left'
                       }
-                      style={compactSinglePage ? { whiteSpace: 'nowrap' } : undefined}
+                      style={{ whiteSpace: compactSinglePage ? 'nowrap' : 'pre-line' }}
                     >
                       {toBnDigits(totalRow.values[leaf.key] ?? '')}
                     </td>
@@ -1330,6 +1368,12 @@ export const OfficialA4Document = React.forwardRef<OfficialA4DocumentHandle, Off
         </table>
       );
     };
+
+    const dataRowCount = useMemo(
+      () => rows.filter((r) => !r.isSubtotalRow).length,
+      [rows]
+    );
+    const totalVisiblePageCount = pages.length + Math.max(0, leadingPageCount);
 
     return (
       <div className="space-y-3">
@@ -1347,7 +1391,7 @@ export const OfficialA4Document = React.forwardRef<OfficialA4DocumentHandle, Off
                 </span>
                 <span className="text-slate-400">·</span>
                 <span className="font-semibold text-slate-600">
-                  মোট {toBnDigits(rows.length)} সারি · {toBnDigits(pages.length)} পাতা
+                  মোট {toBnDigits(dataRowCount)} সারি · {toBnDigits(totalVisiblePageCount)} পাতা
                 </span>
                 {summaryText && (
                   <>
@@ -1495,9 +1539,9 @@ export const OfficialA4Document = React.forwardRef<OfficialA4DocumentHandle, Off
             {renderThead(true)}
             <tbody>
               {rows.map((row, idx) => (
-                <tr key={`m-${row.id}`} data-measure-row={idx}>
+                <tr key={`m-${row.id}`} data-measure-row={idx} className={row.isSubtotalRow ? 'font-bold' : ''}>
                   {showSerialCol && (
-                    <td>{toBnDigits(serialPerRow ? idx + 1 : (globalSerials[idx] ?? idx + 1))}</td>
+                    <td>{row.isSubtotalRow ? '—' : toBnDigits(globalSerials[idx] ?? idx + 1)}</td>
                   )}
                   {visibleLeaves.map((leaf, leafIdx) => (
                     <td
@@ -1511,16 +1555,16 @@ export const OfficialA4Document = React.forwardRef<OfficialA4DocumentHandle, Off
                           : {}),
                       }}
                     >
-                      {leafIdx < effectiveMergeDepth ? (
+                      {leafIdx < effectiveMergeDepth && !row.isSubtotalRow ? (
                         ' '
                       ) : leaf.isSignature ? (
-                        row.hasSignature && template.showSignature && sigSrc ? (
+                        !row.isSubtotalRow && row.hasSignature && template.showSignature && sigSrc ? (
                           <div style={{ height: `${sigHeight + 4}px` }} />
                         ) : (
                           ' '
                         )
                       ) : (
-                        toBnDigits(row.cells[leaf.key] ?? '—')
+                        toBnDigits(row.cells[leaf.key] ?? (row.isSubtotalRow ? '' : '—'))
                       )}
                     </td>
                   ))}
@@ -1536,7 +1580,7 @@ export const OfficialA4Document = React.forwardRef<OfficialA4DocumentHandle, Off
                   {visibleLeaves.slice(Math.max(0, filteredLabelColSpan)).map((leaf) => (
                     <td
                       key={leaf.key}
-                      style={compactSinglePage ? { whiteSpace: 'nowrap' } : undefined}
+                      style={{ whiteSpace: compactSinglePage ? 'nowrap' : 'pre-line' }}
                     >
                       {toBnDigits(totalRow.values[leaf.key] ?? '')}
                     </td>
@@ -1597,11 +1641,12 @@ export const OfficialA4Document = React.forwardRef<OfficialA4DocumentHandle, Off
               transformOrigin: 'top center',
               minWidth: `${Math.round(pageWidthPx * (zoomPct / 100))}px`,
               marginBottom: `${Math.round(
-                (pages.length * pageHeightPx + Math.max(0, pages.length - 1) * 24) *
+                (totalVisiblePageCount * pageHeightPx + Math.max(0, totalVisiblePageCount - 1) * 24) *
                   (zoomPct / 100 - 1)
               )}px`,
             }}
           >
+            {leadingPages}
             {pages.map((slice) => (
               <div
                 key={slice.pageNumber}

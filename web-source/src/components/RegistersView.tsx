@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
   BookOpen,
+  Calendar,
   Download,
   Edit3,
   Filter,
@@ -24,12 +25,29 @@ import {
   type RegisterId,
   type ReportTemplateId,
 } from '../types/allocation';
-import { buildRegisterData } from '../shared/allocReportEngine';
-import { formatBnInt } from '../shared/bnUtils';
+import {
+  buildRegisterData,
+  finalizeRegisterWithMonthlySummaries,
+} from '../shared/allocReportEngine';
+import {
+  describeFiscalYearRulePeriod,
+  formatBnDate,
+  formatBnInt,
+  formatBnMoney,
+  formatBnQty,
+  getEffectiveDefaultFy,
+  getFiscalYearRange,
+  listFiscalYearOptions,
+  toBnDigits,
+} from '../shared/bnUtils';
 import {
   OfficialA4Document,
   type OfficialA4DocumentHandle,
 } from './OfficialA4Document';
+import {
+  RegisterCoverPage,
+  RegisterTopsheetPages,
+} from './RegisterBookFrontMatter';
 
 interface RegistersViewProps {
   db: AllocationDatabase;
@@ -72,17 +90,50 @@ export const RegistersView: React.FC<RegistersViewProps> = ({
 }) => {
   const docRef = useRef<OfficialA4DocumentHandle>(null);
   const [showIconGrid, setShowIconGrid] = useState<boolean>(openTrigger === 0);
+
+  const defaultFy = useMemo(() => getEffectiveDefaultFy(db.officer), [db.officer]);
+  const [selectedFy, setSelectedFy] = useState<string>(() => defaultFy);
   const [startDate, setStartDate] = useState('');
   const [endDate, setEndDate] = useState('');
   const [searchQuery, setSearchQuery] = useState('');
   const [challanFilter, setChallanFilter] = useState<'ALL' | 'excess' | 'deficit'>('ALL');
   const [showFooterSig, setShowFooterSig] = useState(false);
+  const [showCoverPage, setShowCoverPage] = useState(true);
+  const [showTopsheet, setShowTopsheet] = useState(true);
 
   useEffect(() => {
     if (openTrigger > 0) {
       setShowIconGrid(false);
     }
   }, [openTrigger]);
+
+  // Keep selectedFy aligned if user changes default FY in Settings
+  useEffect(() => {
+    setSelectedFy(defaultFy);
+  }, [defaultFy]);
+
+  const fyOptions = useMemo(() => {
+    const dates = [
+      ...db.ministryAllocations.map((m) => m.memoDate),
+      ...db.dcAllocations.map((d) => d.dcMemoDate),
+      ...db.dealerSuballocations.map((s) => s.unoDate),
+      ...db.unoSuballocations.map((u) => u.unoDate),
+      ...db.doIssues.map((d) => d.issueDate),
+      ...db.challans.map((c) => c.challanDate),
+    ];
+    return listFiscalYearOptions(dates, db.officer);
+  }, [db]);
+
+  const effectiveRange = useMemo(() => {
+    if (startDate || endDate) {
+      return { start: startDate, end: endDate };
+    }
+    if (selectedFy && selectedFy !== 'ALL') {
+      const fyBounds = getFiscalYearRange(selectedFy, db.officer);
+      if (fyBounds) return { start: fyBounds.startIso, end: fyBounds.endIso };
+    }
+    return { start: '', end: '' };
+  }, [startDate, endDate, selectedFy, db.officer]);
 
   const registerItems = useMemo(
     () => REPORT_TEMPLATE_CATALOG.filter((item) => item.kind === 'register'),
@@ -92,13 +143,25 @@ export const RegistersView: React.FC<RegistersViewProps> = ({
   const template = db.templates[activeRegisterId];
 
   const built = useMemo(
-    () => buildRegisterData(activeRegisterId, db, startDate, endDate, template),
-    [activeRegisterId, db, startDate, endDate, template]
+    () =>
+      buildRegisterData(
+        activeRegisterId,
+        db,
+        effectiveRange.start,
+        effectiveRange.end,
+        template
+      ),
+    [activeRegisterId, db, effectiveRange.start, effectiveRange.end, template]
   );
 
-  const filteredRows = useMemo(() => {
+  const isSearchFiltered =
+    Boolean(searchQuery.trim()) || (activeRegisterId === 'reg-challan' && challanFilter !== 'ALL');
+
+  const finalBuilt = useMemo(() => {
+    if (!isSearchFiltered) return built;
     const q = searchQuery.trim().toLowerCase();
-    return built.rows.filter((r) => {
+    const matchingDataRows = built.rows.filter((r) => {
+      if (r.isSubtotalRow) return false;
       if (activeRegisterId === 'reg-challan' && challanFilter !== 'ALL') {
         if (challanFilter === 'excess' && !r.hasSignature) return false;
         if (challanFilter === 'deficit' && r.highlight !== 'deficit') return false;
@@ -108,15 +171,54 @@ export const RegistersView: React.FC<RegistersViewProps> = ({
         String(val || '').toLowerCase().includes(q)
       );
     });
-  }, [built.rows, searchQuery, activeRegisterId, challanFilter]);
 
+    return finalizeRegisterWithMonthlySummaries({
+      id: built.id,
+      title: built.title,
+      category: built.category,
+      columns: built.columns,
+      leaves: built.leaves,
+      mergeDepth: built.mergeDepth,
+      serialPerRow: built.serialPerRow,
+      colWidths: built.colWidths,
+      tableLayoutFixed: built.tableLayoutFixed,
+      dataRows: matchingDataRows,
+      hasChallanCols: Boolean(built.hasChallanCols),
+      isChallanLedger: Boolean(built.isChallanLedger),
+      isEp: activeRegisterId === 'reg-ep-rice' || activeRegisterId === 'reg-ep-wheat',
+    });
+  }, [built, isSearchFiltered, searchQuery, activeRegisterId, challanFilter]);
+
+  const dataRowCount = finalBuilt.coverSummary.totalEntries;
   const signedCount = useMemo(
-    () => filteredRows.filter((r) => r.hasSignature).length,
-    [filteredRows]
+    () => finalBuilt.rows.filter((r) => !r.isSubtotalRow && r.hasSignature).length,
+    [finalBuilt.rows]
   );
 
   const isChallan = activeRegisterId === 'reg-challan';
   const currentOrientation = template?.orientation || 'landscape';
+
+  const fiscalYearDisplay = useMemo(() => {
+    if (selectedFy === 'ALL') return 'সকল অর্থবছর';
+    return `${toBnDigits(selectedFy)} (${describeFiscalYearRulePeriod(db.officer)})`;
+  }, [selectedFy, db.officer]);
+
+  const periodDisplay = useMemo(() => {
+    if (effectiveRange.start && effectiveRange.end) {
+      return `${formatBnDate(effectiveRange.start)} হতে ${formatBnDate(effectiveRange.end)}`;
+    }
+    if (effectiveRange.start) return `${formatBnDate(effectiveRange.start)} হতে চলমান`;
+    if (effectiveRange.end) return `${formatBnDate(effectiveRange.end)} পর্যন্ত`;
+    return 'সম্পূর্ণ সংরক্ষিত সময়কাল';
+  }, [effectiveRange]);
+
+  const topsheetPageCount = useMemo(() => {
+    if (!showTopsheet || finalBuilt.monthlyTopsheet.length === 0) return 0;
+    const perPage = currentOrientation === 'landscape' ? 14 : 22;
+    return Math.ceil(finalBuilt.monthlyTopsheet.length / perPage);
+  }, [showTopsheet, finalBuilt.monthlyTopsheet.length, currentOrientation]);
+
+  const leadingPageCount = (showCoverPage ? 1 : 0) + topsheetPageCount;
 
   if (showIconGrid) {
     return (
@@ -126,11 +228,11 @@ export const RegistersView: React.FC<RegistersViewProps> = ({
             <div>
               <h2 className="text-base font-bold text-slate-900">সকল রেজিস্টার খাতা</h2>
               <p className="text-xs text-slate-500">
-                যেকোনো আইকনে ট্যাপ করলে সংশ্লিষ্ট রেজিস্টার পেজটি সরাসরি ওপেন হবে।
+                যেকোনো আইকনে ট্যাপ করলে সংশ্লিষ্ট রেজিস্টার বই (কাভার, মাসিক টপশিট ও মূল রেজিস্টার) ওপেন হবে।
               </p>
             </div>
             <span className="text-[11px] font-bold text-[#E2136E] tabular-nums shrink-0">
-              {formatBnInt(registerItems.length)}টি খাত
+              অর্থবছর: {selectedFy === 'ALL' ? 'সকল' : toBnDigits(selectedFy)} · {formatBnInt(registerItems.length)}টি খাত
             </span>
           </div>
 
@@ -172,7 +274,7 @@ export const RegistersView: React.FC<RegistersViewProps> = ({
 
   return (
     <div className="space-y-3 font-nikosh">
-      {/* Opened Register Compact Header & Symbol-Only Action Controls */}
+      {/* Opened Register Header, Fiscal Year Selector & Filters */}
       <div className="no-print rounded-2xl border border-slate-200 bg-white p-3.5 space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2">
@@ -189,15 +291,74 @@ export const RegistersView: React.FC<RegistersViewProps> = ({
             </h2>
           </div>
 
-          <div className="text-[11px] font-bold text-slate-700 bg-slate-50 border border-slate-200 rounded-lg px-2.5 py-1.5 tabular-nums">
-            সারি: {formatBnInt(filteredRows.length)} · স্বাক্ষরযুক্ত: {formatBnInt(signedCount)}
+          <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-bold text-slate-700 bg-slate-50 border border-slate-200 rounded-lg px-2.5 py-1.5 tabular-nums">
+            <span>সারি: {formatBnInt(dataRowCount)}</span>
+            <span>·</span>
+            <span>স্বাক্ষরযুক্ত: {formatBnInt(signedCount)}</span>
+            {!finalBuilt.isChallanLedger && (
+              <>
+                <span>·</span>
+                <span className="text-emerald-700">
+                  ডিও: {formatBnQty(finalBuilt.coverSummary.totalDoQty)} মে.টন
+                </span>
+              </>
+            )}
+            {finalBuilt.coverSummary.hasCardsAndOpeningCols && (
+              <>
+                <span>·</span>
+                <span className="text-indigo-700">
+                  কার্ড: {formatBnInt(finalBuilt.coverSummary.totalCardCount || 0)}টি
+                </span>
+                <span>·</span>
+                <span className="text-sky-700">
+                  প্রারম্ভিক মজুদ: {formatBnQty(finalBuilt.coverSummary.totalOpeningStockQty || 0)} মে.টন
+                </span>
+              </>
+            )}
+            {finalBuilt.hasChallanCols && (
+              <>
+                <span>·</span>
+                <span className="text-[#E2136E]">
+                  মূল চালান: {formatBnMoney(finalBuilt.coverSummary.totalMainChallanAmt)} ৳
+                </span>
+                <span>·</span>
+                <span className="text-amber-700">
+                  আয়কর: {formatBnMoney(finalBuilt.coverSummary.totalTaxChallanAmt)} ৳
+                </span>
+              </>
+            )}
           </div>
         </div>
 
-        {/* Date From (Left), Date To (Right) */}
-        <div className="grid grid-cols-2 items-end gap-2.5 pt-2 border-t border-slate-100 text-xs">
+        {/* Fiscal Year + Date Range */}
+        <div className="grid grid-cols-1 sm:grid-cols-3 items-end gap-2.5 pt-2 border-t border-slate-100 text-xs">
           <div>
-            <label className="block text-[11px] font-bold text-slate-600 mb-1">শুরু তারিখ</label>
+            <label className="flex items-center gap-1 text-[11px] font-bold text-slate-600 mb-1">
+              <Calendar className="h-3.5 w-3.5 text-[#E2136E]" />
+              <span>অর্থবছর (পৃথক রেকর্ড)</span>
+            </label>
+            <select
+              value={selectedFy}
+              onChange={(e) => {
+                setSelectedFy(e.target.value);
+                setStartDate('');
+                setEndDate('');
+              }}
+              className="w-full min-h-[42px] rounded-xl border border-slate-300 px-2.5 py-1.5 bg-white font-bold text-slate-900"
+            >
+              <option value="ALL">সকল অর্থবছর</option>
+              {fyOptions.map((fy) => (
+                <option key={fy} value={fy}>
+                  {toBnDigits(fy)} {fy === defaultFy ? '(ডিফল্ট)' : ''}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <div>
+            <label className="block text-[11px] font-bold text-slate-600 mb-1">
+              কাস্টম শুরু তারিখ
+            </label>
             <input
               type="date"
               value={startDate}
@@ -207,7 +368,9 @@ export const RegistersView: React.FC<RegistersViewProps> = ({
           </div>
 
           <div>
-            <label className="block text-[11px] font-bold text-slate-600 mb-1">শেষ তারিখ</label>
+            <label className="block text-[11px] font-bold text-slate-600 mb-1">
+              কাস্টম শেষ তারিখ
+            </label>
             <input
               type="date"
               value={endDate}
@@ -217,7 +380,7 @@ export const RegistersView: React.FC<RegistersViewProps> = ({
           </div>
         </div>
 
-        {/* Search, Challan Mismatch Filter & Footer Signature Toggle */}
+        {/* Search, Challan Filter & Book Binding Front-Matter Toggles */}
         <div className="flex flex-wrap items-center gap-2.5 pt-2 border-t border-slate-100 text-xs">
           <div className="relative flex-1 min-w-[180px]">
             <Search className="h-3.5 w-3.5 text-slate-400 absolute left-2.5 top-3" />
@@ -245,51 +408,103 @@ export const RegistersView: React.FC<RegistersViewProps> = ({
             </div>
           )}
 
-          {(startDate || endDate || searchQuery || challanFilter !== 'ALL') && (
+          {(startDate || endDate || searchQuery || challanFilter !== 'ALL' || selectedFy !== defaultFy) && (
             <button
               type="button"
               onClick={() => {
+                setSelectedFy(defaultFy);
                 setStartDate('');
                 setEndDate('');
                 setSearchQuery('');
                 setChallanFilter('ALL');
               }}
-              title="ফিল্টার রিসেট"
-              aria-label="ফিল্টার রিসেট"
+              title="ডিফল্ট ফিল্টারে ফিরুন"
+              aria-label="ডিফল্ট ফিল্টারে ফিরুন"
               className="min-h-[38px] inline-flex items-center gap-1 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 px-2.5 py-1.5 font-bold text-slate-700 cursor-pointer"
             >
               <RotateCcw className="h-3.5 w-3.5" />
             </button>
           )}
 
-          <label className="inline-flex items-center gap-1.5 text-xs font-bold text-slate-700 cursor-pointer ml-auto">
-            <input
-              type="checkbox"
-              checked={showFooterSig}
-              onChange={(e) => setShowFooterSig(e.target.checked)}
-              className="accent-[#E2136E]"
-            />
-            <span>পাতার নিচে কর্মকর্তার স্বাক্ষর</span>
-          </label>
+          <div className="flex flex-wrap items-center gap-3 ml-auto">
+            <label className="inline-flex items-center gap-1.5 text-xs font-bold text-slate-700 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={showCoverPage}
+                onChange={(e) => setShowCoverPage(e.target.checked)}
+                className="accent-[#E2136E]"
+              />
+              <span>বইয়ের কাভার পেজ</span>
+            </label>
+
+            <label className="inline-flex items-center gap-1.5 text-xs font-bold text-slate-700 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={showTopsheet}
+                onChange={(e) => setShowTopsheet(e.target.checked)}
+                className="accent-[#E2136E]"
+              />
+              <span>মাসিক টপশিট</span>
+            </label>
+
+            <label className="inline-flex items-center gap-1.5 text-xs font-bold text-slate-700 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={showFooterSig}
+                onChange={(e) => setShowFooterSig(e.target.checked)}
+                className="accent-[#E2136E]"
+              />
+              <span>পাতার নিচে স্বাক্ষর</span>
+            </label>
+          </div>
         </div>
       </div>
 
-      {/* Rendered A4 Register Document + Lightly Floating Single-Line Symbol-Only Export Bar */}
+      {/* Rendered A4 Bound Ledger (Cover + Monthly Topsheet + Detailed Register) */}
       <div className="relative">
         <OfficialA4Document
           ref={docRef}
           hideDefaultToolbar={true}
           template={template}
           officer={db.officer}
-          columns={built.columns}
-          leaves={built.leaves}
-          mergeDepth={built.mergeDepth}
+          columns={finalBuilt.columns}
+          leaves={finalBuilt.leaves}
+          mergeDepth={finalBuilt.mergeDepth}
           showSerialCol={true}
           serialColLabel="ক্রম"
-          serialPerRow={built.serialPerRow}
-          colWidths={built.colWidths}
-          tableLayoutFixed={built.tableLayoutFixed}
-          rows={filteredRows}
+          serialPerRow={finalBuilt.serialPerRow}
+          colWidths={finalBuilt.colWidths}
+          tableLayoutFixed={finalBuilt.tableLayoutFixed}
+          rows={finalBuilt.rows}
+          totalRow={finalBuilt.totalRow || null}
+          leadingPageCount={leadingPageCount}
+          leadingPages={
+            <>
+              {showCoverPage && (
+                <RegisterCoverPage
+                  regId={activeRegisterId}
+                  registerTitle={template.reportTitle || finalBuilt.title}
+                  template={template}
+                  officer={db.officer}
+                  fiscalYearLabelText={fiscalYearDisplay}
+                  periodLabelText={periodDisplay}
+                  coverSummary={finalBuilt.coverSummary}
+                  topsheet={finalBuilt.monthlyTopsheet}
+                />
+              )}
+              {showTopsheet && finalBuilt.monthlyTopsheet.length > 0 && (
+                <RegisterTopsheetPages
+                  registerTitle={template.reportTitle || finalBuilt.title}
+                  template={template}
+                  officer={db.officer}
+                  fiscalYearLabelText={fiscalYearDisplay}
+                  periodLabelText={periodDisplay}
+                  topsheet={finalBuilt.monthlyTopsheet}
+                  coverSummary={finalBuilt.coverSummary}
+                />
+              )}
+            </>
+          }
           showRecipientBlock={false}
           showIntroBlock={false}
           showCopyBlock={template.showCopyBlock}
@@ -299,7 +514,7 @@ export const RegistersView: React.FC<RegistersViewProps> = ({
               ? `স্বাক্ষরযুক্ত: ${formatBnInt(signedCount)}টি`
               : `ডিও সম্পন্ন: ${formatBnInt(signedCount)}টি`
           }
-          pdfFileName={`${activeRegisterId}-${new Date().toISOString().slice(0, 10)}.pdf`}
+          pdfFileName={`${activeRegisterId}-${selectedFy}-${new Date().toISOString().slice(0, 10)}.pdf`}
           onEditTemplate={() => onEditTemplate(activeRegisterId)}
         />
 
@@ -368,3 +583,4 @@ export const RegistersView: React.FC<RegistersViewProps> = ({
     </div>
   );
 };
+

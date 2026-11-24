@@ -52,6 +52,9 @@ import {
   formatBnInt,
   formatBnMoney,
   formatBnQty,
+  getEffectiveDefaultFy,
+  isDateInFiscalYear,
+  listFiscalYearOptions,
   memosLikelyMatch,
   normMemoNo,
   parseNum,
@@ -337,6 +340,7 @@ interface NormalizedOmsDealer {
   unionName: string;
   municipality: string;
   salesCenter: string;
+  cardCount: number;
   tcbCardCount: number;
 }
 
@@ -405,6 +409,12 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
   const [showCatGrid, setShowCatGrid] = useState(false);
   const [officeTab, setOfficeTab] = useState<OfficeTabKey>('ministry');
   const [showLoadedMinistryInDC, setShowLoadedMinistryInDC] = useState(true);
+  const fyOptions = useMemo(() => listFiscalYearOptions(db), [db]);
+  const defaultFy = useMemo(() => getEffectiveDefaultFy(db.officer), [db.officer]);
+  const [selectedFy, setSelectedFy] = useState<string>(() => getEffectiveDefaultFy(db.officer));
+  useEffect(() => {
+    setSelectedFy(defaultFy);
+  }, [defaultFy]);
   const [activeStep, setActiveStep] = useState<StepKey>(() => {
     if (lockedStage === 'dc') return meta.requiresDC ? 'dc' : 'sub';
     if (lockedStage === 'uno' || lockedStage === 'ucf') return 'sub';
@@ -613,15 +623,25 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
     Record<string, { selected: boolean; qty: string; presidentName?: string }>
   >({});
 
-  // Records strictly scoped to selectedCategory ONLY
+  // Records strictly scoped to selectedCategory & selectedFy
   const catMinistryList = useMemo(
-    () => db.ministryAllocations.filter((m) => m.category === selectedCategory),
-    [db.ministryAllocations, selectedCategory]
+    () =>
+      db.ministryAllocations.filter(
+        (m) =>
+          m.category === selectedCategory &&
+          (selectedFy === 'ALL' || isDateInFiscalYear(m.memoDate, selectedFy, db.officer))
+      ),
+    [db.ministryAllocations, selectedCategory, selectedFy, db.officer]
   );
 
   const catDCList = useMemo(
-    () => db.dcAllocations.filter((d) => d.category === selectedCategory),
-    [db.dcAllocations, selectedCategory]
+    () =>
+      db.dcAllocations.filter(
+        (d) =>
+          d.category === selectedCategory &&
+          (selectedFy === 'ALL' || isDateInFiscalYear(d.dcMemoDate, selectedFy, db.officer))
+      ),
+    [db.dcAllocations, selectedCategory, selectedFy, db.officer]
   );
 
   const availableMinistryMemos = useMemo(
@@ -909,6 +929,7 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
       unionName: d.unionName,
       municipality: d.municipality,
       salesCenter: d.salesCenter,
+      cardCount: Math.max(0, d.cardCount || 0),
       tcbCardCount: Math.max(0, d.tcbCardCount || 0),
     }));
 
@@ -923,6 +944,7 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
         unionName: d.unionName,
         municipality: '',
         salesCenter: d.salesCenter,
+        cardCount: Math.max(0, d.cardCount || 0),
         tcbCardCount: Math.max(0, d.tcbCardCount || 0),
       }));
       return [...omsRows, ...foodRows];
@@ -1044,18 +1066,33 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
                 selected: d.tcbCardCount > 0 || q > 0,
                 cards: d.tcbCardCount,
                 unused,
+                openingStockMt: unused > 0 ? round3(unused * 0.005).toFixed(3) : '',
                 qty: q.toFixed(3),
               };
               syncedMasterCardsRef.current[tcbKey] = d.tcbCardCount;
             }
           } else {
-            next[d.key] = prev[d.key] || {
-              selected: false,
-              cards: 0,
-              unused: 0,
-              qty: '1.000',
-              openingStockMt: '',
-            };
+            const omsKey = `oms:${d.key}`;
+            const prevEntry = prev[d.key];
+            const cardChanged = syncedMasterCardsRef.current[omsKey] !== d.cardCount;
+            if (prevEntry && !cardChanged) {
+              next[d.key] = prevEntry;
+            } else {
+              const unused = prevEntry?.unused ?? 0;
+              next[d.key] = {
+                selected: prevEntry?.selected ?? d.cardCount > 0,
+                cards: d.cardCount,
+                unused,
+                qty: prevEntry?.qty || '1.000',
+                openingStockMt:
+                  prevEntry?.openingStockMt !== undefined && prevEntry.openingStockMt !== ''
+                    ? prevEntry.openingStockMt
+                    : unused > 0
+                      ? round3(unused * 0.005).toFixed(3)
+                      : '',
+              };
+              syncedMasterCardsRef.current[omsKey] = d.cardCount;
+            }
           }
         }
         return next;
@@ -2302,12 +2339,20 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
 
   const activeSubFilterMemo = subSourceMemo || inspectedSubSourceMemo;
   const catDealerSubs = useMemo(() => {
-    return db.dealerSuballocations.filter((s) => s.category === selectedCategory);
-  }, [db.dealerSuballocations, selectedCategory]);
+    return db.dealerSuballocations.filter(
+      (s) =>
+        s.category === selectedCategory &&
+        (selectedFy === 'ALL' || isDateInFiscalYear(s.unoDate, selectedFy, db.officer))
+    );
+  }, [db.dealerSuballocations, selectedCategory, selectedFy, db.officer]);
 
   const catUnoSubs = useMemo(() => {
-    return db.unoSuballocations.filter((u) => u.category === selectedCategory);
-  }, [db.unoSuballocations, selectedCategory]);
+    return db.unoSuballocations.filter(
+      (u) =>
+        u.category === selectedCategory &&
+        (selectedFy === 'ALL' || isDateInFiscalYear(u.unoDate, selectedFy, db.officer))
+    );
+  }, [db.unoSuballocations, selectedCategory, selectedFy, db.officer]);
 
   const filteredSubDealerSubs = useMemo(() => {
     return catDealerSubs.filter(
@@ -2620,12 +2665,14 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
         .map((d) => {
           const st = dealerBatchState[d.id];
           const qty = parseNum(st.qty);
+          const openMt = st.unused > 0 ? round3(st.unused * 0.03) : 0;
           return {
             dealerName: d.dealerName,
             unionName: d.unionName,
             salesCenter: d.salesCenter,
             cardCount: st.cards,
             unusedCards: st.unused,
+            openingStock: openMt,
             allocationQty: qty,
             totalAmount: isSubKernel ? 0 : round2(qty * catRate.unitPrice),
             taxAmount: isSubKernel ? 0 : round2(qty * catRate.taxRate),
@@ -2648,23 +2695,23 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
     }
 
     if (meta.flowType === 'dealer_oms') {
-      const isTcbCat = selectedCategory === 'ওএমএস টিসিবি';
       const rows = filteredOmsDealers
         .filter((d) => dealerBatchState[d.key]?.selected && parseNum(dealerBatchState[d.key].qty) > 0)
         .map((d) => {
           const st = dealerBatchState[d.key];
           const qty = parseNum(st.qty);
-          const openMt = isTcbCat
-            ? st.unused > 0
-              ? round3(st.unused * 0.005)
-              : 0
-            : Math.max(0, round3(parseNum(st.openingStockMt || '0')));
+          const openMt =
+            st.openingStockMt !== undefined && st.openingStockMt !== ''
+              ? Math.max(0, round3(parseNum(st.openingStockMt)))
+              : st.unused > 0
+                ? round3(st.unused * 0.005)
+                : 0;
           return {
             dealerName: d.dealerName,
             unionName: d.areaType === 'পৌরসভা' ? d.municipality : d.unionName,
             salesCenter: d.salesCenter,
-            cardCount: isTcbCat ? Math.max(0, st.cards) : 0,
-            unusedCards: isTcbCat ? Math.max(0, st.unused) : 0,
+            cardCount: Math.max(0, st.cards),
+            unusedCards: Math.max(0, st.unused),
             openingStock: openMt,
             allocationQty: qty,
             totalAmount: isSubKernel ? 0 : round2(qty * catRate.unitPrice),
@@ -3107,12 +3154,14 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
 
   const allMinistryWithUsage = useMemo(
     () =>
-      db.ministryAllocations.map((m) => ({
-        item: m,
-        meta: CATEGORY_BY_NAME[m.category],
-        usage: getMinistryUsage(m.category, m.memoNo),
-      })),
-    [db.ministryAllocations, getMinistryUsage]
+      db.ministryAllocations
+        .filter((m) => selectedFy === 'ALL' || isDateInFiscalYear(m.memoDate, selectedFy, db.officer))
+        .map((m) => ({
+          item: m,
+          meta: CATEGORY_BY_NAME[m.category],
+          usage: getMinistryUsage(m.category, m.memoNo),
+        })),
+    [db.ministryAllocations, getMinistryUsage, selectedFy, db.officer]
   );
 
   const pendingDCMinistrySources = useMemo(
@@ -3125,12 +3174,14 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
 
   const allDCWithUsage = useMemo(
     () =>
-      db.dcAllocations.map((d) => ({
-        item: d,
-        meta: CATEGORY_BY_NAME[d.category],
-        usage: getDCUsage(d.category, d.dcMemo),
-      })),
-    [db.dcAllocations, getDCUsage]
+      db.dcAllocations
+        .filter((d) => selectedFy === 'ALL' || isDateInFiscalYear(d.dcMemoDate, selectedFy, db.officer))
+        .map((d) => ({
+          item: d,
+          meta: CATEGORY_BY_NAME[d.category],
+          usage: getDCUsage(d.category, d.dcMemo),
+        })),
+    [db.dcAllocations, getDCUsage, selectedFy, db.officer]
   );
 
   const officeUnoSources = useMemo(() => {
@@ -3264,6 +3315,21 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
           </div>
 
           <div className="flex items-center gap-1.5 shrink-0">
+            <select
+              value={selectedFy}
+              onChange={(e) => setSelectedFy(e.target.value)}
+              title="অর্থবছর অনুযায়ী রেকর্ড পৃথক করুন"
+              aria-label="অর্থবছর নির্বাচন"
+              className="h-10 rounded-xl border border-slate-200 bg-slate-50 px-2.5 text-xs font-bold text-slate-800 cursor-pointer"
+            >
+              <option value="ALL">সকল অর্থবছর</option>
+              {fyOptions.map((fy) => (
+                <option key={fy} value={fy}>
+                  {fy}
+                </option>
+              ))}
+            </select>
+
             <button
               type="button"
               onClick={() => {
@@ -6556,11 +6622,16 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
                                     ) : (
                                       <div className="divide-y divide-slate-200">
                                         {filteredOmsDealers.map((d) => {
+                                          const isTcbCat = selectedCategory === 'ওএমএস টিসিবি';
+                                          const defaultCards = isTcbCat ? d.tcbCardCount : d.cardCount;
                                           const st = dealerBatchState[d.key] || {
                                             selected: false,
-                                            cards: 0,
+                                            cards: defaultCards,
                                             unused: 0,
-                                            qty: '1.000',
+                                            qty: isTcbCat
+                                              ? round3(d.tcbCardCount * 0.005).toFixed(3)
+                                              : '1.000',
+                                            openingStockMt: '',
                                           };
                                           const q = parseNum(st.qty);
                                           const prevAlloc =
@@ -6638,174 +6709,149 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
                                                 </div>
                                               </div>
 
-                                              {selectedCategory === 'ওএমএস টিসিবি' ? (
-                                                <div className="grid grid-cols-3 gap-2">
-                                                  <div>
-                                                    <label className="block text-[10.5px] font-bold text-slate-600 mb-1">
-                                                      টিসিবি কার্ড
-                                                    </label>
-                                                    <input
-                                                      type="number"
-                                                      value={st.cards}
-                                                      onFocus={() =>
-                                                        setActiveDealerCell({ rowId: d.key, field: 'cards' })
-                                                      }
-                                                      onBlur={() =>
-                                                        setActiveDealerCell((cur) =>
-                                                          cur?.rowId === d.key ? null : cur
-                                                        )
-                                                      }
-                                                      onChange={(e) => {
-                                                        const cards = Math.max(0, parseNum(e.target.value));
-                                                        const effQty = round3(
-                                                          Math.max(0, cards - st.unused) * 0.005
-                                                        ).toFixed(3);
-                                                        setDealerBatchState((prev) => ({
-                                                          ...prev,
-                                                          [d.key]: {
-                                                            ...st,
-                                                            selected: cards > 0,
-                                                            cards,
-                                                            qty: effQty,
-                                                          },
-                                                        }));
-                                                      }}
-                                                      className="w-full min-h-[44px] rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-center text-sm font-bold text-slate-900"
-                                                    />
-                                                  </div>
-                                                  <div>
-                                                    <label className="block text-[10.5px] font-bold text-slate-600 mb-1">
-                                                      অবশিষ্ট কার্ড
-                                                    </label>
-                                                    <input
-                                                      type="number"
-                                                      value={st.unused}
-                                                      onFocus={() =>
-                                                        setActiveDealerCell({ rowId: d.key, field: 'unused' })
-                                                      }
-                                                      onBlur={() =>
-                                                        setActiveDealerCell((cur) =>
-                                                          cur?.rowId === d.key ? null : cur
-                                                        )
-                                                      }
-                                                      onChange={(e) => {
-                                                        const unused = Math.max(0, parseNum(e.target.value));
-                                                        const effQty = round3(
-                                                          Math.max(0, st.cards - unused) * 0.005
-                                                        ).toFixed(3);
-                                                        setDealerBatchState((prev) => ({
-                                                          ...prev,
-                                                          [d.key]: {
-                                                            ...st,
-                                                            unused,
-                                                            qty: effQty,
-                                                          },
-                                                        }));
-                                                      }}
-                                                      className="w-full min-h-[44px] rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-center text-sm font-bold text-slate-900"
-                                                    />
-                                                  </div>
-                                                  <div>
-                                                    <label className="block text-[10.5px] font-bold text-slate-600 mb-1">
-                                                      বরাদ্দ (মে.টন)
-                                                    </label>
-                                                    <input
-                                                      type="number"
-                                                      step="0.001"
-                                                      value={st.qty}
-                                                      onFocus={() =>
-                                                        setActiveDealerCell({ rowId: d.key, field: 'qty' })
-                                                      }
-                                                      onBlur={() =>
-                                                        setActiveDealerCell((cur) =>
-                                                          cur?.rowId === d.key ? null : cur
-                                                        )
-                                                      }
-                                                      onChange={(e) =>
-                                                        setDealerBatchState((prev) => ({
-                                                          ...prev,
-                                                          [d.key]: {
-                                                            ...st,
-                                                            selected: true,
-                                                            qty: e.target.value,
-                                                          },
-                                                        }))
-                                                      }
-                                                      className={`w-full rounded-lg text-right transition-all duration-150 focus:outline-none ${
-                                                        rowActive
-                                                          ? 'min-h-[54px] px-3 py-2 text-lg font-extrabold border-2 border-[#E2136E] bg-white ring-4 ring-[#E2136E]/15 shadow-sm text-[#E2136E]'
-                                                          : 'min-h-[44px] px-2.5 py-1.5 text-sm font-bold border border-slate-300 bg-white text-slate-900'
-                                                      }`}
-                                                    />
-                                                  </div>
+                                              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                                                <div>
+                                                  <label className="block text-[10.5px] font-bold text-slate-600 mb-1">
+                                                    {selectedCategory === 'ওএমএস টিসিবি' ? 'টিসিবি কার্ড' : 'মূল কার্ড সংখ্যা'}
+                                                  </label>
+                                                  <input
+                                                    type="number"
+                                                    min={0}
+                                                    value={st.cards}
+                                                    onFocus={() =>
+                                                      setActiveDealerCell({ rowId: d.key, field: 'cards' })
+                                                    }
+                                                    onBlur={() =>
+                                                      setActiveDealerCell((cur) =>
+                                                        cur?.rowId === d.key ? null : cur
+                                                      )
+                                                    }
+                                                    onChange={(e) => {
+                                                      const cards = Math.max(0, parseNum(e.target.value));
+                                                      const effQty =
+                                                        selectedCategory === 'ওএমএস টিসিবি'
+                                                          ? round3(Math.max(0, cards - st.unused) * 0.005).toFixed(3)
+                                                          : st.qty;
+                                                      setDealerBatchState((prev) => ({
+                                                        ...prev,
+                                                        [d.key]: {
+                                                          ...st,
+                                                          selected: cards > 0 ? true : st.selected,
+                                                          cards,
+                                                          qty: effQty,
+                                                        },
+                                                      }));
+                                                    }}
+                                                    className="w-full min-h-[44px] rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-center text-sm font-bold text-slate-900"
+                                                  />
                                                 </div>
-                                              ) : (
-                                                <div className="grid grid-cols-2 gap-2">
-                                                  <div>
-                                                    <label className="block text-[11px] font-bold text-slate-600 mb-1">
-                                                      প্রারম্ভিক মজুদ (মে.টন)
-                                                    </label>
-                                                    <input
-                                                      type="number"
-                                                      step="0.001"
-                                                      min="0"
-                                                      value={st.openingStockMt ?? ''}
-                                                      placeholder="০.০০০"
-                                                      onFocus={() =>
-                                                        setActiveDealerCell({ rowId: d.key, field: 'opening' })
-                                                      }
-                                                      onBlur={() =>
-                                                        setActiveDealerCell((cur) =>
-                                                          cur?.rowId === d.key ? null : cur
-                                                        )
-                                                      }
-                                                      onChange={(e) =>
-                                                        setDealerBatchState((prev) => ({
-                                                          ...prev,
-                                                          [d.key]: {
-                                                            ...st,
-                                                            openingStockMt: e.target.value,
-                                                          },
-                                                        }))
-                                                      }
-                                                      className="w-full min-h-[46px] px-3 py-2 text-base font-bold rounded-lg border border-slate-300 bg-white text-right text-slate-900"
-                                                    />
-                                                  </div>
-                                                  <div>
-                                                    <label className="block text-[11px] font-bold text-slate-600 mb-1">
-                                                      বরাদ্দ (মে.টন)
-                                                    </label>
-                                                    <input
-                                                      type="number"
-                                                      step="0.001"
-                                                      value={st.qty}
-                                                      onFocus={() =>
-                                                        setActiveDealerCell({ rowId: d.key, field: 'qty' })
-                                                      }
-                                                      onBlur={() =>
-                                                        setActiveDealerCell((cur) =>
-                                                          cur?.rowId === d.key ? null : cur
-                                                        )
-                                                      }
-                                                      onChange={(e) =>
-                                                        setDealerBatchState((prev) => ({
-                                                          ...prev,
-                                                          [d.key]: {
-                                                            ...st,
-                                                            selected: true,
-                                                            qty: e.target.value,
-                                                          },
-                                                        }))
-                                                      }
-                                                      className={`w-full rounded-lg text-right transition-all duration-150 focus:outline-none ${
-                                                        rowActive
-                                                          ? 'min-h-[54px] px-3.5 py-2.5 text-lg font-extrabold border-2 border-[#E2136E] bg-white ring-4 ring-[#E2136E]/15 shadow-sm text-[#E2136E]'
-                                                          : 'min-h-[46px] px-3 py-2 text-base font-bold border border-slate-300 bg-white text-slate-900'
-                                                      }`}
-                                                    />
-                                                  </div>
+                                                <div>
+                                                  <label className="block text-[10.5px] font-bold text-slate-600 mb-1">
+                                                    অবশিষ্ট কার্ড (বিক্রয় শেষে)
+                                                  </label>
+                                                  <input
+                                                    type="number"
+                                                    min={0}
+                                                    value={st.unused}
+                                                    onFocus={() =>
+                                                      setActiveDealerCell({ rowId: d.key, field: 'unused' })
+                                                    }
+                                                    onBlur={() =>
+                                                      setActiveDealerCell((cur) =>
+                                                        cur?.rowId === d.key ? null : cur
+                                                      )
+                                                    }
+                                                    onChange={(e) => {
+                                                      const unused = Math.max(0, parseNum(e.target.value));
+                                                      const autoOpen =
+                                                        unused > 0 ? round3(unused * 0.005).toFixed(3) : '0.000';
+                                                      const effQty =
+                                                        selectedCategory === 'ওএমএস টিসিবি'
+                                                          ? round3(Math.max(0, st.cards - unused) * 0.005).toFixed(3)
+                                                          : st.qty;
+                                                      setDealerBatchState((prev) => ({
+                                                        ...prev,
+                                                        [d.key]: {
+                                                          ...st,
+                                                          unused,
+                                                          openingStockMt: autoOpen,
+                                                          qty: effQty,
+                                                        },
+                                                      }));
+                                                    }}
+                                                    className="w-full min-h-[44px] rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-center text-sm font-bold text-amber-800"
+                                                  />
                                                 </div>
-                                              )}
+                                                <div>
+                                                  <label className="block text-[10.5px] font-bold text-slate-600 mb-1">
+                                                    প্রারম্ভিক মজুদ (মে.টন)
+                                                  </label>
+                                                  <input
+                                                    type="number"
+                                                    step="0.001"
+                                                    min="0"
+                                                    value={
+                                                      st.openingStockMt !== undefined && st.openingStockMt !== ''
+                                                        ? st.openingStockMt
+                                                        : st.unused > 0
+                                                          ? round3(st.unused * 0.005).toFixed(3)
+                                                          : ''
+                                                    }
+                                                    placeholder="০.০০০"
+                                                    onFocus={() =>
+                                                      setActiveDealerCell({ rowId: d.key, field: 'opening' })
+                                                    }
+                                                    onBlur={() =>
+                                                      setActiveDealerCell((cur) =>
+                                                        cur?.rowId === d.key ? null : cur
+                                                      )
+                                                    }
+                                                    onChange={(e) =>
+                                                      setDealerBatchState((prev) => ({
+                                                        ...prev,
+                                                        [d.key]: {
+                                                          ...st,
+                                                          openingStockMt: e.target.value,
+                                                        },
+                                                      }))
+                                                    }
+                                                    className="w-full min-h-[44px] px-2.5 py-1.5 text-sm font-bold rounded-lg border border-slate-300 bg-white text-right text-slate-900"
+                                                  />
+                                                </div>
+                                                <div>
+                                                  <label className="block text-[10.5px] font-bold text-slate-600 mb-1">
+                                                    বরাদ্দ (মে.টন)
+                                                  </label>
+                                                  <input
+                                                    type="number"
+                                                    step="0.001"
+                                                    value={st.qty}
+                                                    onFocus={() =>
+                                                      setActiveDealerCell({ rowId: d.key, field: 'qty' })
+                                                    }
+                                                    onBlur={() =>
+                                                      setActiveDealerCell((cur) =>
+                                                        cur?.rowId === d.key ? null : cur
+                                                      )
+                                                    }
+                                                    onChange={(e) =>
+                                                      setDealerBatchState((prev) => ({
+                                                        ...prev,
+                                                        [d.key]: {
+                                                          ...st,
+                                                          selected: true,
+                                                          qty: e.target.value,
+                                                        },
+                                                      }))
+                                                    }
+                                                    className={`w-full rounded-lg text-right transition-all duration-150 focus:outline-none ${
+                                                      rowActive
+                                                        ? 'min-h-[54px] px-3 py-2 text-lg font-extrabold border-2 border-[#E2136E] bg-white ring-4 ring-[#E2136E]/15 shadow-sm text-[#E2136E]'
+                                                        : 'min-h-[44px] px-2.5 py-1.5 text-sm font-bold border border-slate-300 bg-white text-slate-900'
+                                                    }`}
+                                                  />
+                                                </div>
+                                              </div>
                                             </div>
                                           );
                                         })}
@@ -7288,12 +7334,13 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
                                                   for (const d of filteredOmsDealers) {
                                                     const cur = next[d.key] || {
                                                       selected: checked,
-                                                      cards: selectedCategory === 'ওএমএস টিসিবি' ? d.tcbCardCount : 0,
+                                                      cards: selectedCategory === 'ওএমএস টিসিবি' ? d.tcbCardCount : d.cardCount,
                                                       unused: 0,
                                                       qty:
                                                         selectedCategory === 'ওএমএস টিসিবি'
                                                           ? round3(d.tcbCardCount * 0.005).toFixed(3)
                                                           : '1.000',
+                                                      openingStockMt: '',
                                                     };
                                                     next[d.key] = { ...cur, selected: checked };
                                                   }
@@ -7306,21 +7353,16 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
                                         </th>
                                         <th className="py-2.5 px-2.5 text-left">এলাকা ও ইউনিয়ন/পৌরসভা</th>
                                         <th className="py-2.5 px-2.5 text-left">ডিলারের নাম ও কেন্দ্র</th>
-                                        {selectedCategory === 'ওএমএস টিসিবি' ? (
-                                          <>
-                                            <th className="py-2.5 px-2.5 text-center min-w-[110px] w-28">
-                                              টিসিবি কার্ড
-                                            </th>
-                                            <th className="py-2.5 px-2.5 text-center min-w-[110px] w-28">
-                                              অবশিষ্ট কার্ড
-                                            </th>
-                                          </>
-                                        ) : (
-                                          <th className="py-2.5 px-2.5 text-right min-w-[130px] w-36">
-                                            প্রারম্ভিক মজুদ (মে.টন)
-                                          </th>
-                                        )}
-                                        <th className="py-2.5 px-2.5 text-right min-w-[140px] w-40">বরাদ্দ (মে.টন)</th>
+                                        <th className="py-2.5 px-2.5 text-center min-w-[96px] w-24">
+                                          {selectedCategory === 'ওএমএস টিসিবি' ? 'টিসিবি কার্ড' : 'কার্ড সংখ্যা'}
+                                        </th>
+                                        <th className="py-2.5 px-2.5 text-center min-w-[96px] w-24">
+                                          অবশিষ্ট কার্ড
+                                        </th>
+                                        <th className="py-2.5 px-2.5 text-right min-w-[115px] w-32">
+                                          প্রারম্ভিক মজুদ (মে.টন)
+                                        </th>
+                                        <th className="py-2.5 px-2.5 text-right min-w-[130px] w-36">বরাদ্দ (মে.টন)</th>
                                         <th className="py-2.5 px-2.5 text-right">মোট টাকা</th>
                                         {catRate.taxRate > 0 && (
                                           <th className="py-2.5 px-2.5 text-right">আয়কর</th>
@@ -7331,10 +7373,7 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
                                       {filteredOmsDealers.length === 0 ? (
                                         <tr>
                                           <td
-                                            colSpan={
-                                              (selectedCategory === 'ওএমএস টিসিবি' ? 7 : 6) +
-                                              (catRate.taxRate > 0 ? 1 : 0)
-                                            }
+                                            colSpan={8 + (catRate.taxRate > 0 ? 1 : 0)}
                                             className="py-6 text-center text-slate-500"
                                           >
                                             কোনো ডিলার পাওয়া যায়নি। সেটিংস থেকে ডিলার তালিকা যোগ করুন।
@@ -7345,7 +7384,7 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
                                           const isTcbCat = selectedCategory === 'ওএমএস টিসিবি';
                                           const st = dealerBatchState[d.key] || {
                                             selected: false,
-                                            cards: isTcbCat ? d.tcbCardCount : 0,
+                                            cards: isTcbCat ? d.tcbCardCount : d.cardCount,
                                             unused: 0,
                                             qty: isTcbCat
                                               ? round3(d.tcbCardCount * 0.005).toFixed(3)
@@ -7414,97 +7453,103 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
                                                   </div>
                                                 )}
                                               </td>
-                                              {isTcbCat ? (
-                                                <>
-                                                  <td className="py-2 px-2">
-                                                    <input
-                                                      type="number"
-                                                      value={st.cards}
-                                                      onFocus={() =>
-                                                        setActiveDealerCell({ rowId: d.key, field: 'cards' })
-                                                      }
-                                                      onBlur={() =>
-                                                        setActiveDealerCell((cur) =>
-                                                          cur?.rowId === d.key ? null : cur
-                                                        )
-                                                      }
-                                                      onChange={(e) => {
-                                                        const cards = Math.max(0, parseNum(e.target.value));
-                                                        const effQty = round3(
-                                                          Math.max(0, cards - st.unused) * 0.005
-                                                        ).toFixed(3);
-                                                        setDealerBatchState((prev) => ({
-                                                          ...prev,
-                                                          [d.key]: {
-                                                            ...st,
-                                                            selected: cards > 0,
-                                                            cards,
-                                                            qty: effQty,
-                                                          },
-                                                        }));
-                                                      }}
-                                                      className="w-full min-h-[42px] rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-center text-sm font-bold"
-                                                    />
-                                                  </td>
-                                                  <td className="py-2 px-2">
-                                                    <input
-                                                      type="number"
-                                                      value={st.unused}
-                                                      onFocus={() =>
-                                                        setActiveDealerCell({ rowId: d.key, field: 'unused' })
-                                                      }
-                                                      onBlur={() =>
-                                                        setActiveDealerCell((cur) =>
-                                                          cur?.rowId === d.key ? null : cur
-                                                        )
-                                                      }
-                                                      onChange={(e) => {
-                                                        const unused = Math.max(0, parseNum(e.target.value));
-                                                        const effQty = round3(
-                                                          Math.max(0, st.cards - unused) * 0.005
-                                                        ).toFixed(3);
-                                                        setDealerBatchState((prev) => ({
-                                                          ...prev,
-                                                          [d.key]: {
-                                                            ...st,
-                                                            unused,
-                                                            qty: effQty,
-                                                          },
-                                                        }));
-                                                      }}
-                                                      className="w-full min-h-[42px] rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-center text-sm font-bold"
-                                                    />
-                                                  </td>
-                                                </>
-                                              ) : (
-                                                <td className="py-2 px-2">
-                                                  <input
-                                                    type="number"
-                                                    step="0.001"
-                                                    min="0"
-                                                    value={st.openingStockMt ?? ''}
-                                                    placeholder="০.০০০"
-                                                    onFocus={() =>
-                                                      setActiveDealerCell({ rowId: d.key, field: 'opening' })
-                                                    }
-                                                    onBlur={() =>
-                                                      setActiveDealerCell((cur) =>
-                                                        cur?.rowId === d.key ? null : cur
-                                                      )
-                                                    }
-                                                    onChange={(e) =>
-                                                      setDealerBatchState((prev) => ({
-                                                        ...prev,
-                                                        [d.key]: {
-                                                          ...st,
-                                                          openingStockMt: e.target.value,
-                                                        },
-                                                      }))
-                                                    }
-                                                    className="w-full min-h-[42px] rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-right text-sm font-bold"
-                                                  />
-                                                </td>
-                                              )}
+                                              <td className="py-2 px-2">
+                                                <input
+                                                  type="number"
+                                                  min={0}
+                                                  value={st.cards}
+                                                  onFocus={() =>
+                                                    setActiveDealerCell({ rowId: d.key, field: 'cards' })
+                                                  }
+                                                  onBlur={() =>
+                                                    setActiveDealerCell((cur) =>
+                                                      cur?.rowId === d.key ? null : cur
+                                                    )
+                                                  }
+                                                  onChange={(e) => {
+                                                    const cards = Math.max(0, parseNum(e.target.value));
+                                                    const effQty = isTcbCat
+                                                      ? round3(Math.max(0, cards - st.unused) * 0.005).toFixed(3)
+                                                      : st.qty;
+                                                    setDealerBatchState((prev) => ({
+                                                      ...prev,
+                                                      [d.key]: {
+                                                        ...st,
+                                                        selected: cards > 0 ? true : st.selected,
+                                                        cards,
+                                                        qty: effQty,
+                                                      },
+                                                    }));
+                                                  }}
+                                                  className="w-full min-h-[42px] rounded-lg border border-slate-300 bg-white px-2 py-1.5 text-center text-sm font-bold"
+                                                />
+                                              </td>
+                                              <td className="py-2 px-2">
+                                                <input
+                                                  type="number"
+                                                  min={0}
+                                                  value={st.unused}
+                                                  onFocus={() =>
+                                                    setActiveDealerCell({ rowId: d.key, field: 'unused' })
+                                                  }
+                                                  onBlur={() =>
+                                                    setActiveDealerCell((cur) =>
+                                                      cur?.rowId === d.key ? null : cur
+                                                    )
+                                                  }
+                                                  onChange={(e) => {
+                                                    const unused = Math.max(0, parseNum(e.target.value));
+                                                    const autoOpen =
+                                                      unused > 0 ? round3(unused * 0.005).toFixed(3) : '0.000';
+                                                    const effQty = isTcbCat
+                                                      ? round3(Math.max(0, st.cards - unused) * 0.005).toFixed(3)
+                                                      : st.qty;
+                                                    setDealerBatchState((prev) => ({
+                                                      ...prev,
+                                                      [d.key]: {
+                                                        ...st,
+                                                        unused,
+                                                        openingStockMt: autoOpen,
+                                                        qty: effQty,
+                                                      },
+                                                    }));
+                                                  }}
+                                                  className="w-full min-h-[42px] rounded-lg border border-slate-300 bg-white px-2 py-1.5 text-center text-sm font-bold text-amber-800"
+                                                />
+                                              </td>
+                                              <td className="py-2 px-2">
+                                                <input
+                                                  type="number"
+                                                  step="0.001"
+                                                  min="0"
+                                                  value={
+                                                    st.openingStockMt !== undefined && st.openingStockMt !== ''
+                                                      ? st.openingStockMt
+                                                      : st.unused > 0
+                                                        ? round3(st.unused * 0.005).toFixed(3)
+                                                        : ''
+                                                  }
+                                                  placeholder="০.০০০"
+                                                  onFocus={() =>
+                                                    setActiveDealerCell({ rowId: d.key, field: 'opening' })
+                                                  }
+                                                  onBlur={() =>
+                                                    setActiveDealerCell((cur) =>
+                                                      cur?.rowId === d.key ? null : cur
+                                                    )
+                                                  }
+                                                  onChange={(e) =>
+                                                    setDealerBatchState((prev) => ({
+                                                      ...prev,
+                                                      [d.key]: {
+                                                        ...st,
+                                                        openingStockMt: e.target.value,
+                                                      },
+                                                    }))
+                                                  }
+                                                  className="w-full min-h-[42px] rounded-lg border border-slate-300 bg-white px-2 py-1.5 text-right text-sm font-bold"
+                                                />
+                                              </td>
                                               <td className="py-2 px-2">
                                                 <input
                                                   type="number"

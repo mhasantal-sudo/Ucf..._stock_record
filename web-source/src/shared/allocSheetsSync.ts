@@ -221,7 +221,7 @@ export const ALLOC_SHEET_TABS = {
   omsDealers: {
     name: 'OMS_Dealer',
     aliases: ['oms_dealer', 'omsdealer', 'dealer_oms', 'oms_dealers', 'dealers_oms', 'ওএমএস_ডিলার'],
-    headers: ['id', 'dealerName', 'fatherName', 'nid', 'mobile', 'areaType', 'unionName', 'municipality', 'salesCenter', 'poNo', 'poDate', 'bankName', 'amount', 'supervisorName', 'supervisorDesignation', 'supervisorMobile', 'tcbCardCount'],
+    headers: ['id', 'dealerName', 'fatherName', 'nid', 'mobile', 'areaType', 'unionName', 'municipality', 'salesCenter', 'poNo', 'poDate', 'bankName', 'amount', 'supervisorName', 'supervisorDesignation', 'supervisorMobile', 'tcbCardCount', 'cardCount'],
   },
   chairmen: {
     name: 'Chairman',
@@ -1447,6 +1447,7 @@ export function buildAllocationDbFromRawTables(
         unionName: pickField(o, ['unionname', 'union', 'ইউনিয়নেরনাম', 'ইউনিয়ন']),
         municipality: pickField(o, ['municipality', 'পৌরসভা']),
         salesCenter: pickField(o, ['salescenter', 'center', 'বিক্রয়কেন্দ্র', 'কেন্দ্র']),
+        cardCount: pickNum(o, ['cardcount', 'cards', 'কার্ড', 'কার্ডসংখ্যা', 'মূলকার্ড']) || undefined,
         tcbCardCount: pickNum(o, ['tcbcardcount', 'tcbcards', 'টিসিবিকার্ড', 'টিসিপিকার্ড', 'টিসিবিকার্ডসংখ্যা']),
         poNo: pickField(o, ['pono', 'পেঅর্ডারনং']),
         poDate: parseDateStr(pickField(o, ['podate']), omsPoDatePref),
@@ -4130,6 +4131,7 @@ const TAB_COLUMN_ALIASES: Record<AllocationTabKey, Record<string, string[]>> = {
     supervisorName: ['supervisorname', 'তদারকিকর্মকর্তা'],
     supervisorDesignation: ['supervisordesignation', 'পদবি', 'পদবী'],
     supervisorMobile: ['supervisormobile'],
+    cardCount: ['cardcount', 'cards', 'কার্ড', 'কার্ডসংখ্যা', 'মূলকার্ড'],
     tcbCardCount: ['tcbcardcount', 'tcbcards', 'টিসিবিকার্ড', 'টিসিপিকার্ড', 'টিসিবিকার্ডসংখ্যা'],
   },
   chairmen: {
@@ -5936,6 +5938,7 @@ export function buildAllocationSheetPayloads(
           r.supervisorDesignation,
           r.supervisorMobile,
           r.tcbCardCount ?? 0,
+          r.cardCount ?? 0,
         ]),
       ],
     },

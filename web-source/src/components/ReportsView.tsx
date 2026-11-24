@@ -56,8 +56,12 @@ import {
   formatBnInt,
   formatBnMoney,
   formatBnQty,
+  getEffectiveDefaultFy,
+  getFiscalYearRange,
   isChallanOnOrBeforeDo,
+  isDateInFiscalYear,
   isSamePartyName,
+  listFiscalYearOptions,
   normChallanNo,
   normDoNo,
   normMemoNo,
@@ -256,11 +260,67 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
   const [activeParent, setActiveParent] = useState<ReportParentGroup>(() =>
     findGroupForReport(activeReportId)
   );
+  const defaultFy = useMemo(() => getEffectiveDefaultFy(db.officer), [db.officer]);
+  const [selectedFy, setSelectedFy] = useState<string>(() => defaultFy);
   const [month0, setMonth0] = useState(now.getMonth());
   const [year, setYear] = useState(now.getFullYear());
   const [selectedFoodMemo, setSelectedFoodMemo] = useState('');
   const [selectedOmsMemo, setSelectedOmsMemo] = useState('');
   const [foodKernelMode, setFoodKernelMode] = useState<'without_kernel' | 'with_kernel'>('without_kernel');
+
+  useEffect(() => {
+    setSelectedFy(defaultFy);
+  }, [defaultFy]);
+
+  const fyOptions = useMemo(() => {
+    const dates = [
+      ...db.ministryAllocations.map((m) => m.memoDate),
+      ...db.dcAllocations.map((d) => d.dcMemoDate),
+      ...db.dealerSuballocations.map((s) => s.unoDate),
+      ...db.unoSuballocations.map((u) => u.unoDate),
+      ...db.doIssues.map((d) => d.issueDate),
+    ];
+    return listFiscalYearOptions(dates, db.officer);
+  }, [db]);
+
+  const fyDb = useMemo(() => {
+    if (!selectedFy || selectedFy === 'ALL') return db;
+    const fyBounds = getFiscalYearRange(selectedFy, db.officer);
+    if (!fyBounds) return db;
+    const dcDateByMemo = new Map<string, string>();
+    for (const d of db.dcAllocations) {
+      const key = `${d.category}|${String(d.dcMemo || '').trim().toLowerCase()}`;
+      if (d.dcMemoDate && !dcDateByMemo.has(key)) {
+        dcDateByMemo.set(key, d.dcMemoDate);
+      }
+    }
+    return {
+      ...db,
+      ministryAllocations: db.ministryAllocations.filter((m) =>
+        isDateInFiscalYear(m.memoDate, selectedFy, db.officer)
+      ),
+      dcAllocations: db.dcAllocations.filter((d) =>
+        isDateInFiscalYear(d.dcMemoDate, selectedFy, db.officer)
+      ),
+      dealerSuballocations: db.dealerSuballocations.filter((s) =>
+        isDateInFiscalYear(s.unoDate, selectedFy, db.officer)
+      ),
+      unoSuballocations: db.unoSuballocations.filter((u) =>
+        isDateInFiscalYear(u.unoDate, selectedFy, db.officer)
+      ),
+      projects: db.projects.filter((p) => {
+        const key = `${p.category}|${String(p.dcMemo || '').trim().toLowerCase()}`;
+        const dt = dcDateByMemo.get(key) || p.createdAt;
+        return isDateInFiscalYear(dt, selectedFy, db.officer);
+      }),
+      doIssues: db.doIssues.filter((d) =>
+        isDateInFiscalYear(d.issueDate, selectedFy, db.officer)
+      ),
+      challans: db.challans.filter((c) =>
+        isDateInFiscalYear(c.challanDate, selectedFy, db.officer)
+      ),
+    };
+  }, [db, selectedFy]);
 
   const doIssueCols = useMemo<string[]>(
     () => [
@@ -324,7 +384,7 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
   const colLabel = (key: string, def: string) => template.columnLabels[key]?.trim() || def;
 
   const pendingAllocRows = useMemo(() => {
-    const summary = buildAllocationSummaryReport(db, 'ALL');
+    const summary = buildAllocationSummaryReport(fyDb, 'ALL');
     return summary.rows.filter(
       (r) =>
         r.ministryQty > r.doQty + 0.0005 ||
@@ -333,7 +393,7 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
         r.projectQty > r.doQty + 0.0005 ||
         r.unissuedQty > 0.0005
     );
-  }, [db]);
+  }, [fyDb]);
 
   const foodMemos = useMemo(
     () => buildFoodAllocOrderMemos(db, month0, year),
@@ -531,7 +591,13 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
     };
 
     if (activeReportId === 'monthly-dist') {
-      const rep = buildMonthlyDistributionReport(db, month0, year, 'ALL');
+      const rep = buildMonthlyDistributionReport(
+        db,
+        month0,
+        year,
+        'ALL',
+        db.officer?.fiscalYearStartMonth
+      );
       const cPrevR: DocColumnLeaf = { key: 'pr', label: colLabel('pr', 'চাল'), align: 'right' };
       const cPrevW: DocColumnLeaf = { key: 'pw', label: colLabel('pw', 'গম'), align: 'right' };
       const cPrevA: DocColumnLeaf = { key: 'pa', label: colLabel('pa', 'আটা'), align: 'right' };
@@ -638,7 +704,7 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
     }
 
     if (activeReportId === 'alloc-summary') {
-      const sum = buildAllocationSummaryReport(db, 'ALL');
+      const sum = buildAllocationSummaryReport(fyDb, 'ALL');
       const leaves: DocColumnLeaf[] = [
         { key: 'cat', label: colLabel('cat', 'খাতের নাম'), align: 'left' },
         { key: 'grain', label: colLabel('grain', 'শস্য'), align: 'center' },
@@ -649,7 +715,7 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
         { key: 'remaining', label: colLabel('remaining', 'অবশিষ্ট / বাকি'), align: 'right' },
       ];
       return {
-        subjectResolved: resolvePlaceholders(template.subject),
+        subjectResolved: `${resolvePlaceholders(template.subject)}${selectedFy !== 'ALL' ? ` (অর্থবছর: ${toBnDigits(selectedFy)})` : ' (সকল অর্থবছর)'}`,
         introResolved: resolvePlaceholders(template.introText),
         columns: leaves.map((l) => ({ label: l.label, leaf: l })),
         leaves,
@@ -761,7 +827,12 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
     }
 
     if (activeReportId === 'monthly-ep') {
-      const rep = buildEPRationReport(db, month0, year);
+      const rep = buildEPRationReport(
+        db,
+        month0,
+        year,
+        db.officer?.fiscalYearStartMonth
+      );
       const cInst: DocColumnLeaf = {
         key: 'inst',
         label: colLabel('inst', 'বিশেষ জরুরী গ্রাহক (ইপি)'),
@@ -1481,6 +1552,8 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
   }, [
     activeReportId,
     db,
+    fyDb,
+    selectedFy,
     month0,
     year,
     foodOrderData,
@@ -1498,7 +1571,7 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
 
   const yearOptions = useMemo(() => {
     const cur = new Date().getFullYear();
-    return [cur - 2, cur - 1, cur, cur + 1];
+    return [cur - 3, cur - 2, cur - 1, cur, cur + 1, cur + 2];
   }, []);
 
   const currentGroupConfig = useMemo(
@@ -1698,9 +1771,29 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
           })}
         </div>
 
-        {/* Minimal Selection Controls: ONLY Month, Year, and Suballocation Memo */}
-        {(showMonthYearRow || isAllocOrder) && (
+        {/* Minimal Selection Controls: Month, Year, Fiscal Year and Suballocation Memo */}
+        {(showMonthYearRow || isAllocOrder || activeReportId === 'alloc-summary') && (
           <div className="space-y-2.5 pt-2 border-t border-slate-100 text-xs">
+            {activeReportId === 'alloc-summary' && (
+              <div>
+                <label className="block text-[11px] font-bold text-slate-600 mb-1">
+                  অর্থবছর (পৃথক বরাদ্দ ও বিতরণ স্থিতি)
+                </label>
+                <select
+                  value={selectedFy}
+                  onChange={(e) => setSelectedFy(e.target.value)}
+                  className="w-full sm:max-w-xs min-h-[42px] rounded-xl border border-slate-300 px-3 py-1.5 bg-white font-bold"
+                >
+                  <option value="ALL">সকল অর্থবছর</option>
+                  {fyOptions.map((fy) => (
+                    <option key={fy} value={fy}>
+                      {toBnDigits(fy)} {fy === defaultFy ? '(ডিফল্ট)' : ''}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
+
             {showMonthYearRow && (
               <div className="grid grid-cols-2 gap-2.5">
                 <div>

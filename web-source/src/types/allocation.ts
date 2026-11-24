@@ -448,6 +448,7 @@ export interface OMSDealer {
   unionName: string;
   municipality: string;
   salesCenter: string;
+  cardCount?: number;
   tcbCardCount?: number;
   poNo: string;
   poDate: string;
@@ -532,6 +533,15 @@ export interface OfficerProfileSettings {
   uiFontScale?: number;
   registerSignatureHeightPx?: number;
   reportSignatureHeightPx?: number;
+  leftLogoUrl?: string;
+  rightLogoUrl?: string;
+  logoSizePx?: number;
+  showLogosInRegisters?: boolean;
+  showLogosInReports?: boolean;
+  fiscalYearStartMonth?: number;
+  fiscalYearStartDay?: number;
+  defaultFiscalYear?: string;
+  customFiscalYears?: string[];
 }
 
 export interface ReportTemplateConfig {
@@ -1077,6 +1087,15 @@ export const DEFAULT_OFFICER_PROFILE: OfficerProfileSettings = {
   uiFontScale: 108,
   registerSignatureHeightPx: 26,
   reportSignatureHeightPx: 38,
+  leftLogoUrl: '',
+  rightLogoUrl: '',
+  logoSizePx: 52,
+  showLogosInRegisters: true,
+  showLogosInReports: true,
+  fiscalYearStartMonth: 6,
+  fiscalYearStartDay: 1,
+  defaultFiscalYear: '',
+  customFiscalYears: [],
 };
 
 export function createDefaultTemplate(

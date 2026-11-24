@@ -32,8 +32,11 @@ import {
   formatBnInt,
   formatBnMoney,
   formatBnQty,
+  getEffectiveDefaultFy,
   isChallanOnOrBeforeDo,
+  isDateInFiscalYear,
   isSamePartyName,
+  listFiscalYearOptions,
   normChallanNo,
   normDoNo,
   normMemoNo,
@@ -158,6 +161,13 @@ export const DOWorkspaceView: React.FC<DOWorkspaceViewProps> = ({
     qty: string;
   } | null>(null);
 
+  const fyOptions = useMemo(() => listFiscalYearOptions(db), [db]);
+  const defaultFy = useMemo(() => getEffectiveDefaultFy(db.officer), [db.officer]);
+  const [selectedFy, setSelectedFy] = useState<string>(() => getEffectiveDefaultFy(db.officer));
+  useEffect(() => {
+    setSelectedFy(defaultFy);
+  }, [defaultFy]);
+
   useEffect(() => {
     if (lockedCategory) {
       setDoCatFilter(lockedCategory);
@@ -168,7 +178,13 @@ export const DOWorkspaceView: React.FC<DOWorkspaceViewProps> = ({
 
   const unusedList = useMemo(() => getUnusedDoNumbers(db), [db]);
   const bookStats = useMemo(() => getDoBookRegisterStats(db), [db]);
-  const pendingRecipients = useMemo(() => getPendingDORecipients(db), [db]);
+  const pendingRecipients = useMemo(
+    () =>
+      getPendingDORecipients(db).filter(
+        (p) => selectedFy === 'ALL' || !p.unoDate || isDateInFiscalYear(p.unoDate, selectedFy, db.officer)
+      ),
+    [db, selectedFy]
+  );
 
   const showRes = (res: ActionResult) => {
     setFeedback({
@@ -542,6 +558,9 @@ export const DOWorkspaceView: React.FC<DOWorkspaceViewProps> = ({
     const qDo = normDoNo(doSearch);
     return db.doIssues.filter((d) => {
       if (doCatFilter !== 'ALL' && d.category !== doCatFilter) return false;
+      if (selectedFy !== 'ALL' && !isDateInFiscalYear(d.issueDate, selectedFy, db.officer)) {
+        return false;
+      }
       if (!q) return true;
       return (
         d.doNo.toLowerCase().includes(q) ||
@@ -552,7 +571,7 @@ export const DOWorkspaceView: React.FC<DOWorkspaceViewProps> = ({
         d.unionName.toLowerCase().includes(q)
       );
     });
-  }, [db.doIssues, doSearch, doCatFilter]);
+  }, [db.doIssues, doSearch, doCatFilter, selectedFy, db.officer]);
 
   return (
     <div className="space-y-4 font-nikosh">
@@ -830,6 +849,20 @@ export const DOWorkspaceView: React.FC<DOWorkspaceViewProps> = ({
               </div>
 
               <div className="flex flex-wrap items-center gap-2 text-xs">
+                <select
+                  value={selectedFy}
+                  onChange={(e) => setSelectedFy(e.target.value)}
+                  title="অর্থবছর নির্বাচন"
+                  className="min-h-[44px] rounded-xl border border-slate-300 px-2.5 py-2 bg-white font-bold"
+                >
+                  <option value="ALL">সকল অর্থবছর</option>
+                  {fyOptions.map((fy) => (
+                    <option key={fy} value={fy}>
+                      {fy}
+                    </option>
+                  ))}
+                </select>
+
                 {!lockedCategory && (
                   <select
                     value={doCatFilter}

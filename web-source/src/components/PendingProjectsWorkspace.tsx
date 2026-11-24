@@ -28,6 +28,9 @@ import {
   formatBnDate,
   formatBnInt,
   formatBnQty,
+  getEffectiveDefaultFy,
+  isDateInFiscalYear,
+  listFiscalYearOptions,
   normMemoNo,
   parseNum,
   round3,
@@ -135,7 +138,11 @@ export const PendingProjectsWorkspace: React.FC<PendingProjectsWorkspaceProps> =
   const [projectsLoaded, setProjectsLoaded] = useState(true);
   const [activeTab, setActiveTab] = useState<PendingViewTab>('all-year');
   const [catFilter, setCatFilter] = useState<AllocationCategory | 'ALL'>('ALL');
-  const [fyFilter, setFyFilter] = useState<string>('ALL');
+  const defaultFy = useMemo(() => getEffectiveDefaultFy(db.officer), [db.officer]);
+  const [fyFilter, setFyFilter] = useState<string>(() => getEffectiveDefaultFy(db.officer));
+  React.useEffect(() => {
+    setFyFilter(defaultFy);
+  }, [defaultFy]);
   const [unionFilter, setUnionFilter] = useState<string>('ALL');
   const [selectedDcKey, setSelectedDcKey] = useState<string>('ALL');
 
@@ -204,12 +211,12 @@ export const PendingProjectsWorkspace: React.FC<PendingProjectsWorkspaceProps> =
   );
 
   const fiscalYears = useMemo(() => {
-    const set = new Set<string>();
+    const set = new Set<string>(listFiscalYearOptions(db));
     for (const item of allPendingProjects) {
       if (item.fiscalYear) set.add(item.fiscalYear);
     }
     return Array.from(set);
-  }, [allPendingProjects]);
+  }, [allPendingProjects, db]);
 
   const availableUnions = useMemo(() => {
     const set = new Set<string>();
@@ -245,6 +252,7 @@ export const PendingProjectsWorkspace: React.FC<PendingProjectsWorkspaceProps> =
 
     for (const d of db.dcAllocations) {
       if (!PROJECT_CATEGORIES.includes(d.category)) continue;
+      if (fyFilter !== 'ALL' && !isDateInFiscalYear(d.dcMemoDate, fyFilter, db.officer)) continue;
       const key = `${d.category}::${normMemoNo(d.dcMemo)}`;
       const u = getDCUsage(d.category, d.dcMemo);
       dcMap.set(key, {
@@ -260,6 +268,7 @@ export const PendingProjectsWorkspace: React.FC<PendingProjectsWorkspaceProps> =
     }
 
     for (const item of allPendingProjects) {
+      if (fyFilter !== 'ALL' && item.fiscalYear !== fyFilter) continue;
       const key = `${item.project.category}::${normMemoNo(item.project.dcMemo)}`;
       const existing = dcMap.get(key);
       if (existing) {
@@ -279,7 +288,7 @@ export const PendingProjectsWorkspace: React.FC<PendingProjectsWorkspaceProps> =
     }
 
     return Array.from(dcMap.values()).filter((g) => g.items.length > 0);
-  }, [db.dcAllocations, allPendingProjects, getDCUsage]);
+  }, [db.dcAllocations, db.officer, allPendingProjects, getDCUsage, fyFilter]);
 
   const dcFilteredPendingProjects = useMemo(() => {
     if (selectedDcKey === 'ALL') return allPendingProjects;
@@ -288,8 +297,13 @@ export const PendingProjectsWorkspace: React.FC<PendingProjectsWorkspaceProps> =
   }, [selectedDcKey, dcMemoGroups, allPendingProjects]);
 
   const projectCategoryUnoSubs = useMemo(
-    () => db.unoSuballocations.filter((u) => PROJECT_CATEGORIES.includes(u.category)),
-    [db.unoSuballocations]
+    () =>
+      db.unoSuballocations.filter(
+        (u) =>
+          PROJECT_CATEGORIES.includes(u.category) &&
+          (fyFilter === 'ALL' || isDateInFiscalYear(u.unoDate, fyFilter, db.officer))
+      ),
+    [db.unoSuballocations, fyFilter, db.officer]
   );
 
   const tabDefs: Array<{ key: PendingViewTab; label: string; count: number }> = useMemo(

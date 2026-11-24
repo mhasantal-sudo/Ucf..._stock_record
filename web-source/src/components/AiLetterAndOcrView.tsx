@@ -61,6 +61,7 @@ import {
   type ClientOcrResult,
 } from '../shared/aiClient';
 import type { ActionResult } from '../store/useAllocationStore';
+import { OfficialDualLogoHeader } from './OfficialDualLogoHeader';
 
 export type AiStudioTabKey = 'writer' | 'templates' | 'ocr';
 
@@ -1343,30 +1344,32 @@ export const AiLetterAndOcrView: React.FC<AiLetterAndOcrViewProps> = ({
                 }}
               >
                 {/* Gov & Office Header */}
-                <div className="text-center leading-snug mb-4">
-                  <div className="font-bold" style={{ fontSize: `${draft.fontSizePt + 1}pt` }}>
-                    {toBnDigits(selectedTemplate?.govLine || db.officer.govLine)}
-                  </div>
-                  <div className="font-bold" style={{ fontSize: `${draft.fontSizePt + 2}pt` }}>
-                    {toBnDigits(selectedTemplate?.office1 || db.officer.officeLine1)}
-                  </div>
-                  {(selectedTemplate?.office2 || db.officer.officeLine2) && (
-                    <div className="font-semibold">
-                      {toBnDigits(selectedTemplate?.office2 || db.officer.officeLine2)}
+                <OfficialDualLogoHeader officer={db.officer} mode="report" className="mb-4">
+                  <div className="text-center leading-snug">
+                    <div className="font-bold" style={{ fontSize: `${draft.fontSizePt + 1}pt` }}>
+                      {toBnDigits(selectedTemplate?.govLine || db.officer.govLine)}
                     </div>
-                  )}
-                  {(selectedTemplate?.office3 || db.officer.officeLine3) && (
-                    <div>{toBnDigits(selectedTemplate?.office3 || db.officer.officeLine3)}</div>
-                  )}
-                  {selectedTemplate?.docTitle && (
-                    <div
-                      className="mt-2 inline-block border-b-2 border-slate-900 px-4 pb-0.5 font-bold"
-                      style={{ fontSize: `${draft.fontSizePt + 1.5}pt` }}
-                    >
-                      {toBnDigits(selectedTemplate.docTitle)}
+                    <div className="font-bold" style={{ fontSize: `${draft.fontSizePt + 2}pt` }}>
+                      {toBnDigits(selectedTemplate?.office1 || db.officer.officeLine1)}
                     </div>
-                  )}
-                </div>
+                    {(selectedTemplate?.office2 || db.officer.officeLine2) && (
+                      <div className="font-semibold">
+                        {toBnDigits(selectedTemplate?.office2 || db.officer.officeLine2)}
+                      </div>
+                    )}
+                    {(selectedTemplate?.office3 || db.officer.officeLine3) && (
+                      <div>{toBnDigits(selectedTemplate?.office3 || db.officer.officeLine3)}</div>
+                    )}
+                    {selectedTemplate?.docTitle && (
+                      <div
+                        className="mt-2 inline-block border-b-2 border-slate-900 px-4 pb-0.5 font-bold"
+                        style={{ fontSize: `${draft.fontSizePt + 1.5}pt` }}
+                      >
+                        {toBnDigits(selectedTemplate.docTitle)}
+                      </div>
+                    )}
+                  </div>
+                </OfficialDualLogoHeader>
 
                 {/* Memo & Date Row */}
                 <div className="flex justify-between items-baseline border-b border-slate-400 pb-1.5 mb-4">

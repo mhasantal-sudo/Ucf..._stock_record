@@ -45,7 +45,16 @@ import {
   type ReportTemplateConfig,
   type ReportTemplateId,
 } from '../types/allocation';
-import { formatBnDate, formatBnQty, round3, toBnDigits, todayIsoDate } from '../shared/bnUtils';
+import {
+  formatBnDate,
+  formatBnQty,
+  getEffectiveDefaultFy,
+  isDateInFiscalYear,
+  listFiscalYearOptions,
+  round3,
+  toBnDigits,
+  todayIsoDate,
+} from '../shared/bnUtils';
 import {
   computeEmptyBagBalances,
   computeEmptyBagTotalsByType,
@@ -270,6 +279,13 @@ export const LsdWorkspaceView: React.FC<LsdWorkspaceViewProps> = ({
   const setLsdTab = onChangeTab ?? setInternalTab;
   const [editingPakkhikTpl, setEditingPakkhikTpl] = useState(false);
 
+  const fyOptions = useMemo(() => listFiscalYearOptions(db), [db]);
+  const defaultFy = useMemo(() => getEffectiveDefaultFy(db.officer), [db.officer]);
+  const [selectedFy, setSelectedFy] = useState<string>(() => getEffectiveDefaultFy(db.officer));
+  useEffect(() => {
+    setSelectedFy(defaultFy);
+  }, [defaultFy]);
+
   useEffect(() => {
     setEditingPakkhikTpl(false);
   }, [lsdTab]);
@@ -334,9 +350,17 @@ export const LsdWorkspaceView: React.FC<LsdWorkspaceViewProps> = ({
     return map;
   }, [balances]);
 
+  const fyDoIssues = useMemo(
+    () =>
+      selectedFy === 'ALL'
+        ? db.doIssues
+        : db.doIssues.filter((d) => isDateInFiscalYear(d.issueDate, selectedFy, db.officer)),
+    [db.doIssues, selectedFy, db.officer]
+  );
+
   const { pendingDos, categorySummaries } = useMemo(
-    () => getPendingDOsForLsd(db.doIssues, deliveries),
-    [db.doIssues, deliveries]
+    () => getPendingDOsForLsd(fyDoIssues, deliveries),
+    [fyDoIssues, deliveries]
   );
 
   const emptyBagBalances = useMemo(() => computeEmptyBagBalances(emptyBags), [emptyBags]);
@@ -1264,37 +1288,52 @@ export const LsdWorkspaceView: React.FC<LsdWorkspaceViewProps> = ({
       {/* TAB 1: মজুদ ও বিতরণ (Swipeable প্রাপ্তি ⇄ বিতরণ) */}
       {lsdTab === 'stock' && (
         <div className="space-y-4">
-          {/* Sub-tab Switcher: প্রাপ্তি ⇄ বিতরণ */}
-          <div className="grid grid-cols-2 gap-2 rounded-2xl bg-slate-100 p-1.5 max-w-md">
-            <button
-              type="button"
-              onClick={() => switchStockSubTab('receipt')}
-              className={`min-h-[44px] flex items-center justify-center gap-2 rounded-xl text-xs sm:text-sm font-bold transition-all cursor-pointer ${
-                stockSubTab === 'receipt'
-                  ? 'bg-white text-[#E2136E] shadow-xs'
-                  : 'text-slate-600 hover:text-slate-900'
-              }`}
+          {/* Sub-tab Switcher: প্রাপ্তি ⇄ বিতরণ + অর্থবছর */}
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="grid grid-cols-2 gap-2 rounded-2xl bg-slate-100 p-1.5 w-full max-w-md">
+              <button
+                type="button"
+                onClick={() => switchStockSubTab('receipt')}
+                className={`min-h-[44px] flex items-center justify-center gap-2 rounded-xl text-xs sm:text-sm font-bold transition-all cursor-pointer ${
+                  stockSubTab === 'receipt'
+                    ? 'bg-white text-[#E2136E] shadow-xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                <ArrowDownToLine className="h-4 w-4" />
+                <span>প্রাপ্তি</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => switchStockSubTab('delivery')}
+                className={`min-h-[44px] flex items-center justify-center gap-2 rounded-xl text-xs sm:text-sm font-bold transition-all cursor-pointer ${
+                  stockSubTab === 'delivery'
+                    ? 'bg-white text-[#E2136E] shadow-xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                <ArrowUpFromLine className="h-4 w-4" />
+                <span>বিতরণ</span>
+                {pendingDos.length > 0 && (
+                  <span className="text-[11px] font-bold text-amber-700 tabular-nums">
+                    ({toBnDigits(pendingDos.length)})
+                  </span>
+                )}
+              </button>
+            </div>
+            <select
+              value={selectedFy}
+              onChange={(e) => setSelectedFy(e.target.value)}
+              title="অর্থবছর অনুযায়ী রেকর্ড পৃথক করুন"
+              className="min-h-[40px] rounded-xl border border-slate-300 bg-white px-3 py-1.5 text-xs font-bold text-slate-800 cursor-pointer"
             >
-              <ArrowDownToLine className="h-4 w-4" />
-              <span>প্রাপ্তি</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => switchStockSubTab('delivery')}
-              className={`min-h-[44px] flex items-center justify-center gap-2 rounded-xl text-xs sm:text-sm font-bold transition-all cursor-pointer ${
-                stockSubTab === 'delivery'
-                  ? 'bg-white text-[#E2136E] shadow-xs'
-                  : 'text-slate-600 hover:text-slate-900'
-              }`}
-            >
-              <ArrowUpFromLine className="h-4 w-4" />
-              <span>বিতরণ</span>
-              {pendingDos.length > 0 && (
-                <span className="text-[11px] font-bold text-amber-700 tabular-nums">
-                  ({toBnDigits(pendingDos.length)})
-                </span>
-              )}
-            </button>
+              <option value="ALL">সকল অর্থবছর</option>
+              {fyOptions.map((fy) => (
+                <option key={fy} value={fy}>
+                  {fy}
+                </option>
+              ))}
+            </select>
           </div>
 
           {/* Horizontal Swipe Pager */}
@@ -3216,9 +3255,16 @@ export const LsdWorkspaceView: React.FC<LsdWorkspaceViewProps> = ({
                   const filteredDeliveries = [...deliveries]
                     .filter((del) => {
                       const dType = del.deliveryType || 'do';
-                      return (
-                        deliveryHistoryFilter === 'ALL' || dType === deliveryHistoryFilter
-                      );
+                      if (deliveryHistoryFilter !== 'ALL' && dType !== deliveryHistoryFilter) {
+                        return false;
+                      }
+                      if (
+                        selectedFy !== 'ALL' &&
+                        !isDateInFiscalYear(del.deliveryDate, selectedFy, db.officer)
+                      ) {
+                        return false;
+                      }
+                      return true;
                     })
                     .reverse();
                   if (filteredDeliveries.length === 0) {

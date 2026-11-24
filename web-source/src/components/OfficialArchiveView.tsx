@@ -41,6 +41,7 @@ import {
 } from './OfficialA4Document';
 import { PakkhikA4Pages } from './PakkhikA4Pages';
 import { Tr21A4Pages } from './Tr21A4Pages';
+import { OfficialDualLogoHeader } from './OfficialDualLogoHeader';
 
 type ActionResult = { ok: boolean; message?: string; error?: string };
 
@@ -1070,30 +1071,32 @@ export const OfficialArchiveView: React.FC<OfficialArchiveViewProps> = ({
                         lineHeight: 1.55,
                       }}
                     >
-                      <div className="text-center leading-snug mb-3">
-                        <div className="font-bold" style={{ fontSize: `${(d.fontSizePt || 12) + 3}pt` }}>
-                          {toBnDigits(tpl.govLine || off.govLine)}
-                        </div>
-                        <div className="font-bold" style={{ fontSize: `${(d.fontSizePt || 12) + 2}pt` }}>
-                          {toBnDigits(tpl.office1 || off.officeLine1)}
-                        </div>
-                        {(tpl.office2 || off.officeLine2) && (
-                          <div className="font-semibold">
-                            {toBnDigits(tpl.office2 || off.officeLine2)}
+                      <OfficialDualLogoHeader officer={db.officer} mode="report" className="mb-3">
+                        <div className="text-center leading-snug">
+                          <div className="font-bold" style={{ fontSize: `${(d.fontSizePt || 12) + 3}pt` }}>
+                            {toBnDigits(tpl.govLine || off.govLine)}
                           </div>
-                        )}
-                        {(tpl.office3 || off.officeLine3) && (
-                          <div>{toBnDigits(tpl.office3 || off.officeLine3)}</div>
-                        )}
-                        {tpl.docTitle && (
-                          <div
-                            className="mt-2 inline-block border-b-2 border-slate-900 px-4 pb-0.5 font-bold"
-                            style={{ fontSize: `${(d.fontSizePt || 12) + 1.5}pt` }}
-                          >
-                            {toBnDigits(tpl.docTitle)}
+                          <div className="font-bold" style={{ fontSize: `${(d.fontSizePt || 12) + 2}pt` }}>
+                            {toBnDigits(tpl.office1 || off.officeLine1)}
                           </div>
-                        )}
-                      </div>
+                          {(tpl.office2 || off.officeLine2) && (
+                            <div className="font-semibold">
+                              {toBnDigits(tpl.office2 || off.officeLine2)}
+                            </div>
+                          )}
+                          {(tpl.office3 || off.officeLine3) && (
+                            <div>{toBnDigits(tpl.office3 || off.officeLine3)}</div>
+                          )}
+                          {tpl.docTitle && (
+                            <div
+                              className="mt-2 inline-block border-b-2 border-slate-900 px-4 pb-0.5 font-bold"
+                              style={{ fontSize: `${(d.fontSizePt || 12) + 1.5}pt` }}
+                            >
+                              {toBnDigits(tpl.docTitle)}
+                            </div>
+                          )}
+                        </div>
+                      </OfficialDualLogoHeader>
 
                       <div className="flex justify-between items-baseline border-b border-slate-400 pb-1.5 mb-4">
                         <div>
@@ -1202,6 +1205,7 @@ export const OfficialArchiveView: React.FC<OfficialArchiveViewProps> = ({
               <div className="official-print-scroll-wrap bg-slate-200/80 rounded-2xl p-3 sm:p-5 overflow-x-auto">
                 <Tr21A4Pages
                   data={activeDoc.frozenPayload as FrozenTr21Payload}
+                  officer={db.officer}
                   hostRef={customHostRef}
                 />
               </div>
@@ -1221,17 +1225,19 @@ export const OfficialArchiveView: React.FC<OfficialArchiveViewProps> = ({
                         minWidth: isLandscape ? '275mm' : '195mm',
                       }}
                     >
-                      <div className="text-center leading-relaxed mb-3">
-                        <div className="text-xs sm:text-sm">অফিসের নামঃ {p.office}</div>
-                        <div className="text-xs sm:text-sm">
-                          অফিস আইডি নং-{toBnDigits(p.officeId || '------')}
+                      <OfficialDualLogoHeader officer={db.officer} mode="report" className="mb-3">
+                        <div className="text-center leading-relaxed">
+                          <div className="text-xs sm:text-sm">অফিসের নামঃ {p.office}</div>
+                          <div className="text-xs sm:text-sm">
+                            অফিস আইডি নং-{toBnDigits(p.officeId || '------')}
+                          </div>
+                          <div className="text-xs sm:text-sm">
+                            অর্থবছরঃ {toBnDigits(p.fyCustom || p.fy)}
+                          </div>
+                          <div className="text-sm sm:text-base font-bold mt-1">{p.title}</div>
+                          {p.subtitle && <div className="text-xs font-bold">{p.subtitle}</div>}
                         </div>
-                        <div className="text-xs sm:text-sm">
-                          অর্থবছরঃ {toBnDigits(p.fyCustom || p.fy)}
-                        </div>
-                        <div className="text-sm sm:text-base font-bold mt-1">{p.title}</div>
-                        {p.subtitle && <div className="text-xs font-bold">{p.subtitle}</div>}
-                      </div>
+                      </OfficialDualLogoHeader>
 
                       {(p.memoNo || p.memoDate) && (
                         <div className="flex justify-between items-baseline border-b border-slate-300 pb-1.5 mb-2.5 text-xs font-semibold">

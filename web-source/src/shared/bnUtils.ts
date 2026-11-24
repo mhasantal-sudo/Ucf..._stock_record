@@ -124,32 +124,263 @@ export function parseMonthYear(dateStr: string, preferMdy = false): { year: numb
   return null;
 }
 
-export function fiscalYearLabel(year: number, monthIndex0: number): string {
-  const startYr = monthIndex0 >= 6 ? year : year - 1;
+export interface FiscalYearRuleOpts {
+  fiscalYearStartMonth?: number;
+  fiscalYearStartDay?: number;
+  defaultFiscalYear?: string;
+  customFiscalYears?: string[];
+}
+
+function clampFyStartMonth(m?: number): number {
+  const n = Number(m);
+  return Number.isInteger(n) && n >= 0 && n <= 11 ? n : 6;
+}
+
+function clampFyStartDay(d?: number, month0 = 6): number {
+  const n = Number(d);
+  const maxD = new Date(2025, month0 + 1, 0).getDate();
+  if (!Number.isInteger(n) || n < 1) return 1;
+  return Math.min(maxD, n);
+}
+
+function fmtLocalIso(dt: Date): string {
+  const y = dt.getFullYear();
+  const m = String(dt.getMonth() + 1).padStart(2, '0');
+  const d = String(dt.getDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
+export function parseIsoParts(dateStr: string | null | undefined): { year: number; month: number; day: number } | null {
+  const s = bnToEnDigits(String(dateStr || '')).trim();
+  if (!s) return null;
+  if (/^\d{5}(?:\.\d+)?$/.test(s)) {
+    const serial = Number(s);
+    if (Number.isFinite(serial) && serial > 20000 && serial < 80000) {
+      const wholeDays = Math.floor(serial + 1e-4);
+      const d = new Date((wholeDays - 25569) * 86400 * 1000);
+      if (!Number.isNaN(d.getTime())) {
+        return { year: d.getUTCFullYear(), month: d.getUTCMonth(), day: d.getUTCDate() };
+      }
+    }
+  }
+  const mIso = s.match(/^(\d{4})[/-](\d{1,2})[/-](\d{1,2})(?:$|[^\d])/);
+  if (mIso) {
+    const yr = Number(mIso[1]);
+    const mon = Number(mIso[2]);
+    const day = Number(mIso[3]);
+    if (mon >= 1 && mon <= 12 && day >= 1 && day <= 31) return { year: yr, month: mon - 1, day };
+  }
+  const mDmy = s.match(/^(\d{1,2})([/-])(\d{1,2})\2(\d{4})(?:$|[^\d])/);
+  if (mDmy) {
+    const a = Number(mDmy[1]);
+    const b = Number(mDmy[3]);
+    const yr = Number(mDmy[4]);
+    const mon = a > 12 ? b : b > 12 ? a : b;
+    const day = a > 12 ? a : b > 12 ? b : a;
+    if (mon >= 1 && mon <= 12 && day >= 1 && day <= 31) return { year: yr, month: mon - 1, day };
+  }
+  const my = parseMonthYear(s);
+  if (my) return { year: my.year, month: my.month, day: 15 };
+  return null;
+}
+
+export function fiscalYearLabel(
+  year: number,
+  monthIndex0: number,
+  day = 15,
+  startMonth0 = 6,
+  startDay = 1
+): string {
+  const sM = clampFyStartMonth(startMonth0);
+  const sD = clampFyStartDay(startDay, sM);
+  const startYr =
+    monthIndex0 > sM || (monthIndex0 === sM && day >= sD) ? year : year - 1;
+  if (sM === 0 && sD === 1) {
+    return toBnDigits(`${startYr}-${String(startYr % 100).padStart(2, '0')}`);
+  }
   return toBnDigits(`${startYr}-${String((startYr + 1) % 100).padStart(2, '0')}`);
 }
 
-export function fiscalYearBounds(year: number, monthIndex0: number): {
+export function fiscalYearBounds(
+  year: number,
+  monthIndex0: number,
+  startMonth0 = 6,
+  startDay = 1,
+  day = 15
+): {
   fyStartYear: number;
   fyStartMonth0: number;
+  fyStartDay: number;
 } {
-  const fyStartYear = monthIndex0 >= 6 ? year : year - 1;
-  return { fyStartYear, fyStartMonth0: 6 };
+  const sM = clampFyStartMonth(startMonth0);
+  const sD = clampFyStartDay(startDay, sM);
+  const fyStartYear =
+    monthIndex0 > sM || (monthIndex0 === sM && day >= sD) ? year : year - 1;
+  return { fyStartYear, fyStartMonth0: sM, fyStartDay: sD };
+}
+
+export function getFiscalYearForDate(
+  dateStr: string | null | undefined,
+  rule?: FiscalYearRuleOpts
+): string {
+  const parts = parseIsoParts(dateStr);
+  if (!parts) return '';
+  return fiscalYearLabel(
+    parts.year,
+    parts.month,
+    parts.day,
+    rule?.fiscalYearStartMonth ?? 6,
+    rule?.fiscalYearStartDay ?? 1
+  );
+}
+
+export function getFiscalYearRange(
+  fyLabel: string | null | undefined,
+  rule?: FiscalYearRuleOpts
+): {
+  labelBn: string;
+  startYear: number;
+  startIso: string;
+  endIso: string;
+  periodTextBn: string;
+} | null {
+  const raw = bnToEnDigits(String(fyLabel || '')).trim();
+  if (!raw || raw.toUpperCase() === 'ALL') return null;
+  const m = raw.match(/(\d{4})/);
+  if (!m) return null;
+  const startYear = Number(m[1]);
+  if (!Number.isFinite(startYear) || startYear < 2000 || startYear > 2100) return null;
+
+  const sM = clampFyStartMonth(rule?.fiscalYearStartMonth);
+  const sD = clampFyStartDay(rule?.fiscalYearStartDay, sM);
+  const startDt = new Date(startYear, sM, sD);
+  const nextStartDt = new Date(startYear + 1, sM, sD);
+  const endDt = new Date(nextStartDt.getTime() - 86400000);
+
+  const startIso = fmtLocalIso(startDt);
+  const endIso = fmtLocalIso(endDt);
+  const labelBn = toBnDigits(
+    sM === 0 && sD === 1
+      ? `${startYear}-${String(startYear % 100).padStart(2, '0')}`
+      : `${startYear}-${String((startYear + 1) % 100).padStart(2, '0')}`
+  );
+  const periodTextBn = `${toBnDigits(String(startDt.getDate()).padStart(2, '0'))} ${BENGALI_MONTHS[startDt.getMonth()]} ${toBnDigits(startDt.getFullYear())} – ${toBnDigits(String(endDt.getDate()).padStart(2, '0'))} ${BENGALI_MONTHS[endDt.getMonth()]} ${toBnDigits(endDt.getFullYear())}`;
+  return { labelBn, startYear, startIso, endIso, periodTextBn };
+}
+
+export function describeFiscalYearRulePeriod(rule?: FiscalYearRuleOpts): string {
+  const sM = clampFyStartMonth(rule?.fiscalYearStartMonth);
+  const sD = clampFyStartDay(rule?.fiscalYearStartDay, sM);
+  const startDt = new Date(2025, sM, sD);
+  const endDt = new Date(new Date(2026, sM, sD).getTime() - 86400000);
+  return `${toBnDigits(startDt.getDate())} ${BENGALI_MONTHS[startDt.getMonth()]} – ${toBnDigits(endDt.getDate())} ${BENGALI_MONTHS[endDt.getMonth()]}`;
+}
+
+export function getEffectiveDefaultFy(rule?: FiscalYearRuleOpts): string {
+  const def = String(rule?.defaultFiscalYear || '').trim();
+  if (def.toUpperCase() === 'ALL') return 'ALL';
+  if (def) return toBnDigits(def);
+  const now = new Date();
+  return fiscalYearLabel(
+    now.getFullYear(),
+    now.getMonth(),
+    now.getDate(),
+    rule?.fiscalYearStartMonth ?? 6,
+    rule?.fiscalYearStartDay ?? 1
+  );
+}
+
+export function isDateInFiscalYear(
+  dateStr: string | null | undefined,
+  fyLabel: string | null | undefined,
+  rule?: FiscalYearRuleOpts
+): boolean {
+  if (!fyLabel || String(fyLabel).trim().toUpperCase() === 'ALL') return true;
+  const range = getFiscalYearRange(fyLabel, rule);
+  if (!range) return true;
+  const parts = parseIsoParts(dateStr);
+  if (!parts) return false;
+  const iso = `${parts.year}-${String(parts.month + 1).padStart(2, '0')}-${String(parts.day).padStart(2, '0')}`;
+  return iso >= range.startIso && iso <= range.endIso;
+}
+
+export interface FiscalYearDbSource {
+  ministryAllocations?: Array<{ memoDate?: string | null }>;
+  dcAllocations?: Array<{ dcMemoDate?: string | null }>;
+  dealerSuballocations?: Array<{ unoDate?: string | null }>;
+  unoSuballocations?: Array<{ unoDate?: string | null }>;
+  doIssues?: Array<{ issueDate?: string | null }>;
+  challans?: Array<{ challanDate?: string | null }>;
+  lsdKhamars?: Array<{ receiptDate?: string | null }>;
+  lsdDeliveries?: Array<{ deliveryDate?: string | null }>;
+  officer?: FiscalYearRuleOpts;
+}
+
+export function listFiscalYearOptions(
+  datesOrDb: Array<string | null | undefined> | FiscalYearDbSource,
+  rule?: FiscalYearRuleOpts
+): string[] {
+  const effectiveRule = Array.isArray(datesOrDb)
+    ? rule
+    : (rule ?? datesOrDb?.officer);
+  const dates: Array<string | null | undefined> = Array.isArray(datesOrDb)
+    ? datesOrDb
+    : [
+        ...(datesOrDb?.ministryAllocations?.map((m) => m.memoDate) ?? []),
+        ...(datesOrDb?.dcAllocations?.map((d) => d.dcMemoDate) ?? []),
+        ...(datesOrDb?.dealerSuballocations?.map((s) => s.unoDate) ?? []),
+        ...(datesOrDb?.unoSuballocations?.map((u) => u.unoDate) ?? []),
+        ...(datesOrDb?.doIssues?.map((d) => d.issueDate) ?? []),
+        ...(datesOrDb?.challans?.map((c) => c.challanDate) ?? []),
+        ...(datesOrDb?.lsdKhamars?.map((k) => k.receiptDate) ?? []),
+        ...(datesOrDb?.lsdDeliveries?.map((d) => d.deliveryDate) ?? []),
+      ];
+
+  const sM = clampFyStartMonth(effectiveRule?.fiscalYearStartMonth);
+  const sD = clampFyStartDay(effectiveRule?.fiscalYearStartDay, sM);
+  const now = new Date();
+  const curFy = fiscalYearLabel(now.getFullYear(), now.getMonth(), now.getDate(), sM, sD);
+  const prevFy = fiscalYearLabel(now.getFullYear() - 1, now.getMonth(), now.getDate(), sM, sD);
+  const nextFy = fiscalYearLabel(now.getFullYear() + 1, now.getMonth(), now.getDate(), sM, sD);
+
+  const byStartYear = new Map<number, string>();
+  const addFy = (raw?: string | null) => {
+    const r = getFiscalYearRange(raw, effectiveRule);
+    if (r && !byStartYear.has(r.startYear)) {
+      byStartYear.set(r.startYear, r.labelBn);
+    }
+  };
+  addFy(prevFy);
+  addFy(curFy);
+  addFy(nextFy);
+  if (effectiveRule?.defaultFiscalYear && effectiveRule.defaultFiscalYear !== 'ALL') {
+    addFy(effectiveRule.defaultFiscalYear);
+  }
+  for (const c of effectiveRule?.customFiscalYears || []) addFy(c);
+  for (const dt of dates) {
+    const fy = getFiscalYearForDate(dt, effectiveRule);
+    if (fy) addFy(fy);
+  }
+
+  return Array.from(byStartYear.entries())
+    .sort((a, b) => b[0] - a[0])
+    .map((x) => x[1]);
 }
 
 export function isMonthInFiscalUpTo(
   entryYear: number,
   entryMonth0: number,
   targetYear: number,
-  targetMonth0: number
+  targetMonth0: number,
+  startMonth0 = 6
 ): 'before' | 'current' | 'after' | 'outside' {
-  const { fyStartYear } = fiscalYearBounds(targetYear, targetMonth0);
-  const fyEndYear = fyStartYear + 1;
+  const sM = clampFyStartMonth(startMonth0);
+  const { fyStartYear } = fiscalYearBounds(targetYear, targetMonth0, sM);
+  const fyEndMonthAbs = fyStartYear * 12 + sM + 11;
   const entryKey = entryYear * 12 + entryMonth0;
-  const startKey = fyStartYear * 12 + 6;
-  const endKey = fyEndYear * 12 + 5;
+  const startKey = fyStartYear * 12 + sM;
   const targetKey = targetYear * 12 + targetMonth0;
-  if (entryKey < startKey || entryKey > endKey) return 'outside';
+  if (entryKey < startKey || entryKey > fyEndMonthAbs) return 'outside';
   if (entryKey < targetKey) return 'before';
   if (entryKey === targetKey) return 'current';
   return 'after';

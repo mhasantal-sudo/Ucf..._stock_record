@@ -67,7 +67,18 @@ import {
 import { ALLOC_SHEET_TABS, buildMainAppsScriptCode } from '../shared/allocSheetsSync';
 import { triggerBlobDownload } from '../shared/downloadUtils';
 import { extractSpreadsheetId } from '../shared/googleSheetsSync';
-import { bnToEnDigits, formatBnInt, formatBnMoney, formatBnQty, parseNum, toBnDigits } from '../shared/bnUtils';
+import {
+  BENGALI_MONTHS,
+  bnToEnDigits,
+  describeFiscalYearRulePeriod,
+  formatBnInt,
+  formatBnMoney,
+  formatBnQty,
+  getEffectiveDefaultFy,
+  listFiscalYearOptions,
+  parseNum,
+  toBnDigits,
+} from '../shared/bnUtils';
 import type { ActionResult, SheetSyncUiState } from '../store/useAllocationStore';
 import type { GitHubPushResult } from '../shared/githubPush';
 import {
@@ -433,6 +444,12 @@ export const AllocationSettingsView: React.FC<AllocationSettingsViewProps> = ({
     sheetsConfig.appsScriptUrl,
   ]);
 
+  // Dual Logo & Fiscal Year Settings State
+  const leftLogoInputRef = useRef<HTMLInputElement>(null);
+  const rightLogoInputRef = useRef<HTMLInputElement>(null);
+  const [logoTransparentBg, setLogoTransparentBg] = useState(true);
+  const [newCustomFy, setNewCustomFy] = useState('');
+
   // Signature Editor State
   const sigFileInputRef = useRef<HTMLInputElement>(null);
   const sigCanvasRef = useRef<HTMLCanvasElement>(null);
@@ -472,6 +489,7 @@ export const AllocationSettingsView: React.FC<AllocationSettingsViewProps> = ({
     unionName: '',
     municipality: 'উজিরপুর পৌরসভা',
     salesCenter: '',
+    cardCount: '0',
     bankName: 'সোনালী ব্যাংক পিএলসি',
   });
   const [newChairman, setNewChairman] = useState({
@@ -660,6 +678,109 @@ export const AllocationSettingsView: React.FC<AllocationSettingsViewProps> = ({
         }
         onUpdateOfficer({ signatureImageUrl: png });
         setFeedback({ ok: true, text: 'নতুন স্বাক্ষর সেট করা হয়েছে। সকল রিপোর্ট ও রেজিস্টারে স্বয়ংক্রিয়ভাবে বসবে।' });
+      };
+      img.src = String(reader.result || '');
+    };
+    reader.readAsDataURL(file);
+  };
+
+  // Official Logo cleaner & exporter (preserves original logo colors)
+  const trimAndExportLogo = (
+    sourceCanvas: HTMLCanvasElement,
+    removeWhiteBg: boolean
+  ): string | null => {
+    const w = sourceCanvas.width;
+    const h = sourceCanvas.height;
+    if (!w || !h) return null;
+    const work = document.createElement('canvas');
+    work.width = w;
+    work.height = h;
+    const ctx = work.getContext('2d');
+    if (!ctx) return null;
+    ctx.drawImage(sourceCanvas, 0, 0);
+    const imgData = ctx.getImageData(0, 0, w, h);
+    const data = imgData.data;
+
+    let minX = w;
+    let minY = h;
+    let maxX = -1;
+    let maxY = -1;
+
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        const idx = (y * w + x) * 4;
+        const r = data[idx];
+        const g = data[idx + 1];
+        const b = data[idx + 2];
+        let a = data[idx + 3];
+        if (removeWhiteBg && a > 0) {
+          const lum = 0.299 * r + 0.587 * g + 0.114 * b;
+          const sat = Math.max(r, g, b) - Math.min(r, g, b);
+          if (lum > 236 && sat < 28) a = 0;
+          else if (lum > 205 && sat < 35) a = Math.round(a * Math.max(0, Math.min(1, (236 - lum) / 31)));
+          data[idx + 3] = a;
+        }
+        if (a > 12) {
+          if (x < minX) minX = x;
+          if (y < minY) minY = y;
+          if (x > maxX) maxX = x;
+          if (y > maxY) maxY = y;
+        }
+      }
+    }
+    ctx.putImageData(imgData, 0, 0);
+    if (maxX < minX || maxY < minY) return null;
+
+    const pad = 6;
+    const sx = Math.max(0, minX - pad);
+    const sy = Math.max(0, minY - pad);
+    const sw = Math.min(w - sx, maxX - minX + 1 + pad * 2);
+    const sh = Math.min(h - sy, maxY - minY + 1 + pad * 2);
+    const maxDim = 420;
+    const scale = Math.max(sw, sh) > maxDim ? maxDim / Math.max(sw, sh) : 1;
+
+    const out = document.createElement('canvas');
+    out.width = Math.max(1, Math.round(sw * scale));
+    out.height = Math.max(1, Math.round(sh * scale));
+    const oCtx = out.getContext('2d');
+    if (!oCtx) return null;
+    oCtx.drawImage(work, sx, sy, sw, sh, 0, 0, out.width, out.height);
+    return out.toDataURL('image/png');
+  };
+
+  const handleLogoUpload = (
+    side: 'left' | 'right',
+    e: React.ChangeEvent<HTMLInputElement>
+  ) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      const img = new Image();
+      img.onload = () => {
+        const maxSide = 768;
+        const scale = Math.max(img.width, img.height) > maxSide ? maxSide / Math.max(img.width, img.height) : 1;
+        const c = document.createElement('canvas');
+        c.width = Math.max(1, Math.round(img.width * scale));
+        c.height = Math.max(1, Math.round(img.height * scale));
+        const ctx = c.getContext('2d');
+        if (!ctx) return;
+        ctx.drawImage(img, 0, 0, c.width, c.height);
+        const png = trimAndExportLogo(c, logoTransparentBg);
+        if (!png) {
+          setFeedback({ ok: false, text: 'লোগো ছবিতে স্পষ্ট কোনো চিত্র পাওয়া যায়নি।' });
+          return;
+        }
+        if (side === 'left') {
+          onUpdateOfficer({ leftLogoUrl: png });
+        } else {
+          onUpdateOfficer({ rightLogoUrl: png });
+        }
+        setFeedback({
+          ok: true,
+          text: `${side === 'left' ? 'বাম' : 'ডান'} লোগো সংরক্ষিত হয়েছে — সকল শাখার রেজিস্টার ও রিপোর্টে দেখা যাবে।`,
+        });
       };
       img.src = String(reader.result || '');
     };
@@ -2426,9 +2547,139 @@ export const AllocationSettingsView: React.FC<AllocationSettingsViewProps> = ({
                 className="w-full rounded-lg border border-slate-300 px-3 py-2"
               />
             </div>
+
+            {/* Fiscal Year Rules & Default FY Config */}
+            <div className="rounded-xl border border-indigo-200/80 bg-indigo-50/40 p-3.5 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <div className="text-xs font-extrabold text-slate-900">
+                    অর্থবছরের সময়কাল ও ডিফল্ট অর্থবছর সেটিংস
+                  </div>
+                  <div className="text-[11px] text-slate-600 mt-0.5">
+                    সকল রেজিস্টার, রিপোর্ট ও ৩ শাখার হিসাব-নিকাশ নির্বাচিত অর্থবছর অনুযায়ী আলাদা থাকবে।
+                  </div>
+                </div>
+                <span className="rounded-lg bg-white border border-indigo-200 px-2.5 py-1 text-[11px] font-bold text-indigo-800">
+                  সময়কাল: {describeFiscalYearRulePeriod(db.officer)}
+                </span>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                <div>
+                  <label className="block font-bold text-slate-700 mb-1">শুরুর মাস</label>
+                  <select
+                    value={db.officer.fiscalYearStartMonth ?? 6}
+                    onChange={(e) =>
+                      onUpdateOfficer({ fiscalYearStartMonth: Number(e.target.value) })
+                    }
+                    className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 font-semibold"
+                  >
+                    {BENGALI_MONTHS.map((mName, mIdx) => (
+                      <option key={mName} value={mIdx}>
+                        {mName}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label className="block font-bold text-slate-700 mb-1">শুরুর দিন (তারিখ)</label>
+                  <input
+                    type="number"
+                    min={1}
+                    max={28}
+                    value={db.officer.fiscalYearStartDay ?? 1}
+                    onChange={(e) =>
+                      onUpdateOfficer({
+                        fiscalYearStartDay: Math.max(1, Math.min(28, Number(e.target.value) || 1)),
+                      })
+                    }
+                    className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 font-semibold"
+                  />
+                </div>
+                <div>
+                  <label className="block font-bold text-slate-700 mb-1">ডিফল্ট অর্থবছর</label>
+                  <select
+                    value={db.officer.defaultFiscalYear || 'AUTO'}
+                    onChange={(e) =>
+                      onUpdateOfficer({ defaultFiscalYear: e.target.value })
+                    }
+                    className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 font-bold"
+                  >
+                    <option value="AUTO">
+                      স্বয়ংক্রিয় (চলতি: {getEffectiveDefaultFy({ ...db.officer, defaultFiscalYear: 'AUTO' })})
+                    </option>
+                    {listFiscalYearOptions(db).map((fy) => (
+                      <option key={fy} value={fy}>
+                        {fy}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2 pt-1">
+                <input
+                  type="text"
+                  value={newCustomFy}
+                  onChange={(e) => setNewCustomFy(e.target.value)}
+                  placeholder="নতুন অর্থবছর যুক্ত করুন (যেমন: ২০২৭-২৮)"
+                  className="flex-1 min-w-[200px] rounded-lg border border-slate-300 bg-white px-2.5 py-1.5"
+                />
+                <button
+                  type="button"
+                  onClick={() => {
+                    const clean = toBnDigits(newCustomFy.trim());
+                    if (!clean) return;
+                    const existing = Array.isArray(db.officer.customFiscalYears)
+                      ? db.officer.customFiscalYears
+                      : [];
+                    if (!existing.includes(clean)) {
+                      onUpdateOfficer({ customFiscalYears: [...existing, clean] });
+                    }
+                    setNewCustomFy('');
+                    setFeedback({ ok: true, text: `অর্থবছর «${clean}» তালিকাভুক্ত হয়েছে।` });
+                  }}
+                  className="inline-flex items-center gap-1 rounded-lg bg-slate-900 hover:bg-slate-800 text-white px-3 py-1.5 font-bold cursor-pointer"
+                >
+                  <Plus className="h-3.5 w-3.5" /> যুক্ত করুন
+                </button>
+              </div>
+
+              {(db.officer.customFiscalYears || []).length > 0 && (
+                <div className="flex flex-wrap gap-1.5">
+                  {(db.officer.customFiscalYears || []).map((fy) => (
+                    <span
+                      key={fy}
+                      className="inline-flex items-center gap-1 rounded-md border border-indigo-200 bg-white px-2 py-0.5 text-[11px] font-bold text-slate-800"
+                    >
+                      <span>{fy}</span>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onUpdateOfficer({
+                            customFiscalYears: (db.officer.customFiscalYears || []).filter(
+                              (x) => x !== fy
+                            ),
+                            defaultFiscalYear:
+                              db.officer.defaultFiscalYear === fy
+                                ? 'AUTO'
+                                : db.officer.defaultFiscalYear,
+                          })
+                        }
+                        className="text-rose-600 hover:text-rose-800 cursor-pointer"
+                        title="মুছুন"
+                      >
+                        <X className="h-3 w-3" />
+                      </button>
+                    </span>
+                  ))}
+                </div>
+              )}
+            </div>
           </div>
 
-          <div className="lg:col-span-5 rounded-2xl border border-slate-200 bg-white p-4 space-y-3 text-xs">
+          <div className="lg:col-span-5 space-y-4 text-xs">
+            <div className="rounded-2xl border border-slate-200 bg-white p-4 space-y-3">
             <h3 className="text-sm font-bold text-slate-900">ডিজিটাল স্বাক্ষর সেটিংস</h3>
             <p className="text-[11px] text-slate-600">
               এখানে সংরক্ষিত স্বাক্ষর প্রতিটি রিপোর্টে কর্মকর্তার নামের উপরে এবং রেজিস্টার/ডিও/চালান নীতি অনুযায়ী সেলের ভিতরে বসবে।
@@ -2685,6 +2936,166 @@ export const AllocationSettingsView: React.FC<AllocationSettingsViewProps> = ({
                 </div>
               </div>
             )}
+            </div>
+
+            {/* Dual Logos Panel */}
+            <div className="rounded-2xl border border-slate-200 bg-white p-4 space-y-3 text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h3 className="text-sm font-bold text-slate-900">
+                  অফিসিয়াল ডুয়াল লোগো (বাম ও ডান)
+                </h3>
+                <span className="rounded-md bg-slate-100 px-2 py-0.5 text-[11px] font-bold text-slate-700">
+                  সকল শাখা, রেজিস্টার ও রিপোর্ট
+                </span>
+              </div>
+              <p className="text-[11px] text-slate-600">
+                এখানে আপলোডকৃত বাম ও ডান লোগো সকল খাতের রেজিস্টার (কাভার পেজসহ), বরাদ্দাদেশ, পাক্ষিক প্রতিবেদন, হিসাব শাখা ও টিআর-২১ বিলের শীর্ষে বসবে।
+              </p>
+
+              {/* Live Dual Header Preview */}
+              <div className="rounded-xl border border-dashed border-slate-300 bg-slate-50 p-3 flex items-center justify-between gap-2 min-h-[76px]">
+                <div className="w-16 flex items-center justify-start">
+                  {db.officer.leftLogoUrl ? (
+                    <img
+                      src={db.officer.leftLogoUrl}
+                      alt="বাম লোগো"
+                      style={{
+                        height: `${Math.min(54, Math.max(26, db.officer.logoSizePx ?? 52))}px`,
+                        width: 'auto',
+                        objectFit: 'contain',
+                      }}
+                    />
+                  ) : (
+                    <span className="text-[10px] text-slate-400 text-center">বাম লোগো নেই</span>
+                  )}
+                </div>
+                <div className="flex-1 text-center leading-tight">
+                  <div className="text-[10px] text-slate-600">{db.officer.govLine}</div>
+                  <div className="text-[11px] font-bold text-slate-900">{db.officer.officeLine1}</div>
+                  <div className="text-[10px] text-slate-700">{db.officer.officeLine2}</div>
+                </div>
+                <div className="w-16 flex items-center justify-end">
+                  {db.officer.rightLogoUrl ? (
+                    <img
+                      src={db.officer.rightLogoUrl}
+                      alt="ডান লোগো"
+                      style={{
+                        height: `${Math.min(54, Math.max(26, db.officer.logoSizePx ?? 52))}px`,
+                        width: 'auto',
+                        objectFit: 'contain',
+                      }}
+                    />
+                  ) : (
+                    <span className="text-[10px] text-slate-400 text-center">ডান লোগো নেই</span>
+                  )}
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                <label className="inline-flex items-center gap-2 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-2 font-bold text-slate-700 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={db.officer.showLogosInRegisters !== false}
+                    onChange={(e) => onUpdateOfficer({ showLogosInRegisters: e.target.checked })}
+                  />
+                  <span>রেজিস্টারে দেখান</span>
+                </label>
+                <label className="inline-flex items-center gap-2 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-2 font-bold text-slate-700 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={db.officer.showLogosInReports !== false}
+                    onChange={(e) => onUpdateOfficer({ showLogosInReports: e.target.checked })}
+                  />
+                  <span>রিপোর্ট ও বিলে দেখান</span>
+                </label>
+              </div>
+
+              <div className="rounded-lg border border-slate-200 bg-slate-50/70 p-2.5 space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-bold text-slate-800">লোগোর উচ্চতা / সাইজ</span>
+                  <span className="rounded-md bg-white border border-slate-300 px-2 py-0.5 font-extrabold text-slate-900 tabular-nums">
+                    {toBnDigits(db.officer.logoSizePx ?? 52)} px
+                  </span>
+                </div>
+                <input
+                  type="range"
+                  min={28}
+                  max={96}
+                  step={2}
+                  value={db.officer.logoSizePx ?? 52}
+                  onChange={(e) => onUpdateOfficer({ logoSizePx: Number(e.target.value) })}
+                  className="w-full accent-slate-900 cursor-pointer"
+                  aria-label="লোগোর সাইজ"
+                />
+              </div>
+
+              <label className="inline-flex items-center gap-2 font-bold text-slate-700 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={logoTransparentBg}
+                  onChange={(e) => setLogoTransparentBg(e.target.checked)}
+                />
+                <span>আপলোডকৃত লোগোর সাদা ব্যাকগ্রাউন্ড স্বচ্ছ করুন</span>
+              </label>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => leftLogoInputRef.current?.click()}
+                    className="flex-1 min-h-[38px] inline-flex items-center justify-center gap-1.5 rounded-xl bg-slate-900 hover:bg-slate-800 px-3 py-1.5 font-bold text-white cursor-pointer"
+                  >
+                    <ImagePlus className="h-3.5 w-3.5" />
+                    <span>বাম লোগো</span>
+                  </button>
+                  {db.officer.leftLogoUrl && (
+                    <button
+                      type="button"
+                      onClick={() => onUpdateOfficer({ leftLogoUrl: '' })}
+                      className="min-h-[38px] rounded-xl border border-rose-200 bg-rose-50 hover:bg-rose-100 px-2.5 text-rose-700 cursor-pointer"
+                      title="বাম লোগো মুছুন"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </button>
+                  )}
+                  <input
+                    ref={leftLogoInputRef}
+                    type="file"
+                    accept="image/*"
+                    className="hidden"
+                    onChange={(e) => handleLogoUpload('left', e)}
+                  />
+                </div>
+
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => rightLogoInputRef.current?.click()}
+                    className="flex-1 min-h-[38px] inline-flex items-center justify-center gap-1.5 rounded-xl bg-slate-900 hover:bg-slate-800 px-3 py-1.5 font-bold text-white cursor-pointer"
+                  >
+                    <ImagePlus className="h-3.5 w-3.5" />
+                    <span>ডান লোগো</span>
+                  </button>
+                  {db.officer.rightLogoUrl && (
+                    <button
+                      type="button"
+                      onClick={() => onUpdateOfficer({ rightLogoUrl: '' })}
+                      className="min-h-[38px] rounded-xl border border-rose-200 bg-rose-50 hover:bg-rose-100 px-2.5 text-rose-700 cursor-pointer"
+                      title="ডান লোগো মুছুন"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </button>
+                  )}
+                  <input
+                    ref={rightLogoInputRef}
+                    type="file"
+                    accept="image/*"
+                    className="hidden"
+                    onChange={(e) => handleLogoUpload('right', e)}
+                  />
+                </div>
+              </div>
+            </div>
           </div>
         </div>
       )}
@@ -2893,6 +3304,7 @@ export const AllocationSettingsView: React.FC<AllocationSettingsViewProps> = ({
                   onSaveOMSDealer(
                     {
                       ...newOms,
+                      cardCount: Math.max(0, Math.round(parseNum(newOms.cardCount))),
                       tcbCardCount: existing?.tcbCardCount,
                       fatherName: existing?.fatherName || '',
                       nid: existing?.nid || '',
@@ -2906,9 +3318,9 @@ export const AllocationSettingsView: React.FC<AllocationSettingsViewProps> = ({
                     editingOmsId || undefined
                   );
                   setEditingOmsId(null);
-                  setNewOms((p) => ({ ...p, dealerName: '', salesCenter: '', mobile: '' }));
+                  setNewOms((p) => ({ ...p, dealerName: '', salesCenter: '', mobile: '', cardCount: '0' }));
                 }}
-                className="grid grid-cols-2 sm:grid-cols-6 gap-2 bg-slate-50 p-3 rounded-xl border border-slate-200"
+                className="grid grid-cols-2 sm:grid-cols-7 gap-2 bg-slate-50 p-3 rounded-xl border border-slate-200"
               >
                 <input
                   required
@@ -2970,6 +3382,15 @@ export const AllocationSettingsView: React.FC<AllocationSettingsViewProps> = ({
                   placeholder="মোবাইল"
                   className="rounded border border-slate-300 bg-white px-2.5 py-1.5"
                 />
+                <input
+                  type="number"
+                  min={0}
+                  value={newOms.cardCount}
+                  onChange={(e) => setNewOms((p) => ({ ...p, cardCount: e.target.value }))}
+                  placeholder="কার্ড সংখ্যা"
+                  title="মূল কার্ড সংখ্যা"
+                  className="rounded border border-slate-300 bg-white px-2.5 py-1.5"
+                />
                 <div className="flex gap-1">
                   <button
                     type="submit"
@@ -2982,7 +3403,7 @@ export const AllocationSettingsView: React.FC<AllocationSettingsViewProps> = ({
                       type="button"
                       onClick={() => {
                         setEditingOmsId(null);
-                        setNewOms((p) => ({ ...p, dealerName: '', salesCenter: '', mobile: '' }));
+                        setNewOms((p) => ({ ...p, dealerName: '', salesCenter: '', mobile: '', cardCount: '0' }));
                       }}
                       className="rounded border border-slate-300 bg-white px-2 text-slate-600 cursor-pointer"
                       title="বাতিল"
@@ -3000,6 +3421,7 @@ export const AllocationSettingsView: React.FC<AllocationSettingsViewProps> = ({
                       <th className="py-2 px-3 text-left">এলাকা</th>
                       <th className="py-2 px-3 text-left">ডিলারের নাম</th>
                       <th className="py-2 px-3 text-left">বিক্রয় কেন্দ্র</th>
+                      <th className="py-2 px-3 text-center">মূল কার্ড</th>
                       <th className="py-2 px-3 text-center">মোবাইল</th>
                       <th className="py-2 px-3 text-center">কাজ</th>
                     </tr>
@@ -3012,6 +3434,7 @@ export const AllocationSettingsView: React.FC<AllocationSettingsViewProps> = ({
                         </td>
                         <td className="py-2 px-3 font-bold">{d.dealerName}</td>
                         <td className="py-2 px-3">{d.salesCenter}</td>
+                        <td className="py-2 px-3 text-center font-semibold">{formatBnInt(d.cardCount || 0)}</td>
                         <td className="py-2 px-3 text-center">{toBnDigits(d.mobile)}</td>
                         <td className="py-2 px-3 text-center whitespace-nowrap">
                           <div className="inline-flex items-center gap-1">
@@ -3026,6 +3449,7 @@ export const AllocationSettingsView: React.FC<AllocationSettingsViewProps> = ({
                                   unionName: d.unionName,
                                   municipality: d.municipality,
                                   salesCenter: d.salesCenter,
+                                  cardCount: String(d.cardCount || 0),
                                   bankName: d.bankName || 'সোনালী ব্যাংক পিএলসি',
                                 });
                               }}

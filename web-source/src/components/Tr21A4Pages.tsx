@@ -1,4 +1,5 @@
 import React from 'react';
+import type { OfficerProfileSettings } from '../types/allocation';
 import {
   accNum,
   formatInrBn,
@@ -7,13 +8,15 @@ import {
 } from '../shared/accountsEngine';
 import { bnToEnDigits, toBnDigits } from '../shared/bnUtils';
 import type { FrozenTr21Payload } from '../shared/officialArchiveUtils';
+import { OfficialDualLogoHeader } from './OfficialDualLogoHeader';
 
 export interface Tr21A4PagesProps {
   data: FrozenTr21Payload;
+  officer?: OfficerProfileSettings;
   hostRef?: React.RefObject<HTMLDivElement | null>;
 }
 
-export const Tr21A4Pages: React.FC<Tr21A4PagesProps> = ({ data, hostRef }) => {
+export const Tr21A4Pages: React.FC<Tr21A4PagesProps> = ({ data, officer, hostRef }) => {
   const ocDigits = bnToEnDigits(data.officeId || '').replace(/\D/g, '').slice(0, 7);
   const grossTkPs = moneyTakaPaisaCells(data.grossTotal);
   const dedTkPs = moneyTakaPaisaCells(data.dedTotal);
@@ -49,16 +52,28 @@ export const Tr21A4Pages: React.FC<Tr21A4PagesProps> = ({ data, hostRef }) => {
     >
       {/* PAGE 1 */}
       <div className="official-a4-page official-a4-page--portrait bg-white w-[210mm] min-h-[296.8mm] px-[10.5mm] py-[7mm] text-black flex flex-col text-[12px] leading-[1.45] shadow-md">
-        <div className="relative text-center min-h-[38px]">
-          <div className="absolute left-0 top-0 text-left text-[11.5px] leading-[1.25]">
-            টি. আর. ফরম নং ২১
-            <br />
-            (এস, আর ১৮৩ দ্রষ্টব্য)
+        {officer?.showLogosInReports !== false &&
+        (officer?.leftLogoUrl || officer?.rightLogoUrl) ? (
+          <OfficialDualLogoHeader officer={officer} mode="report" className="mb-1">
+            <div className="text-center leading-tight">
+              <div className="text-[11px]">টি. আর. ফরম নং ২১ (এস, আর ১৮৩ দ্রষ্টব্য)</div>
+              <div className="text-[19px] font-semibold">
+                ক্রয়, সরবরাহ ও সেবা বাবদ ব্যয়ের বিল
+              </div>
+            </div>
+          </OfficialDualLogoHeader>
+        ) : (
+          <div className="relative text-center min-h-[38px]">
+            <div className="absolute left-0 top-0 text-left text-[11.5px] leading-[1.25]">
+              টি. আর. ফরম নং ২১
+              <br />
+              (এস, আর ১৮৩ দ্রষ্টব্য)
+            </div>
+            <div className="text-[19px] font-semibold px-[140px]">
+              ক্রয়, সরবরাহ ও সেবা বাবদ ব্যয়ের বিল
+            </div>
           </div>
-          <div className="text-[19px] font-semibold px-[140px]">
-            ক্রয়, সরবরাহ ও সেবা বাবদ ব্যয়ের বিল
-          </div>
-        </div>
+        )}
 
         <div className="text-center mt-1">
           দপ্তর{' '}
