@@ -1,13 +1,12 @@
 # খাদ্যশস্য বরাদ্দ ও বিতরণ ব্যবস্থাপনা (Android App)
 
-এই প্রজেক্টটি **Capacitor** এবং **GitHub Actions** ব্যবহার করে সরাসরি আপনার HTML ওয়েব অ্যাপ থেকে Android APK তৈরি করার জন্য প্রস্তুত করা হয়েছে।
+Capacitor + GitHub Actions দিয়ে HTML ওয়েব অ্যাপ (`www/index.html`) থেকে Android APK তৈরি হয়।
 
-## গিটহাব থেকে APK তৈরি করার ধাপসমূহ:
+## APK তৈরির ধাপ
+1. GitHub-এ নতুন Repository খুলুন (যেমন `khadyoborad-app`)।
+2. এই জিপ আনজিপ করে ভেতরের সব ফাইল ও ফোল্ডার (লুকানো `.github` সহ) Repository-তে আপলোড করুন।
+3. **Actions** ট্যাবে "Build Android APK" নিজে থেকেই চলবে (৫–১০ মিনিট)।
+4. শেষ হলে রানটি খুলে নিচে **Artifacts** থেকে `Khadyoborad-App-APK` ডাউনলোড করুন, আনজিপ করলে `app-debug.apk` পাবেন।
 
-1. **GitHub Repository তৈরি করুন:** আপনার GitHub অ্যাকাউন্টে একটি নতুন Repository (যেমন: `khadyoborad-app`) তৈরি করুন।
-2. **ফাইল আপলোড করুন:** এই জিপ ফাইলটি Extract (আনজিপ) করে ভেতরের সব ফাইল ও ফোল্ডার (`.github` ফোল্ডারসহ) আপনার GitHub Repository-তে আপলোড করুন।
-   - *গুরুত্বপূর্ণ:* `.github/workflows/build-apk.yml` ফাইলটি যেন সঠিকভাবে আপলোড হয় তা নিশ্চিত করুন।
-3. **Actions থেকে APK ডাউনলোড করুন:**
-   - ফাইল আপলোড (Commit) করার সাথে সাথেই GitHub-এর **Actions** ট্যাবে স্বয়ংক্রিয়ভাবে বিল্ড শুরু হবে।
-   - ৩–৫ মিনিট পর বিল্ড সম্পন্ন হলে **Build Android APK** রানটির ভেতরে নিচে **Artifacts** সেকশন থেকে `Khadyoborad-App-APK` ডাউনলোড করুন।
-   - ডাউনলোড করা জিপ ফাইলটি আনজিপ করলেই ভেতরে `app-debug.apk` পেয়ে যাবেন, যা সরাসরি অ্যান্ড্রয়েড ফোনে ইনস্টল করা যাবে।
+## অ্যাপ আপডেট করতে
+`www/index.html` বদলে commit করলেই নতুন APK বিল্ড হবে।

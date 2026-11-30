@@ -2,7 +2,6 @@
   "appId": "gov.bd.food.khadyoborad",
   "appName": "খাদ্যশস্য বরাদ্দ ও বিতরণ",
   "webDir": "www",
-  "bundledWebRuntime": false,
   "server": {
     "androidScheme": "https",
     "allowNavigation": [
