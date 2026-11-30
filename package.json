@@ -1,0 +1,17 @@
+{
+  "name": "khadyoborad-app",
+  "version": "1.0.0",
+  "description": "খাদ্যশস্য বরাদ্দ ও বিতরণ ব্যবস্থাপনা - উপজেলা খাদ্য নিয়ন্ত্রকের কার্যালয়",
+  "private": true,
+  "scripts": {
+    "cap:add:android": "npx cap add android",
+    "cap:sync": "npx cap sync android"
+  },
+  "dependencies": {
+    "@capacitor/android": "^6.1.2",
+    "@capacitor/core": "^6.1.2"
+  },
+  "devDependencies": {
+    "@capacitor/cli": "^6.1.2"
+  }
+}
