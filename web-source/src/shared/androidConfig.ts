@@ -915,38 +915,61 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Extract Android project ZIP (if uploaded as ZIP)
+      - name: Extract uploaded ZIP (Android APK / Full Source / Web Source)
         run: |
-          ANDROID_ZIP=""
+          SELECTED_ZIP=""
           LATEST_TS=-1
           while IFS= read -r z; do
-            if unzip -l "$z" 2>/dev/null | grep -q "settings.gradle.kts"; then
+            if unzip -l "$z" 2>/dev/null | grep -qE "settings\.gradle\.kts|package\.json"; then
               TS=$(git log -1 --format="%ct" -- "$z" 2>/dev/null || echo 0)
               TS=\${TS:-0}
               if [ "$TS" -gt "$LATEST_TS" ] 2>/dev/null; then
                 LATEST_TS="$TS"
-                ANDROID_ZIP="$z"
-              elif [ -z "$ANDROID_ZIP" ]; then
-                ANDROID_ZIP="$z"
+                SELECTED_ZIP="$z"
+              elif [ -z "$SELECTED_ZIP" ]; then
+                SELECTED_ZIP="$z"
               fi
             fi
           done < <(find . -maxdepth 3 -type f -name "*.zip" 2>/dev/null | sort -V -r)
-          if [ -n "$ANDROID_ZIP" ]; then
-            echo "Extracting project from $ANDROID_ZIP..."
-            unzip -o "$ANDROID_ZIP" -d .extracted_android_tmp
-            if [ -f ".extracted_android_tmp/settings.gradle.kts" ]; then
-              cp -rf .extracted_android_tmp/. .
+
+          if [ -n "$SELECTED_ZIP" ]; then
+            echo "Extracting project from $SELECTED_ZIP..."
+            rm -rf .extracted_zip_tmp
+            unzip -o "$SELECTED_ZIP" -d .extracted_zip_tmp
+            if [ -f ".extracted_zip_tmp/settings.gradle.kts" ]; then
+              cp -rf .extracted_zip_tmp/. .
+              if [ -f ".extracted_zip_tmp/web-source/package.json" ]; then
+                echo "FORCED_WEB_DIR=web-source" >> "$GITHUB_ENV"
+              fi
+            elif [ -f ".extracted_zip_tmp/android/settings.gradle.kts" ]; then
+              cp -rf .extracted_zip_tmp/. .
+              cp -rf .extracted_zip_tmp/android/. .
+              if [ -f ".extracted_zip_tmp/package.json" ]; then
+                echo "FORCED_WEB_DIR=." >> "$GITHUB_ENV"
+              fi
             else
-              NESTED_DIR=$(dirname "$(find .extracted_android_tmp -maxdepth 4 -name "settings.gradle.kts" | head -n 1)")
-              if [ -n "$NESTED_DIR" ] && [ -f "$NESTED_DIR/settings.gradle.kts" ]; then
-                cp -rf "$NESTED_DIR"/. .
+              NESTED_GRADLE=$(dirname "$(find .extracted_zip_tmp -maxdepth 4 -name "settings.gradle.kts" | head -n 1)")
+              if [ -n "$NESTED_GRADLE" ] && [ -f "$NESTED_GRADLE/settings.gradle.kts" ]; then
+                cp -rf "$NESTED_GRADLE"/. .
+                if [ -f "$NESTED_GRADLE/web-source/package.json" ]; then
+                  echo "FORCED_WEB_DIR=web-source" >> "$GITHUB_ENV"
+                fi
+              elif [ -f ".extracted_zip_tmp/package.json" ]; then
+                if [ -d "web-source" ] && [ ! -d "src" ]; then
+                  cp -rf .extracted_zip_tmp/. web-source/
+                  echo "FORCED_WEB_DIR=web-source" >> "$GITHUB_ENV"
+                else
+                  cp -rf .extracted_zip_tmp/. .
+                  echo "FORCED_WEB_DIR=." >> "$GITHUB_ENV"
+                fi
               fi
             fi
-            rm -rf .extracted_android_tmp
+            rm -rf .extracted_zip_tmp
           elif [ ! -f "settings.gradle.kts" ] && [ -f "android/settings.gradle.kts" ]; then
             echo "Using nested android/ directory..."
             cp -rf android/. .
           fi
+
           if [ ! -f "settings.gradle.kts" ] || [ ! -f "app/build.gradle.kts" ]; then
             echo "::error::Android project files not found!"
             ls -la
@@ -960,11 +983,31 @@ jobs:
 
       - name: Build latest web assets from source
         run: |
-          WEB_DIR=""
-          if [ -f "package.json" ]; then
-            WEB_DIR="."
-          elif [ -f "web-source/package.json" ]; then
-            WEB_DIR="web-source"
+          WEB_DIR="\${FORCED_WEB_DIR:-}"
+          if [ -z "$WEB_DIR" ]; then
+            HAS_ROOT=0
+            HAS_WEBSRC=0
+            if [ -f "package.json" ] && [ -d "src" ]; then HAS_ROOT=1; fi
+            if [ -f "web-source/package.json" ] && [ -d "web-source/src" ]; then HAS_WEBSRC=1; fi
+            if [ "$HAS_ROOT" -eq 1 ] && [ "$HAS_WEBSRC" -eq 1 ]; then
+              ROOT_TS=$(git log -1 --format="%ct" -- src package.json 2>/dev/null || echo 0)
+              WEBSRC_TS=$(git log -1 --format="%ct" -- web-source/src web-source/package.json 2>/dev/null || echo 0)
+              ROOT_TS=\${ROOT_TS:-0}
+              WEBSRC_TS=\${WEBSRC_TS:-0}
+              if [ "$WEBSRC_TS" -ge "$ROOT_TS" ] 2>/dev/null; then
+                WEB_DIR="web-source"
+              else
+                WEB_DIR="."
+              fi
+            elif [ "$HAS_WEBSRC" -eq 1 ]; then
+              WEB_DIR="web-source"
+            elif [ "$HAS_ROOT" -eq 1 ]; then
+              WEB_DIR="."
+            elif [ -f "web-source/package.json" ]; then
+              WEB_DIR="web-source"
+            elif [ -f "package.json" ]; then
+              WEB_DIR="."
+            fi
           fi
           if [ -n "$WEB_DIR" ]; then
             echo "Building latest web assets from $WEB_DIR..."
@@ -1017,9 +1060,8 @@ export function generateProjectReadme(config: AndroidAppConfig): string {
 - **Version**: \`${config.versionName}\` (${config.versionCode})
 
 ## GitHub-এ ফাইল আপলোড, এডিট ও APK বানানোর ধাপসমূহ
-1. ডাউনলোড করা \`.zip\` ফাইলটি সরাসরি GitHub-এ আপলোড না করে আগে আপনার কম্পিউটার বা ফোনে **Extract / Unzip** করুন।
-2. GitHub রিপোজিটরিতে পুরনো কোনো \`.zip\` ফাইল থাকলে সেটি ডিলিট করে Unzip করা ফোল্ডারের **ভিতরের সব ফাইল ও ফোল্ডার** (যেমন \`src\`, \`public\`, \`android\`, \`.github\`, \`package.json\`) আপলোড করুন।
-3. এতে GitHub-এর ভিতরেই প্রতিটি কোড ফাইল সরাসরি এডিট করতে পারবেন এবং কোনো কোড পরিবর্তন করলে GitHub Actions স্বয়ংক্রিয়ভাবে নতুন ওয়েব ও APK বিল্ড তৈরি করবে।
-4. রিপোজিটরির **Actions** ট্যাবে গিয়ে **Build Android APK** বিল্ড শেষ হলে **Artifacts** থেকে \`app-debug.apk\` ডাউনলোড করে ইনস্টল করুন।
+1. আগে থেকে থাকা GitHub রিপোজিটরিতে সরাসরি **.zip আপলোড** করলে (যেমন \`khaddo-boraddo-android-apk.zip\` বা \`khaddo-boraddo-source-code.zip\`) GitHub Actions স্বয়ংক্রিয়ভাবে তা থেকে সর্বশেষ ওয়েব কোড ও Android প্রজেক্ট বিল্ড করে APK তৈরি করবে।
+2. আর GitHub-এ কোড সরাসরি এডিট করতে চাইলে কম্পিউটার বা ফোনে \`.zip\` ফাইলটি **Extract / Unzip** করে ভিতরের ফাইল ও ফোল্ডারগুলো (\`src\`, \`public\`, \`app\`, \`.github\`, \`package.json\`) আপলোড করুন অথবা অ্যাপের **«১-ক্লিকে GitHub-এ কোড পুশ করুন»** বাটন ব্যবহার করুন।
+3. রিপোজিটরির **Actions** ট্যাবে গিয়ে **Build Android APK** বিল্ড শেষ হলে **Artifacts** থেকে \`app-debug.apk\` ডাউনলোড করে ইনস্টল করুন।
 `;
 }

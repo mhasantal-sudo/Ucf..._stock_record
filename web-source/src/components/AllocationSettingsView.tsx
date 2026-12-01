@@ -4864,20 +4864,20 @@ export const AllocationSettingsView: React.FC<AllocationSettingsViewProps> = ({
 
           <div className="rounded-xl border border-amber-200 bg-amber-50/70 p-3.5 text-slate-800 space-y-1.5">
             <div className="font-extrabold text-amber-950">
-              অথবা ম্যানুয়ালি ZIP থেকে GitHub-এ কোড আপলোড করতে চাইলে:
+              সরাসরি ZIP ফাইল আগের GitHub রিপোজিটরিতে আপলোড করে APK বানানোর নিয়ম:
             </div>
             <ol className="list-decimal list-inside space-y-1 text-[11px] leading-relaxed text-slate-700">
               <li>
-                GitHub-এ সরাসরি <code className="font-mono font-bold">.zip</code> ফাইল আপলোড করলে তা এডিট করা যায় না। তাই আগে রিপোজিটরি থেকে পুরনো <code className="font-mono font-bold">.zip</code> ফাইলটি ডিলিট করুন।
+                আপনার GitHub রিপোজিটরিতে আগে থেকেই <code className="font-mono font-bold">app/</code> ও <code className="font-mono font-bold">.github/workflows/build-apk.yml</code> থাকলে সরাসরি উপরের <strong>«সম্পূর্ণ সোর্স কোড (.zip)»</strong> বা <strong>«শুধু ওয়েব সোর্স (.zip)»</strong> ডাউনলোড করে <code className="font-mono font-bold">Add file → Upload files</code>-এ আপলোড ও Commit করুন।
               </li>
               <li>
-                ডাউনলোড করা <strong>«সম্পূর্ণ সোর্স কোড (.zip)»</strong> বা <strong>«অ্যান্ড্রয়েড APK প্রজেক্ট (.zip)»</strong> আগে কম্পিউটার বা ফোনে <strong>Extract / Unzip</strong> করুন।
+                রিপোজিটরির রুটে পুরনো কোনো <code className="font-mono font-bold">package.json</code> (যেমন পুরনো Capacitor ফাইল) থাকলে এবং আপনি <strong>«অ্যান্ড্রয়েড APK প্রজেক্ট (.zip)»</strong> আপলোড করেন, তবে রুটের পুরনো <code className="font-mono font-bold">package.json</code> ডিলিট করে দিন অথবা <strong>«সম্পূর্ণ সোর্স কোড (.zip)»</strong> আপলোড করুন (নতুন <code className="font-mono font-bold">build-apk.yml</code> স্বয়ংক্রিয়ভাবে সর্বশেষ <code className="font-mono font-bold">web-source</code> বা রুট কোড থেকেই বিল্ড করবে)।
               </li>
               <li>
-                Unzip করা ফোল্ডারের <strong>ভিতরের ফাইল ও ফোল্ডারগুলো</strong> (<code className="font-mono">src</code>, <code className="font-mono">public</code>, <code className="font-mono">.github</code>, <code className="font-mono">package.json</code> ইত্যাদি) GitHub-এ আপলোড করুন (Hidden ফাইল চালু রেখে <code className="font-mono">.github</code> ফোল্ডারসহ আপলোড করবেন)।
+                অথবা উপরের <strong>«১-ক্লিকে সরাসরি GitHub-এ কোড পুশ করুন»</strong> ব্যবহার করলে কোনো ZIP ছাড়াই সব পুরনো অপ্রয়োজনীয় ফাইল পরিষ্কার হয়ে সরাসরি নতুন কোড ও <code className="font-mono font-bold">.github/workflows/build-apk.yml</code> আপডেট হয়ে যাবে।
               </li>
               <li>
-                এখন GitHub-এ যেকোনো ফাইল সরাসরি এডিট করলে Actions স্বয়ংক্রিয়ভাবে নতুন কোড থেকে Web ও APK বিল্ড করবে।
+                সবশেষে GitHub-এর <strong>Actions</strong> ট্যাবে <strong>Build Android APK</strong> সম্পন্ন হলে <strong>Artifacts</strong> থেকে নতুন <code className="font-mono font-bold">app-debug.apk</code> ডাউনলোড করে ইনস্টল করুন।
               </li>
             </ol>
           </div>
