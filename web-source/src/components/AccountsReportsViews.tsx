@@ -3,7 +3,6 @@ import html2canvas from 'html2canvas-pro';
 import { jsPDF } from 'jspdf';
 import {
   AlertCircle,
-  Check,
   Download,
   Edit3,
   FileSpreadsheet,
@@ -16,19 +15,21 @@ import {
   Wheat,
   X,
 } from 'lucide-react';
-import type {
-  AccountsKhaEntry,
-  AccountsMexpApprovedBill,
-  AccountsMexpMonth,
-  AccountsMexpRow,
-  AccountsPayMasterEntry,
-  AccountsProcurementRates,
-  AccountsReg1Row,
-  AccountsSalaryRow,
-  AllocationDatabase,
-  OfficerProfileSettings,
+import {
+  DEFAULT_LSD_RECEIPT_SECTORS,
+  type AccountsKhaEntry,
+  type AccountsMexpApprovedBill,
+  type AccountsMexpMonth,
+  type AccountsMexpRow,
+  type AccountsPayMasterEntry,
+  type AccountsProcurementRates,
+  type AccountsReg1Row,
+  type AccountsSalaryRow,
+  type AllocationDatabase,
+  type OfficerProfileSettings,
 } from '../types/allocation';
 import { OfficialDualLogoHeader } from './OfficialDualLogoHeader';
+import { FIXED_REPORT_ZOOM_PCT, ReportZoomFrame } from './ReportZoomFrame';
 import {
   ACCOUNTS_MONTHS,
   MXL_GROUPS,
@@ -38,12 +39,13 @@ import {
   blankSalaryRow,
   buildKhaMap,
   buildNotesPrefixMap,
-  calcBillTotals,
   computeDemandSchedule,
   computeMexpState,
   computeReg1Running,
   computeReg2Totals,
   computeReimbursementValues,
+  currentMxMonth,
+  detectSeasonFromKhamar,
   ensureAccountsData,
   formatInrBn,
   formatInrPlainBn,
@@ -55,10 +57,21 @@ import {
   getProcurementRatesForFy,
   k2,
   khaSectorList,
+  listLsdProcurementByOtherFys,
   mxYear,
   salaryRowTotal,
+  sortReg1RowsFifo,
 } from '../shared/accountsEngine';
-import { bnToEnDigits, toBnDigits } from '../shared/bnUtils';
+import { normLsdCommodity } from '../shared/lsdEngine';
+import {
+  bnToEnDigits,
+  formatBnDate,
+  normalizeAccountsDateStr,
+  toBnDigits,
+  toHtmlDateInputValue,
+  triggerDatePicker,
+} from '../shared/bnUtils';
+import { triggerBlobDownload } from '../shared/downloadUtils';
 
 type ActionResult = { ok: boolean; message?: string; error?: string };
 
@@ -79,14 +92,16 @@ function AccountsOfficialHeader({
   officer?: OfficerProfileSettings;
 }) {
   return (
-    <OfficialDualLogoHeader officer={officer} mode="report" className="mb-3">
-      <div className="text-center leading-relaxed">
-        <div className="text-xs sm:text-sm">অফিসের নামঃ {office}</div>
-        <div className="text-xs sm:text-sm">অফিস আইডি নং-{toBnDigits(officeId || '------')}</div>
-        <div className="text-xs sm:text-sm">অর্থবছরঃ {toBnDigits(fyCustom || fy)}</div>
-        <div className="text-sm sm:text-base font-bold mt-1">{title}</div>
-      </div>
-    </OfficialDualLogoHeader>
+    <div data-pdf-role="report-header">
+      <OfficialDualLogoHeader officer={officer} mode="report" className="mb-3">
+        <div className="text-center leading-relaxed">
+          <div className="text-xs sm:text-sm">অফিসের নামঃ {office}</div>
+          <div className="text-xs sm:text-sm">অফিস আইডি নং-{toBnDigits(officeId || '------')}</div>
+          <div className="text-xs sm:text-sm">অর্থবছরঃ {toBnDigits(fyCustom || fy)}</div>
+          <div className="text-sm sm:text-base font-bold mt-1">{title}</div>
+        </div>
+      </OfficialDualLogoHeader>
+    </div>
   );
 }
 
@@ -94,13 +109,15 @@ function AccountsSignBlock({
   signName,
   signDesig,
   signPlace,
+  className = 'mt-8 text-right text-xs leading-relaxed',
 }: {
   signName: string;
   signDesig: string;
   signPlace: string;
+  className?: string;
 }) {
   return (
-    <div className="mt-8 text-right text-xs leading-relaxed">
+    <div data-pdf-role="sign-footer" className={className}>
       <div className="font-bold">{signName}</div>
       <div>{signDesig}</div>
       <div>{signPlace}</div>
@@ -108,51 +125,893 @@ function AccountsSignBlock({
   );
 }
 
-function useAccountsSheetPdf(defaultName: string, onNotify?: (ok: boolean, text: string) => void) {
+function useAccountsSheetPdf(
+  defaultName: string,
+  onNotify?: (ok: boolean, text: string) => void,
+  officer?: OfficerProfileSettings,
+  customFontPx?: { outsidePx: number; tablePx: number },
+  contHeaderTitle?: string
+) {
   const sheetRef = useRef<HTMLDivElement>(null);
   const [isGenerating, setIsGenerating] = useState(false);
 
-  const downloadPdf = async (landscape = true) => {
+  const downloadPdf = async (landscape = true, fitOnePage = false) => {
     const el = sheetRef.current;
     if (!el) return;
     setIsGenerating(true);
+    const markerAttr = 'data-accounts-pdf-target';
+    const sandboxAttr = 'data-accounts-pdf-sandbox';
+    el.setAttribute(markerAttr, '1');
+    const reportScale = Math.min(1.45, Math.max(0.7, Number(officer?.reportFontScale ?? 100) / 100));
+    const tableScale = Math.min(1.45, Math.max(0.7, Number(officer?.tableFontScale ?? 100) / 100));
+    const fitTablePx = ((landscape ? 9.5 : 10) * tableScale).toFixed(2);
+    const normalTablePx = (11.5 * tableScale).toFixed(2);
+    const compactTablePx = (10.5 * tableScale).toFixed(2);
+
+    let sandbox: HTMLDivElement | null = null;
+    let sharedStyleEl: HTMLStyleElement | null = null;
+
     try {
       if (document.fonts && document.fonts.ready) await document.fonts.ready;
-      const cv = await html2canvas(el, {
-        scale: 2,
-        useCORS: true,
-        backgroundColor: '#ffffff',
-      });
+
+      const targetW = landscape ? 1123 : 794;
+      const pageW = landscape ? 297 : 210;
+      const pageH = landscape ? 210 : 297;
+      const margin = fitOnePage ? 6 : 8;
+      const usableW = pageW - margin * 2;
+      const usableH = pageH - margin * 2;
+      const pageBoxH = Math.floor((targetW * usableH) / usableW);
+      const padY = customFontPx ? 12 : fitOnePage ? 14 : 16;
+      const padX = customFontPx ? 16 : fitOnePage ? 18 : 20;
+
+      const buildPdfCssText = (scopeSelector: string) =>
+        customFontPx
+          ? `
+            ${scopeSelector} * { box-sizing: border-box; }
+            ${scopeSelector},
+            ${scopeSelector} .text-xs,
+            ${scopeSelector} .text-sm,
+            ${scopeSelector} .text-base,
+            ${scopeSelector} p,
+            ${scopeSelector} div,
+            ${scopeSelector} span,
+            ${scopeSelector} input {
+              font-size: ${customFontPx.outsidePx}px !important;
+            }
+            ${scopeSelector} table.official-table { width: 100% !important; max-width: 100% !important; border-collapse: collapse !important; }
+            ${scopeSelector} table.official-table,
+            ${scopeSelector} table.official-table th,
+            ${scopeSelector} table.official-table td,
+            ${scopeSelector} table.official-table th *,
+            ${scopeSelector} table.official-table td * {
+              font-size: ${customFontPx.tablePx}px !important;
+            }
+            ${scopeSelector} table.official-table th,
+            ${scopeSelector} table.official-table td {
+              padding: 2.2px 4px !important;
+              line-height: 1.22 !important;
+            }
+            ${scopeSelector} .no-print { display: none !important; }
+          `
+          : fitOnePage
+          ? `
+            ${scopeSelector} * { box-sizing: border-box; }
+            ${scopeSelector} table.official-table { width: 100% !important; max-width: 100% !important; border-collapse: collapse !important; }
+            ${scopeSelector} table.official-table th,
+            ${scopeSelector} table.official-table td {
+              padding: ${landscape ? '2.5px 3px' : '2px 4px'} !important;
+              font-size: ${fitTablePx}px !important;
+              line-height: 1.2 !important;
+            }
+            ${scopeSelector} .mt-8 { margin-top: 14px !important; }
+            ${scopeSelector} .no-print { display: none !important; }
+          `
+          : `
+            ${scopeSelector} * { box-sizing: border-box; }
+            ${scopeSelector} table.official-table { width: 100% !important; max-width: 100% !important; border-collapse: collapse !important; }
+            ${scopeSelector} table.official-table th,
+            ${scopeSelector} table.official-table td {
+              font-size: ${normalTablePx}px !important;
+            }
+            ${scopeSelector} table.official-table--compact th,
+            ${scopeSelector} table.official-table--compact td {
+              font-size: ${compactTablePx}px !important;
+            }
+            ${scopeSelector} .no-print { display: none !important; }
+          `;
+
+      // Offscreen sandbox at exact targetW to measure true heights before building discrete A4 pages
+      sandbox = document.createElement('div');
+      sandbox.setAttribute(sandboxAttr, '1');
+      sandbox.style.cssText = `
+        position: fixed;
+        left: -99999px;
+        top: 0;
+        width: ${targetW}px;
+        background: #ffffff;
+        z-index: -1;
+        pointer-events: none;
+        visibility: visible;
+      `;
+      sandbox.style.setProperty('--report-font-scale', String(reportScale));
+      sandbox.style.setProperty('--table-font-scale', String(tableScale));
+      if (customFontPx) {
+        sandbox.style.setProperty('--mexp-outside-font', `${customFontPx.outsidePx}px`);
+        sandbox.style.setProperty('--mexp-table-font', `${customFontPx.tablePx}px`);
+        sandbox.style.fontSize = `${customFontPx.outsidePx}px`;
+      }
+
+      sharedStyleEl = document.createElement('style');
+      sharedStyleEl.textContent = buildPdfCssText(`[${sandboxAttr}="1"]`);
+      document.head.appendChild(sharedStyleEl);
+      document.body.appendChild(sandbox);
+
+      const measureClone = el.cloneNode(true) as HTMLElement;
+      measureClone.style.width = `${targetW}px`;
+      measureClone.style.minWidth = `${targetW}px`;
+      measureClone.style.maxWidth = `${targetW}px`;
+      measureClone.style.border = 'none';
+      measureClone.style.borderRadius = '0';
+      measureClone.style.boxShadow = 'none';
+      measureClone.style.margin = '0';
+      measureClone.style.overflow = 'visible';
+      measureClone.style.background = '#ffffff';
+      measureClone.style.padding = `${padY}px ${padX}px`;
+      sandbox.appendChild(measureClone);
+
+      const imgs = Array.from(measureClone.querySelectorAll('img'));
+      if (imgs.length > 0) {
+        await Promise.all(
+          imgs.map((im) =>
+            im.complete
+              ? Promise.resolve()
+              : new Promise<void>((res) => {
+                  im.onload = () => res();
+                  im.onerror = () => res();
+                })
+          )
+        );
+      }
+
+      const totalNaturalH = Math.ceil(measureClone.getBoundingClientRect().height);
+      const isUserEnlargedCustom =
+        Boolean(customFontPx) &&
+        (customFontPx!.outsidePx > 12.2 || customFontPx!.tablePx > 12.2);
+      const fitsSinglePage =
+        totalNaturalH <= pageBoxH - 8 ||
+        (fitOnePage && (!isUserEnlargedCustom || totalNaturalH <= pageBoxH * 1.04));
+
       const pdf = new jsPDF({
         unit: 'mm',
         format: 'a4',
         orientation: landscape ? 'landscape' : 'portrait',
         compress: true,
       });
-      const pageW = landscape ? 297 : 210;
-      const pageH = landscape ? 210 : 297;
-      const margin = 8;
-      const usableW = pageW - margin * 2;
-      const usableH = pageH - margin * 2;
-      const imgH = (usableW * cv.height) / cv.width;
-      const dataUrl = cv.toDataURL('image/jpeg', 0.96);
 
-      if (imgH <= usableH) {
-        pdf.addImage(dataUrl, 'JPEG', margin, margin, usableW, imgH);
+      const captureSinglePageFallback = async () => {
+        const cv = await html2canvas(el, {
+          scale: 2,
+          useCORS: true,
+          backgroundColor: '#ffffff',
+          width: targetW,
+          windowWidth: targetW,
+          scrollX: 0,
+          scrollY: 0,
+          onclone: (clonedDoc) => {
+            const clonedEl = clonedDoc.querySelector(`[${markerAttr}="1"]`) as HTMLElement | null;
+            if (!clonedEl) return;
+
+            clonedDoc.documentElement.style.setProperty('--report-font-scale', String(reportScale));
+            clonedDoc.documentElement.style.setProperty('--table-font-scale', String(tableScale));
+            clonedDoc.documentElement.style.width = `${targetW}px`;
+            clonedDoc.documentElement.style.minWidth = `${targetW}px`;
+            clonedDoc.documentElement.style.margin = '0';
+            clonedDoc.documentElement.style.padding = '0';
+            clonedDoc.documentElement.style.overflow = 'visible';
+
+            clonedDoc.body.style.width = `${targetW}px`;
+            clonedDoc.body.style.minWidth = `${targetW}px`;
+            clonedDoc.body.style.margin = '0';
+            clonedDoc.body.style.padding = '0';
+            clonedDoc.body.style.overflow = 'visible';
+            clonedDoc.body.style.background = '#ffffff';
+
+            clonedDoc.body.replaceChildren(clonedEl);
+
+            clonedEl.style.width = `${targetW}px`;
+            clonedEl.style.minWidth = `${targetW}px`;
+            clonedEl.style.maxWidth = `${targetW}px`;
+            clonedEl.style.boxSizing = 'border-box';
+            clonedEl.style.overflow = 'visible';
+            clonedEl.style.border = 'none';
+            clonedEl.style.borderRadius = '0';
+            clonedEl.style.boxShadow = 'none';
+            clonedEl.style.margin = '0';
+            clonedEl.style.background = '#ffffff';
+            clonedEl.style.padding = `${padY}px ${padX}px`;
+
+            if (customFontPx) {
+              clonedEl.style.setProperty('--mexp-outside-font', `${customFontPx.outsidePx}px`);
+              clonedEl.style.setProperty('--mexp-table-font', `${customFontPx.tablePx}px`);
+              clonedEl.style.fontSize = `${customFontPx.outsidePx}px`;
+            }
+
+            const styleTag = clonedDoc.createElement('style');
+            styleTag.textContent = buildPdfCssText(`[${markerAttr}="1"]`);
+            clonedDoc.head.appendChild(styleTag);
+          },
+        });
+        const dataUrl = cv.toDataURL('image/jpeg', 0.96);
+        const imgH = (usableW * cv.height) / cv.width;
+        if (imgH <= usableH) {
+          pdf.addImage(dataUrl, 'JPEG', margin, margin, usableW, imgH);
+        } else if (fitOnePage) {
+          const ratio = Math.min(usableW / cv.width, usableH / cv.height);
+          const drawW = cv.width * ratio;
+          const drawH = cv.height * ratio;
+          const offsetX = margin + (usableW - drawW) / 2;
+          pdf.addImage(dataUrl, 'JPEG', offsetX, margin, drawW, drawH);
+        } else {
+          // Safe cropped slice fallback for non-table long documents
+          const slicePxH = Math.floor((cv.width * usableH) / usableW);
+          let srcY = 0;
+          let pageIdx = 0;
+          while (srcY < cv.height) {
+            const takeH = Math.min(slicePxH, cv.height - srcY);
+            const sliceCanvas = document.createElement('canvas');
+            sliceCanvas.width = cv.width;
+            sliceCanvas.height = takeH;
+            const ctx = sliceCanvas.getContext('2d');
+            if (ctx) {
+              ctx.fillStyle = '#ffffff';
+              ctx.fillRect(0, 0, sliceCanvas.width, sliceCanvas.height);
+              ctx.drawImage(cv, 0, srcY, cv.width, takeH, 0, 0, cv.width, takeH);
+            }
+            if (pageIdx > 0) pdf.addPage();
+            const drawH = (usableW * takeH) / cv.width;
+            pdf.addImage(sliceCanvas.toDataURL('image/jpeg', 0.96), 'JPEG', margin, margin, usableW, drawH);
+            srcY += takeH;
+            pageIdx++;
+          }
+        }
+      };
+
+      const sectorListEl = measureClone.querySelector('[data-pdf-role="sector-list"]') as HTMLElement | null;
+      const singleTableEl = !sectorListEl
+        ? (measureClone.querySelector('[data-pdf-role="single-table"]') as HTMLTableElement | null) ||
+          (measureClone.querySelector('table.official-table') as HTMLTableElement | null)
+        : null;
+
+      if (fitsSinglePage || (!sectorListEl && !singleTableEl)) {
+        await captureSinglePageFallback();
       } else {
-        let remaining = imgH;
-        let offsetY = margin;
-        let pageIdx = 0;
-        while (remaining > 0) {
-          if (pageIdx > 0) pdf.addPage();
-          pdf.addImage(dataUrl, 'JPEG', margin, offsetY, usableW, imgH);
-          remaining -= usableH;
-          offsetY -= usableH;
-          pageIdx++;
+        const footerStripH = 26;
+        const bodyMaxH = pageBoxH - padY * 2 - footerStripH - 16;
+
+        const outerHeight = (node: HTMLElement | null, extra = 0): number => {
+          if (!node) return 0;
+          const cs = window.getComputedStyle(node);
+          const mt = parseFloat(cs.marginTop || '0') || 0;
+          const mb = parseFloat(cs.marginBottom || '0') || 0;
+          return Math.ceil(node.getBoundingClientRect().height + mt + mb + extra);
+        };
+
+        const createContHeader = (): HTMLElement => {
+          const bar = document.createElement('div');
+          bar.style.cssText =
+            'border-bottom: 1px solid #cbd5e1; padding-bottom: 4px; margin-bottom: 8px; display: flex; justify-content: space-between; align-items: center; font-size: 11px; font-weight: 700; color: #1e293b;';
+          const leftSpan = document.createElement('span');
+          leftSpan.textContent = contHeaderTitle || defaultName;
+          const rightSpan = document.createElement('span');
+          rightSpan.textContent = 'চলমান পাতা';
+          rightSpan.style.fontWeight = '600';
+          rightSpan.style.color = '#64748b';
+          bar.appendChild(leftSpan);
+          bar.appendChild(rightSpan);
+          return bar;
+        };
+
+        // Measure exact continuation header height in sandbox
+        const tempCont = createContHeader();
+        sandbox.appendChild(tempCont);
+        const contHeaderH = outerHeight(tempCont, 4);
+        tempCont.remove();
+
+        const measureTableMetrics = (tbl: HTMLTableElement) => {
+          const thead = tbl.querySelector('thead');
+          const tbody = tbl.querySelector('tbody');
+          const theadH = thead ? Math.ceil(thead.getBoundingClientRect().height) : 0;
+          const rows = tbody
+            ? (Array.from(tbody.children).filter((ch) => ch.tagName === 'TR') as HTMLTableRowElement[])
+            : [];
+          const rowHeights = rows.map((r) => Math.ceil(r.getBoundingClientRect().height));
+          const firstTr = tbl.querySelector('thead > tr');
+          const hasColSpan = firstTr
+            ? Array.from(firstTr.children).some((c) => Number(c.getAttribute('colspan') || 1) > 1)
+            : true;
+          const colWidths =
+            !hasColSpan && firstTr
+              ? Array.from(firstTr.children).map((c) => Math.round(c.getBoundingClientRect().width * 10) / 10)
+              : [];
+          return { thead, tbody, theadH, rows, rowHeights, colWidths, hasColSpan };
+        };
+
+        const buildSlicedTable = (
+          srcTable: HTMLTableElement,
+          metrics: ReturnType<typeof measureTableMetrics>,
+          rowStart: number,
+          rowEnd: number
+        ): HTMLTableElement => {
+          const cloneTbl = srcTable.cloneNode(false) as HTMLTableElement;
+          cloneTbl.style.width = '100%';
+          cloneTbl.style.maxWidth = '100%';
+          if (!metrics.hasColSpan && metrics.colWidths.length > 0) {
+            cloneTbl.style.tableLayout = 'fixed';
+            const cg = document.createElement('colgroup');
+            for (const w of metrics.colWidths) {
+              const col = document.createElement('col');
+              col.style.width = `${w}px`;
+              cg.appendChild(col);
+            }
+            cloneTbl.appendChild(cg);
+          }
+          if (metrics.thead) {
+            cloneTbl.appendChild(metrics.thead.cloneNode(true));
+          }
+          const newBody = document.createElement('tbody');
+          if (metrics.tbody) newBody.className = metrics.tbody.className;
+          for (let i = rowStart; i < rowEnd; i++) {
+            newBody.appendChild(metrics.rows[i].cloneNode(true));
+          }
+          cloneTbl.appendChild(newBody);
+          return cloneTbl;
+        };
+
+        const buildPageContainer = (
+          bodyContent: HTMLElement[],
+          pageNum: number,
+          totalPages: number
+        ): HTMLElement => {
+          const box = document.createElement('div');
+          box.className = el.classList.contains('official-report-sheet--mexp')
+            ? 'official-report-sheet official-report-sheet--mexp'
+            : 'official-report-sheet';
+          box.setAttribute(sandboxAttr, '1');
+          box.style.cssText = `
+            width: ${targetW}px;
+            height: ${pageBoxH}px;
+            padding: ${padY}px ${padX}px;
+            background: #ffffff;
+            display: flex;
+            flex-direction: column;
+            justify-content: space-between;
+            overflow: hidden;
+            box-sizing: border-box;
+          `;
+          box.style.setProperty('--report-font-scale', String(reportScale));
+          box.style.setProperty('--table-font-scale', String(tableScale));
+          if (customFontPx) {
+            box.style.setProperty('--mexp-outside-font', `${customFontPx.outsidePx}px`);
+            box.style.setProperty('--mexp-table-font', `${customFontPx.tablePx}px`);
+            box.style.fontSize = `${customFontPx.outsidePx}px`;
+          }
+
+          const mainWrap = document.createElement('div');
+          mainWrap.style.cssText =
+            'flex: 1 1 auto; overflow: hidden; min-height: 0; padding-bottom: 8px; box-sizing: border-box;';
+          for (const node of bodyContent) {
+            mainWrap.appendChild(node);
+          }
+          box.appendChild(mainWrap);
+
+          const footer = document.createElement('div');
+          footer.style.cssText = `
+            flex: 0 0 auto;
+            height: ${footerStripH}px;
+            border-top: 1px solid #cbd5e1;
+            padding-top: 4px;
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            font-size: 10px;
+            color: #475569;
+            background: #ffffff;
+          `;
+          const fLeft = document.createElement('span');
+          fLeft.textContent = contHeaderTitle || defaultName;
+          const fRight = document.createElement('span');
+          fRight.textContent = `পৃষ্ঠা ${toBnDigits(pageNum)} / ${toBnDigits(totalPages)}`;
+          fRight.style.fontWeight = '700';
+          footer.appendChild(fLeft);
+          footer.appendChild(fRight);
+          box.appendChild(footer);
+          return box;
+        };
+
+        const reportHeaderEl = measureClone.querySelector('[data-pdf-role="report-header"]') as HTMLElement | null;
+        const signFooterEl = measureClone.querySelector('[data-pdf-role="sign-footer"]') as HTMLElement | null;
+        const signH = signFooterEl ? outerHeight(signFooterEl, 16) : 0;
+
+        const pageNodes: HTMLElement[] = [];
+
+        if (sectorListEl) {
+          const headerH = reportHeaderEl ? outerHeight(reportHeaderEl, 8) : 0;
+          const blockEls = Array.from(
+            sectorListEl.querySelectorAll('[data-pdf-role="sector-block"]')
+          ) as HTMLElement[];
+
+          const parsedBlocks = blockEls
+            .map((blk) => {
+              const titleEl = blk.querySelector('[data-pdf-role="sector-title"]') as HTMLElement | null;
+              const tblEl = blk.querySelector('table.official-table') as HTMLTableElement | null;
+              if (!tblEl) return null;
+              const titleH = titleEl ? outerHeight(titleEl, 6) : 0;
+              const metrics = measureTableMetrics(tblEl);
+              const rowsSumH = metrics.rowHeights.reduce((acc, h) => acc + h, 0);
+              return { titleEl, tblEl, titleH, metrics, rowsSumH };
+            })
+            .filter((x): x is NonNullable<typeof x> => x !== null);
+
+          interface SectorSlicePlan {
+            secIdx: number;
+            rowStart: number;
+            rowEnd: number;
+            isCont: boolean;
+          }
+          interface Reg2PagePlan {
+            isFirst: boolean;
+            slices: SectorSlicePlan[];
+            usedH: number;
+            includeSign: boolean;
+          }
+
+          const plans: Reg2PagePlan[] = [
+            { isFirst: true, slices: [], usedH: headerH, includeSign: false },
+          ];
+          const curPlan = () => plans[plans.length - 1];
+          const openNewPlan = () => {
+            plans.push({ isFirst: false, slices: [], usedH: contHeaderH, includeSign: false });
+          };
+
+          parsedBlocks.forEach((blk, secIdx) => {
+            const fullSecH = blk.titleH + blk.metrics.theadH + blk.rowsSumH + 4;
+            const freshMaxBody = bodyMaxH - contHeaderH;
+
+            // Keep short/normal sector blocks together without breaking mid-table
+            if (fullSecH <= freshMaxBody) {
+              const p = curPlan();
+              const gap = p.slices.length > 0 ? 14 : 0;
+              if (p.slices.length > 0 && p.usedH + gap + fullSecH > bodyMaxH) {
+                openNewPlan();
+              }
+              const target = curPlan();
+              const gap2 = target.slices.length > 0 ? 14 : 0;
+              target.slices.push({
+                secIdx,
+                rowStart: 0,
+                rowEnd: blk.metrics.rows.length,
+                isCont: false,
+              });
+              target.usedH += gap2 + fullSecH;
+              return;
+            }
+
+            // Sector taller than a single page -> split cleanly across <tr> boundaries ONLY
+            let cursor = 0;
+            const totalRows = blk.metrics.rows.length;
+            while (cursor < totalRows) {
+              const p = curPlan();
+              const gap = p.slices.length > 0 ? 14 : 0;
+              const minRowsNeed =
+                blk.metrics.rowHeights[cursor] +
+                (cursor + 1 < totalRows ? blk.metrics.rowHeights[cursor + 1] : 0);
+              const minStartH = blk.titleH + blk.metrics.theadH + minRowsNeed + 4;
+              if (p.slices.length > 0 && p.usedH + gap + minStartH > bodyMaxH) {
+                openNewPlan();
+              }
+
+              const target = curPlan();
+              const gapNow = target.slices.length > 0 ? 14 : 0;
+              target.usedH += gapNow + blk.titleH + blk.metrics.theadH + 4;
+
+              const sliceStart = cursor;
+              while (cursor < totalRows && target.usedH + blk.metrics.rowHeights[cursor] <= bodyMaxH) {
+                target.usedH += blk.metrics.rowHeights[cursor];
+                cursor++;
+              }
+              if (cursor === sliceStart) {
+                target.usedH += blk.metrics.rowHeights[cursor];
+                cursor++;
+              }
+              // Avoid stranding only the final "সর্বমোট" row alone on the next page
+              if (cursor === totalRows - 1 && cursor - sliceStart >= 2) {
+                cursor--;
+                target.usedH -= blk.metrics.rowHeights[cursor];
+              }
+              target.slices.push({
+                secIdx,
+                rowStart: sliceStart,
+                rowEnd: cursor,
+                isCont: sliceStart > 0,
+              });
+
+              if (cursor < totalRows) {
+                openNewPlan();
+              }
+            }
+          });
+
+          if (signFooterEl) {
+            const lastP = curPlan();
+            if (lastP.usedH + signH <= bodyMaxH) {
+              lastP.includeSign = true;
+            } else {
+              const lastSlice = lastP.slices[lastP.slices.length - 1];
+              const lastBlk = lastSlice ? parsedBlocks[lastSlice.secIdx] : undefined;
+              const lastSliceH =
+                lastSlice && lastBlk
+                  ? lastBlk.titleH +
+                    lastBlk.metrics.theadH +
+                    lastBlk.metrics.rowHeights
+                      .slice(lastSlice.rowStart, lastSlice.rowEnd)
+                      .reduce((a, b) => a + b, 0) +
+                    4
+                  : bodyMaxH;
+              if (lastP.slices.length > 1 && contHeaderH + lastSliceH + signH <= bodyMaxH) {
+                const moved = lastP.slices.pop()!;
+                openNewPlan();
+                const np = curPlan();
+                np.slices.push(moved);
+                np.includeSign = true;
+              } else {
+                openNewPlan();
+                curPlan().includeSign = true;
+              }
+            }
+          }
+
+          const buildReg2Page = (plan: Reg2PagePlan, pNum: number, totP: number) => {
+            const nodes: HTMLElement[] = [];
+            if (plan.isFirst && reportHeaderEl) {
+              nodes.push(reportHeaderEl.cloneNode(true) as HTMLElement);
+            } else if (!plan.isFirst) {
+              nodes.push(createContHeader());
+            }
+
+            plan.slices.forEach((sl, slIdx) => {
+              const blk = parsedBlocks[sl.secIdx];
+              const wrap = document.createElement('div');
+              if (slIdx > 0) wrap.style.marginTop = '12px';
+              if (blk.titleEl) {
+                const tClone = blk.titleEl.cloneNode(true) as HTMLElement;
+                if (sl.isCont) {
+                  tClone.textContent = `${tClone.textContent || ''} (চলমান)`;
+                }
+                wrap.appendChild(tClone);
+              }
+              wrap.appendChild(buildSlicedTable(blk.tblEl, blk.metrics, sl.rowStart, sl.rowEnd));
+              nodes.push(wrap);
+            });
+
+            if (plan.includeSign && signFooterEl) {
+              const sClone = signFooterEl.cloneNode(true) as HTMLElement;
+              sClone.style.marginTop = '14px';
+              nodes.push(sClone);
+            }
+
+            return buildPageContainer(nodes, pNum, totP);
+          };
+
+          // Sandbox DOM overflow guard: never allow any table/signature to enter footer strip
+          let reg2Guard = 0;
+          while (reg2Guard < 16) {
+            reg2Guard++;
+            let hadOverflow = false;
+            for (let pi = 0; pi < plans.length; pi++) {
+              const testEl = buildReg2Page(plans[pi], pi + 1, plans.length);
+              sandbox!.appendChild(testEl);
+              const mainWrap = testEl.firstElementChild as HTMLElement | null;
+              const overflowed = Boolean(
+                mainWrap && mainWrap.scrollHeight > mainWrap.clientHeight + 1
+              );
+              testEl.remove();
+              if (!overflowed) continue;
+
+              hadOverflow = true;
+              const p = plans[pi];
+              if (p.includeSign && p.slices.length > 0) {
+                p.includeSign = false;
+                plans.splice(pi + 1, 0, {
+                  isFirst: false,
+                  slices: [],
+                  usedH: contHeaderH + signH,
+                  includeSign: true,
+                });
+                break;
+              }
+              if (p.slices.length > 1) {
+                const moved = p.slices.pop()!;
+                const nextP = plans[pi + 1];
+                if (nextP && !nextP.isFirst) {
+                  nextP.slices.unshift(moved);
+                } else {
+                  plans.splice(pi + 1, 0, {
+                    isFirst: false,
+                    slices: [moved],
+                    usedH: contHeaderH,
+                    includeSign: false,
+                  });
+                }
+                break;
+              }
+              if (p.slices.length === 1 && p.slices[0].rowEnd - p.slices[0].rowStart > 1) {
+                const sl = p.slices[0];
+                const newEnd = sl.rowEnd - 1;
+                const movedSlice: SectorSlicePlan = {
+                  secIdx: sl.secIdx,
+                  rowStart: newEnd,
+                  rowEnd: sl.rowEnd,
+                  isCont: true,
+                };
+                sl.rowEnd = newEnd;
+                const nextP = plans[pi + 1];
+                if (
+                  nextP &&
+                  !nextP.isFirst &&
+                  nextP.slices[0] &&
+                  nextP.slices[0].secIdx === sl.secIdx &&
+                  nextP.slices[0].rowStart === movedSlice.rowEnd
+                ) {
+                  nextP.slices[0].rowStart = movedSlice.rowStart;
+                  nextP.slices[0].isCont = true;
+                } else {
+                  plans.splice(pi + 1, 0, {
+                    isFirst: false,
+                    slices: [movedSlice],
+                    usedH: contHeaderH,
+                    includeSign: false,
+                  });
+                }
+                break;
+              }
+            }
+            if (!hadOverflow) break;
+          }
+
+          const totalPages = plans.length;
+          plans.forEach((plan, pIdx) => {
+            const pageEl = buildReg2Page(plan, pIdx + 1, totalPages);
+            sandbox!.appendChild(pageEl);
+            pageNodes.push(pageEl);
+          });
+        } else if (singleTableEl) {
+          // Single-table sheet (e.g. Register-1, Chak-Ka, Demand, Kha, MEXP)
+          const children = Array.from(measureClone.children) as HTMLElement[];
+          const tblTopIdx = children.findIndex((c) => c === singleTableEl || c.contains(singleTableEl));
+          const preEls = tblTopIdx > 0 ? children.slice(0, tblTopIdx) : [];
+          const postEls = tblTopIdx >= 0 ? children.slice(tblTopIdx + 1) : [];
+
+          const preH = preEls.reduce((acc, elNode) => acc + outerHeight(elNode, 8), 0);
+          const postH = postEls.reduce((acc, elNode) => acc + outerHeight(elNode, 14), 0);
+          const metrics = measureTableMetrics(singleTableEl);
+          const totalRows = metrics.rows.length;
+
+          interface SinglePagePlan {
+            isFirst: boolean;
+            rowStart: number;
+            rowEnd: number;
+            usedH: number;
+            includePost: boolean;
+          }
+
+          const plans: SinglePagePlan[] = [];
+          let cursor = 0;
+          if (totalRows === 0) {
+            plans.push({
+              isFirst: true,
+              rowStart: 0,
+              rowEnd: 0,
+              usedH: preH + metrics.theadH,
+              includePost: true,
+            });
+          } else {
+            while (cursor < totalRows) {
+              const isFirst = plans.length === 0;
+              let usedH = (isFirst ? preH : contHeaderH) + metrics.theadH + 8;
+              const sliceStart = cursor;
+              while (cursor < totalRows && usedH + metrics.rowHeights[cursor] <= bodyMaxH) {
+                usedH += metrics.rowHeights[cursor];
+                cursor++;
+              }
+              if (cursor === sliceStart) {
+                usedH += metrics.rowHeights[cursor];
+                cursor++;
+              }
+              if (cursor === totalRows - 1 && cursor - sliceStart >= 2) {
+                cursor--;
+                usedH -= metrics.rowHeights[cursor];
+              }
+              plans.push({
+                isFirst,
+                rowStart: sliceStart,
+                rowEnd: cursor,
+                usedH,
+                includePost: false,
+              });
+            }
+
+            if (postEls.length > 0) {
+              const lastP = plans[plans.length - 1];
+              if (lastP.usedH + postH <= bodyMaxH) {
+                lastP.includePost = true;
+              } else {
+                const splitPoint = lastP.rowEnd - 2;
+                const movedRowsH =
+                  lastP.rowEnd - lastP.rowStart >= 3
+                    ? metrics.rowHeights
+                        .slice(splitPoint, lastP.rowEnd)
+                        .reduce((a, b) => a + b, 0)
+                    : 0;
+                if (
+                  lastP.rowEnd - lastP.rowStart >= 3 &&
+                  contHeaderH + metrics.theadH + movedRowsH + postH + 8 <= bodyMaxH
+                ) {
+                  // Move last 2 rows (e.g. last entry + সর্বমোট) onto final page with signature
+                  const movedEnd = lastP.rowEnd;
+                  lastP.rowEnd = splitPoint;
+                  plans.push({
+                    isFirst: false,
+                    rowStart: splitPoint,
+                    rowEnd: movedEnd,
+                    usedH: contHeaderH + metrics.theadH + movedRowsH + postH + 8,
+                    includePost: true,
+                  });
+                } else {
+                  plans.push({
+                    isFirst: false,
+                    rowStart: totalRows,
+                    rowEnd: totalRows,
+                    usedH: contHeaderH + postH,
+                    includePost: true,
+                  });
+                }
+              }
+            }
+          }
+
+          const buildSinglePage = (plan: SinglePagePlan, pNum: number, totP: number) => {
+            const nodes: HTMLElement[] = [];
+            if (plan.isFirst) {
+              preEls.forEach((pe) => {
+                const c = pe.cloneNode(true) as HTMLElement;
+                c.style.marginBottom = '8px';
+                nodes.push(c);
+              });
+            } else {
+              nodes.push(createContHeader());
+            }
+
+            if (plan.rowEnd > plan.rowStart || (plan.rowStart === 0 && totalRows === 0)) {
+              nodes.push(buildSlicedTable(singleTableEl, metrics, plan.rowStart, plan.rowEnd));
+            }
+
+            if (plan.includePost) {
+              postEls.forEach((po) => {
+                const c = po.cloneNode(true) as HTMLElement;
+                c.style.marginTop = '14px';
+                nodes.push(c);
+              });
+            }
+
+            return buildPageContainer(nodes, pNum, totP);
+          };
+
+          // Sandbox DOM overflow guard: never allow any table/signature to enter footer strip
+          let singleGuard = 0;
+          while (singleGuard < 16) {
+            singleGuard++;
+            let hadOverflow = false;
+            for (let pi = 0; pi < plans.length; pi++) {
+              const testEl = buildSinglePage(plans[pi], pi + 1, plans.length);
+              sandbox!.appendChild(testEl);
+              const mainWrap = testEl.firstElementChild as HTMLElement | null;
+              const overflowed = Boolean(
+                mainWrap && mainWrap.scrollHeight > mainWrap.clientHeight + 1
+              );
+              testEl.remove();
+              if (!overflowed) continue;
+
+              hadOverflow = true;
+              const p = plans[pi];
+              if (p.includePost && p.rowEnd > p.rowStart) {
+                p.includePost = false;
+                plans.splice(pi + 1, 0, {
+                  isFirst: false,
+                  rowStart: totalRows,
+                  rowEnd: totalRows,
+                  usedH: contHeaderH + postH,
+                  includePost: true,
+                });
+                break;
+              }
+              if (p.rowEnd - p.rowStart > 1) {
+                const movedStart = p.rowEnd - 1;
+                const oldEnd = p.rowEnd;
+                p.rowEnd = movedStart;
+                const nextP = plans[pi + 1];
+                if (nextP && !nextP.isFirst && nextP.rowStart === oldEnd) {
+                  nextP.rowStart = movedStart;
+                } else {
+                  plans.splice(pi + 1, 0, {
+                    isFirst: false,
+                    rowStart: movedStart,
+                    rowEnd: oldEnd,
+                    usedH: contHeaderH + metrics.theadH,
+                    includePost: false,
+                  });
+                }
+                break;
+              }
+            }
+            if (!hadOverflow) break;
+          }
+
+          const totalPages = plans.length;
+          plans.forEach((plan, pIdx) => {
+            const pageEl = buildSinglePage(plan, pIdx + 1, totalPages);
+            sandbox!.appendChild(pageEl);
+            pageNodes.push(pageEl);
+          });
+        }
+
+        for (let pIdx = 0; pIdx < pageNodes.length; pIdx++) {
+          const pNode = pageNodes[pIdx];
+          const pageCv = await html2canvas(pNode, {
+            scale: 2,
+            useCORS: true,
+            backgroundColor: '#ffffff',
+            width: targetW,
+            height: pageBoxH,
+            windowWidth: targetW,
+            windowHeight: pageBoxH,
+            x: 0,
+            y: 0,
+            scrollX: 0,
+            scrollY: 0,
+            onclone: (clonedDoc, clonedPage) => {
+              clonedDoc.documentElement.style.setProperty('--report-font-scale', String(reportScale));
+              clonedDoc.documentElement.style.setProperty('--table-font-scale', String(tableScale));
+              clonedDoc.documentElement.style.width = `${targetW}px`;
+              clonedDoc.documentElement.style.height = `${pageBoxH}px`;
+              clonedDoc.documentElement.style.margin = '0';
+              clonedDoc.documentElement.style.padding = '0';
+              clonedDoc.documentElement.style.overflow = 'hidden';
+
+              clonedDoc.body.style.width = `${targetW}px`;
+              clonedDoc.body.style.height = `${pageBoxH}px`;
+              clonedDoc.body.style.margin = '0';
+              clonedDoc.body.style.padding = '0';
+              clonedDoc.body.style.overflow = 'hidden';
+              clonedDoc.body.style.background = '#ffffff';
+
+              clonedPage.style.position = 'static';
+              clonedPage.style.left = '0';
+              clonedPage.style.top = '0';
+              clonedDoc.body.replaceChildren(clonedPage);
+
+              const st = clonedDoc.createElement('style');
+              st.textContent = buildPdfCssText(`[${sandboxAttr}="1"]`);
+              clonedDoc.head.appendChild(st);
+            },
+          });
+
+          if (pIdx > 0) pdf.addPage();
+          pdf.addImage(pageCv.toDataURL('image/jpeg', 0.96), 'JPEG', margin, margin, usableW, usableH);
         }
       }
+
       const cleanName = `${defaultName}.pdf`.replace(/[^\w\-.]+/g, '_');
-      pdf.save(cleanName);
+      triggerBlobDownload(pdf.output('blob'), cleanName);
       onNotify?.(true, 'পিডিএফ ডাউনলোড হয়েছে।');
     } catch (err) {
       onNotify?.(
@@ -160,6 +1019,9 @@ function useAccountsSheetPdf(defaultName: string, onNotify?: (ok: boolean, text:
         `পিডিএফ তৈরি হয়নি: ${err instanceof Error ? err.message : 'ত্রুটি'}`
       );
     } finally {
+      if (sandbox && sandbox.parentNode) sandbox.parentNode.removeChild(sandbox);
+      if (sharedStyleEl && sharedStyleEl.parentNode) sharedStyleEl.parentNode.removeChild(sharedStyleEl);
+      el.removeAttribute(markerAttr);
       setIsGenerating(false);
     }
   };
@@ -190,7 +1052,7 @@ export const Reg1View: React.FC<{
   const accounts = useMemo(() => ensureAccountsData(db.accounts, db.officer), [db.accounts, db.officer]);
   const normFy = bnToEnDigits(fy).trim();
   const [selectedCode, setSelectedCode] = useState(
-    () => (initialCode ? bnToEnDigits(initialCode).trim() : '') || accounts.sectors[0]?.code || '3111101'
+    () => (initialCode ? bnToEnDigits(initialCode).trim() : '')
   );
   const [editMode, setEditMode] = useState(false);
   const [quickEntryKind, setQuickEntryKind] = useState<'allot' | 'surrender'>('allot');
@@ -235,18 +1097,31 @@ export const Reg1View: React.FC<{
 
   useEffect(() => {
     setEditMode(false);
-    setDraftRows(savedRows.length > 0 ? savedRows.map((r) => ({ ...r })) : [makeBlankRow()]);
+    const ordered = sortReg1RowsFifo(savedRows);
+    setDraftRows(ordered.length > 0 ? ordered.map((r) => ({ ...r })) : [makeBlankRow()]);
   }, [normFy, selectedCode, savedRows]);
 
   const activeRows = editMode ? draftRows : savedRows;
-  const computed = useMemo(() => computeReg1Running(activeRows), [activeRows]);
+  const computed = useMemo(
+    () => computeReg1Running(activeRows, !editMode),
+    [activeRows, editMode]
+  );
   const lastComputed = computed[computed.length - 1];
   const { sheetRef, isGenerating, downloadPdf } = useAccountsSheetPdf(
     `Register1_${selectedCode}_${normFy}`,
-    onNotify
+    onNotify,
+    db.officer,
+    undefined,
+    selectedCode
+      ? `অর্থ বরাদ্দ রেজিস্টার (১) — খাত নংঃ ${toBnDigits(selectedCode)} ${sectorName}`
+      : 'অর্থ বরাদ্দ রেজিস্টার (১)'
   );
 
   const handleSave = () => {
+    if (!selectedCode) {
+      onNotify?.(false, 'অনুগ্রহ করে প্রথমে অর্থনৈতিক খাত নির্বাচন করুন।');
+      return;
+    }
     const res = onSaveReg1Rows(normFy, selectedCode, draftRows);
     if (res.ok) setEditMode(false);
     onNotify?.(res.ok, res.ok ? res.message || 'সেভ হয়েছে।' : res.error || 'ত্রুটি');
@@ -254,6 +1129,10 @@ export const Reg1View: React.FC<{
 
   const handleQuickAddAllocation = (e: React.FormEvent) => {
     e.preventDefault();
+    if (!selectedCode) {
+      onNotify?.(false, 'অনুগ্রহ করে প্রথমে অর্থনৈতিক খাত নির্বাচন করুন।');
+      return;
+    }
     const rawAmt = Math.abs(accNum(quickAllotAmt));
     if (rawAmt <= 0) {
       onNotify?.(
@@ -269,7 +1148,7 @@ export const Reg1View: React.FC<{
       id: `reg1-alloc-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
       fy: normFy,
       code: selectedCode,
-      date: quickDate.trim(),
+      date: normalizeAccountsDateStr(quickDate),
       allotNo: quickAllotNo.trim(),
       allot: finalAllot,
       billNo: '',
@@ -335,11 +1214,11 @@ export const Reg1View: React.FC<{
             <div>
               <label className="block font-bold text-slate-700 mb-1">তারিখ</label>
               <input
-                type="text"
-                value={quickDate}
+                type="date"
+                value={toHtmlDateInputValue(quickDate)}
+                onClick={(e) => triggerDatePicker(e.currentTarget)}
                 onChange={(e) => setQuickDate(e.target.value)}
-                placeholder="যেমন: ১০/১১/২০২৬"
-                className="w-full min-h-[38px] rounded-xl border border-slate-300 bg-white px-2.5 py-1.5"
+                className="w-full min-h-[38px] rounded-xl border border-slate-300 bg-white px-2.5 py-1.5 cursor-pointer"
               />
             </div>
             <div>
@@ -391,6 +1270,7 @@ export const Reg1View: React.FC<{
               onChange={(e) => setSelectedCode(e.target.value)}
               className="min-h-[38px] rounded-xl border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-bold"
             >
+              <option value="">-- খাত নির্বাচন করুন --</option>
               {accounts.sectors.map((s) => (
                 <option key={s.code} value={s.code}>
                   {toBnDigits(s.code)} — {s.name}
@@ -427,8 +1307,9 @@ export const Reg1View: React.FC<{
                 type="button"
                 onClick={() => {
                   setEditMode(false);
+                  const ordered = sortReg1RowsFifo(savedRows);
                   setDraftRows(
-                    savedRows.length > 0 ? savedRows.map((r) => ({ ...r })) : [makeBlankRow()]
+                    ordered.length > 0 ? ordered.map((r) => ({ ...r })) : [makeBlankRow()]
                   );
                 }}
                 className="min-h-[36px] rounded-xl border border-slate-300 bg-white px-3 py-1.5 text-xs font-bold text-slate-600 cursor-pointer"
@@ -441,8 +1322,9 @@ export const Reg1View: React.FC<{
               <button
                 type="button"
                 onClick={() => {
+                  const ordered = sortReg1RowsFifo(savedRows);
                   setDraftRows(
-                    savedRows.length > 0 ? savedRows.map((r) => ({ ...r })) : [makeBlankRow()]
+                    ordered.length > 0 ? ordered.map((r) => ({ ...r })) : [makeBlankRow()]
                   );
                   setEditMode(true);
                 }}
@@ -473,10 +1355,11 @@ export const Reg1View: React.FC<{
         </div>
       </div>
 
-      <div
-        ref={sheetRef}
-        className="rounded-2xl border border-slate-200 bg-white p-4 sm:p-5 overflow-x-auto"
-      >
+      <ReportZoomFrame naturalWidthPx={1123} zoomPct={FIXED_REPORT_ZOOM_PCT} disabled={editMode}>
+        <div
+          ref={sheetRef}
+          className="official-report-sheet rounded-2xl border border-slate-200 bg-white p-4 sm:p-5 overflow-x-auto"
+        >
         <AccountsOfficialHeader
           officer={db.officer}
           office={accounts.settings.office}
@@ -486,13 +1369,15 @@ export const Reg1View: React.FC<{
             <>
               অর্থ বরাদ্দ রেজিস্টার (১)
               <div className="text-xs font-semibold mt-0.5">
-                খাত নংঃ {toBnDigits(selectedCode)} {sectorName}
+                {selectedCode
+                  ? `খাত নংঃ ${toBnDigits(selectedCode)} ${sectorName}`
+                  : 'কোনো অর্থনৈতিক খাত নির্বাচিত নেই'}
               </div>
             </>
           }
         />
 
-        <table className="official-table text-xs">
+        <table data-pdf-role="single-table" className="official-table text-xs">
           <thead>
             <tr>
               <th>ক্রঃ নং</th>
@@ -518,7 +1403,9 @@ export const Reg1View: React.FC<{
             {computed.length === 0 && (
               <tr>
                 <td colSpan={editMode ? 11 : 10} className="py-6 text-center text-slate-500">
-                  এই খাতে এখনো কোনো বরাদ্দ বা বিল এন্ট্রি নেই। “এডিট মোড” থেকে যোগ করুন অথবা টি.আর. ফরম ২১ বিল তৈরি করুন।
+                  {selectedCode
+                    ? 'এই খাতে এখনো কোনো বরাদ্দ বা বিল এন্ট্রি নেই। “এডিট মোড” থেকে যোগ করুন অথবা টি.আর. ফরম ২১ বিল তৈরি করুন।'
+                    : 'অনুগ্রহ করে উপর থেকে একটি অর্থনৈতিক খাত নির্বাচন করুন।'}
                 </td>
               </tr>
             )}
@@ -528,17 +1415,20 @@ export const Reg1View: React.FC<{
                 <td>
                   {editMode ? (
                     <input
-                      type="text"
-                      value={r.date}
+                      type="date"
+                      value={toHtmlDateInputValue(r.date)}
+                      onClick={(e) => triggerDatePicker(e.currentTarget)}
                       onChange={(e) =>
                         setDraftRows((prev) =>
                           prev.map((row, i) => (i === idx ? { ...row, date: e.target.value } : row))
                         )
                       }
-                      className="w-full min-w-[85px] border border-slate-300 rounded px-1.5 py-1"
+                      className="w-full min-w-[130px] border border-slate-300 rounded px-1.5 py-1 bg-white cursor-pointer"
                     />
                   ) : (
-                    toBnDigits(r.date)
+                    <span className="whitespace-nowrap">
+                      {toBnDigits(normalizeAccountsDateStr(r.date))}
+                    </span>
                   )}
                 </td>
                 <td>
@@ -679,114 +1569,94 @@ export const Reg1View: React.FC<{
           signDesig={accounts.settings.signDesig}
           signPlace={accounts.settings.signPlace}
         />
-      </div>
+        </div>
+      </ReportZoomFrame>
     </div>
   );
 };
 
 /* ============================================================================
- * 2. অর্থ বরাদ্দ রেজিস্টার-২
+ * 2. অর্থ বরাদ্দ রেজিস্টার-২ (রেজিস্টার-১ ছকে সকল খাত একসাথে)
  * ============================================================================ */
 export const Reg2View: React.FC<{
   db: AllocationDatabase;
   fy: string;
   onSaveNotesPrefix: (fy: string, prefix: string, values: Record<string, string>) => ActionResult;
   onNotify?: (ok: boolean, text: string) => void;
-}> = ({ db, fy, onSaveNotesPrefix, onNotify }) => {
+}> = ({ db, fy, onNotify }) => {
   const accounts = useMemo(() => ensureAccountsData(db.accounts, db.officer), [db.accounts, db.officer]);
   const normFy = bnToEnDigits(fy).trim();
-  const totals = useMemo(() => computeReg2Totals(accounts.reg1, normFy), [accounts.reg1, normFy]);
-  const savedReg2Notes = useMemo(
-    () => buildNotesPrefixMap(accounts.notes, normFy, 'reg2:'),
-    [accounts.notes, normFy]
+
+  const { sheetRef, isGenerating, downloadPdf } = useAccountsSheetPdf(
+    `Register2_${normFy}`,
+    onNotify,
+    db.officer,
+    undefined,
+    `অর্থ বরাদ্দ রেজিস্টার (২) — অর্থবছরঃ ${toBnDigits(normFy)}`
   );
 
-  const [editMode, setEditMode] = useState(false);
-  const [draftNotes, setDraftNotes] = useState<Record<string, string>>({});
-
-  useEffect(() => {
-    setEditMode(false);
-    setDraftNotes({ ...savedReg2Notes });
-  }, [normFy, savedReg2Notes]);
-
-  const { sheetRef, isGenerating, downloadPdf } = useAccountsSheetPdf(`Register2_${normFy}`, onNotify);
-
-  let grandA = 0;
-  let grandB = 0;
-  for (const s of accounts.sectors) {
-    const t = totals[s.code] || { a: 0, b: 0 };
-    grandA = k2(grandA + t.a);
-    grandB = k2(grandB + t.b);
-  }
-
-  const handleSave = () => {
-    const res = onSaveNotesPrefix(normFy, 'reg2:', draftNotes);
-    if (res.ok) setEditMode(false);
-    onNotify?.(res.ok, res.ok ? res.message || 'সেভ হয়েছে।' : res.error || 'ত্রুটি');
-  };
+  const sectorTables = useMemo(() => {
+    const tables = accounts.sectors.map((s, origIdx) => {
+      const cleanCode = bnToEnDigits(s.code).trim();
+      const rows = accounts.reg1.filter(
+        (r) =>
+          bnToEnDigits(r.fy).trim() === normFy &&
+          bnToEnDigits(r.code).trim() === cleanCode
+      );
+      const computed = computeReg1Running(rows);
+      const lastComputed = computed[computed.length - 1];
+      const ta = lastComputed?.ta || 0;
+      const tb = lastComputed?.tb || 0;
+      // 0 = allocated & running/active, 1 = running without allocation yet, 2 = unallocated empty
+      const priority = ta > 0 ? 0 : tb > 0 || computed.length > 0 ? 1 : 2;
+      return {
+        code: cleanCode,
+        name: s.name,
+        computed,
+        lastComputed,
+        priority,
+        origIdx,
+      };
+    });
+    return tables.sort((a, b) => {
+      if (a.priority !== b.priority) return a.priority - b.priority;
+      return a.origIdx - b.origIdx;
+    });
+  }, [accounts.sectors, accounts.reg1, normFy]);
 
   return (
     <div className="space-y-3">
-      <div className="no-print flex flex-wrap items-center justify-end gap-2">
-        {editMode ? (
-          <>
-            <button
-              type="button"
-              onClick={handleSave}
-              className="min-h-[36px] inline-flex items-center gap-1 rounded-xl bg-[#E2136E] hover:bg-[#B80D58] px-3.5 py-1.5 text-xs font-bold text-white cursor-pointer"
-            >
-              <Save className="h-3.5 w-3.5" />
-              <span>সব সেভ করুন</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setDraftNotes({ ...savedReg2Notes });
-                setEditMode(false);
-              }}
-              className="min-h-[36px] rounded-xl border border-slate-300 bg-white px-3 py-1.5 text-xs font-bold text-slate-600 cursor-pointer"
-            >
-              বাতিল
-            </button>
-          </>
-        ) : (
-          <>
-            <button
-              type="button"
-              onClick={() => {
-                setDraftNotes({ ...savedReg2Notes });
-                setEditMode(true);
-              }}
-              className="min-h-[36px] inline-flex items-center gap-1 rounded-xl bg-[#E2136E] hover:bg-[#B80D58] px-3.5 py-1.5 text-xs font-bold text-white cursor-pointer"
-            >
-              <Edit3 className="h-3.5 w-3.5" />
-              <span>এডিট মোড</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => window.print()}
-              className="min-h-[36px] inline-flex items-center gap-1 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 px-3 py-1.5 text-xs font-bold text-slate-800 cursor-pointer"
-            >
-              <Printer className="h-3.5 w-3.5 text-[#E2136E]" />
-              <span>প্রিন্ট / PDF</span>
-            </button>
-            <button
-              type="button"
-              disabled={isGenerating}
-              onClick={() => void downloadPdf(true)}
-              className="min-h-[36px] inline-flex items-center gap-1 rounded-xl border border-emerald-300 bg-emerald-50 hover:bg-emerald-100 px-3 py-1.5 text-xs font-bold text-emerald-900 cursor-pointer"
-            >
-              <Download className="h-3.5 w-3.5" />
-              <span>পিডিএফ</span>
-            </button>
-          </>
-        )}
+      <div className="no-print flex flex-wrap items-center justify-between gap-2">
+        <span className="text-xs font-semibold text-slate-600">
+          মোট খাত: <strong className="text-slate-900">{toBnDigits(sectorTables.length)}টি</strong>{' '}
+          (রেজিস্টার-১ অনুরূপ ছকে সকল খাত একসাথে)
+        </span>
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => window.print()}
+            className="min-h-[36px] inline-flex items-center gap-1 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 px-3 py-1.5 text-xs font-bold text-slate-800 cursor-pointer"
+          >
+            <Printer className="h-3.5 w-3.5 text-[#E2136E]" />
+            <span>প্রিন্ট / PDF</span>
+          </button>
+          <button
+            type="button"
+            disabled={isGenerating}
+            onClick={() => void downloadPdf(true)}
+            className="min-h-[36px] inline-flex items-center gap-1 rounded-xl border border-emerald-300 bg-emerald-50 hover:bg-emerald-100 px-3 py-1.5 text-xs font-bold text-emerald-900 cursor-pointer"
+          >
+            <Download className="h-3.5 w-3.5" />
+            <span>পিডিএফ</span>
+          </button>
+        </div>
       </div>
 
-      <div
-        ref={sheetRef}
-        className="rounded-2xl border border-slate-200 bg-white p-4 sm:p-5 overflow-x-auto"
-      >
+      <ReportZoomFrame naturalWidthPx={1123} zoomPct={FIXED_REPORT_ZOOM_PCT}>
+        <div
+          ref={sheetRef}
+          className="official-report-sheet rounded-2xl border border-slate-200 bg-white p-4 sm:p-5 overflow-x-auto"
+        >
         <AccountsOfficialHeader
           officer={db.officer}
           office={accounts.settings.office}
@@ -795,92 +1665,106 @@ export const Reg2View: React.FC<{
           title={
             <>
               অর্থ বরাদ্দ রেজিস্টার (২)
-              <div className="text-xs font-semibold">(সকল খাত একসাথে)</div>
+              <div className="text-xs font-semibold mt-0.5">
+                (সকল খাত একসাথে — অর্থ বরাদ্দ রেজিস্টার-১ এর ছক অনুযায়ী)
+              </div>
             </>
           }
         />
 
-        <table className="official-table text-xs">
-          <thead>
-            <tr>
-              <th>অর্থনৈতিক কোড নং</th>
-              <th>খাতের বিবরণ</th>
-              <th>মোট প্রাপ্ত বরাদ্দ টাকা</th>
-              <th>মোট খরচ</th>
-              <th>অবশিষ্ট টাকা</th>
-              <th>মন্তব্য</th>
-              <th>স্বাক্ষর</th>
-            </tr>
-            <tr className="text-[11px] text-slate-500 text-center">
-              {[1, 2, 3, 4, 5, 6, 7].map((i) => (
-                <td key={i}>{toBnDigits(i)}</td>
-              ))}
-            </tr>
-          </thead>
-          <tbody className="tabular-nums">
-            {accounts.sectors.map((s) => {
-              const t = totals[s.code] || { a: 0, b: 0 };
-              const rem = k2(t.a - t.b);
-              const remarkKey = `${s.code}:remark`;
-              const sigKey = `${s.code}:sig`;
-              return (
-                <tr key={s.code}>
-                  <td className="text-center font-semibold">{toBnDigits(s.code)}</td>
-                  <td>{s.name}</td>
-                  <td className="text-right">{formatInrBn(t.a)}</td>
-                  <td className="text-right">{formatInrBn(t.b)}</td>
-                  <td className={`text-right font-bold ${rem < 0 ? 'text-rose-700' : ''}`}>
-                    {t.a || t.b ? formatInrZeroBn(rem) : ''}
-                  </td>
-                  <td>
-                    {editMode ? (
-                      <input
-                        type="text"
-                        value={draftNotes[remarkKey] || ''}
-                        onChange={(e) =>
-                          setDraftNotes((prev) => ({ ...prev, [remarkKey]: e.target.value }))
-                        }
-                        className="w-full min-w-[100px] border border-slate-300 rounded px-1.5 py-1"
-                      />
-                    ) : (
-                      savedReg2Notes[remarkKey] || ''
-                    )}
-                  </td>
-                  <td>
-                    {editMode ? (
-                      <input
-                        type="text"
-                        value={draftNotes[sigKey] || ''}
-                        onChange={(e) =>
-                          setDraftNotes((prev) => ({ ...prev, [sigKey]: e.target.value }))
-                        }
-                        className="w-full min-w-[90px] border border-slate-300 rounded px-1.5 py-1"
-                      />
-                    ) : (
-                      savedReg2Notes[sigKey] || ''
-                    )}
-                  </td>
-                </tr>
-              );
-            })}
-            <tr className="bg-slate-50 font-bold">
-              <td />
-              <td>সর্বমোট</td>
-              <td className="text-right">{formatInrZeroBn(grandA)}</td>
-              <td className="text-right">{formatInrZeroBn(grandB)}</td>
-              <td className="text-right">{formatInrZeroBn(grandA - grandB)}</td>
-              <td />
-              <td />
-            </tr>
-          </tbody>
-        </table>
+        <div data-pdf-role="sector-list" className="space-y-6">
+          {sectorTables.map((sec) => (
+            <div key={sec.code} data-pdf-role="sector-block" className="break-inside-avoid">
+              <div data-pdf-role="sector-title" className="text-center font-bold text-xs sm:text-sm text-slate-900 mb-1.5">
+                খাতঃ {sec.name} — অর্থনৈতিক কোড নংঃ {toBnDigits(sec.code)}
+              </div>
+
+              <table data-pdf-role="sector-table" className="official-table text-xs">
+                <thead>
+                  <tr>
+                    <th>ক্রঃ নং</th>
+                    <th>তারিখ</th>
+                    <th>বরাদ্দ পত্র নং</th>
+                    <th>প্রাপ্ত বরাদ্দ টাকা</th>
+                    <th>মোট প্রাপ্ত বরাদ্দ</th>
+                    <th>বিল/ভাউচার নং</th>
+                    <th>খরচ</th>
+                    <th>মোট খরচ</th>
+                    <th>অবশিষ্ট টাকা</th>
+                    <th>স্বাক্ষর</th>
+                  </tr>
+                  <tr className="text-[11px] text-slate-500 text-center">
+                    {[1, 2, 3, 4, 5, 6, 7, 8, 9, 10].map((i) => (
+                      <td key={i}>{toBnDigits(i)}</td>
+                    ))}
+                  </tr>
+                </thead>
+                <tbody className="tabular-nums">
+                  {sec.computed.length === 0 ? (
+                    <tr>
+                      <td colSpan={10} className="py-3 text-center text-slate-500">
+                        এই খাতে এখনো কোনো বরাদ্দ বা বিল এন্ট্রি নেই।
+                      </td>
+                    </tr>
+                  ) : (
+                    sec.computed.map((r, idx) => (
+                      <tr key={r.id || idx}>
+                        <td className="text-center">{toBnDigits(idx + 1)}</td>
+                        <td className="whitespace-nowrap">
+                          {toBnDigits(normalizeAccountsDateStr(r.date))}
+                        </td>
+                        <td>{toBnDigits(r.allotNo)}</td>
+                        <td className="text-right">{formatInrBn(r.allot)}</td>
+                        <td className="text-right font-semibold">{formatInrBn(r.ta)}</td>
+                        <td>{toBnDigits(r.billNo)}</td>
+                        <td className="text-right">{formatInrBn(r.billAmt)}</td>
+                        <td className="text-right font-semibold">{formatInrBn(r.tb)}</td>
+                        <td className={`text-right font-bold ${r.rem < 0 ? 'text-rose-700' : ''}`}>
+                          {r.ta || r.tb ? formatInrZeroBn(r.rem) : ''}
+                        </td>
+                        <td>{r.sig}</td>
+                      </tr>
+                    ))
+                  )}
+                  <tr className="bg-slate-50 font-bold">
+                    <td colSpan={3} className="text-right">
+                      সর্বমোট
+                    </td>
+                    <td className="text-right">
+                      {sec.lastComputed ? formatInrZeroBn(sec.lastComputed.ta) : ''}
+                    </td>
+                    <td className="text-right">
+                      {sec.lastComputed ? formatInrZeroBn(sec.lastComputed.ta) : ''}
+                    </td>
+                    <td />
+                    <td className="text-right">
+                      {sec.lastComputed ? formatInrZeroBn(sec.lastComputed.tb) : ''}
+                    </td>
+                    <td className="text-right">
+                      {sec.lastComputed ? formatInrZeroBn(sec.lastComputed.tb) : ''}
+                    </td>
+                    <td
+                      className={`text-right ${
+                        sec.lastComputed && sec.lastComputed.rem < 0 ? 'text-rose-700' : ''
+                      }`}
+                    >
+                      {sec.lastComputed ? formatInrZeroBn(sec.lastComputed.rem) : ''}
+                    </td>
+                    <td />
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          ))}
+        </div>
 
         <AccountsSignBlock
           signName={accounts.settings.signName}
           signDesig={accounts.settings.signDesig}
           signPlace={accounts.settings.signPlace}
         />
-      </div>
+        </div>
+      </ReportZoomFrame>
     </div>
   );
 };
@@ -930,7 +1814,11 @@ export const SalaryScheduleView: React.FC<{
 
   const fyStartTwo = normFy.split('-')[0]?.slice(2) || '২৬';
   const monthlyHeader = `১লা জুলাই/${toBnDigits(fyStartTwo)} তারিখে মাসিক মূল বেতন`;
-  const { sheetRef, isGenerating, downloadPdf } = useAccountsSheetPdf(`Salary_ChakKa_${normFy}`, onNotify);
+  const { sheetRef, isGenerating, downloadPdf } = useAccountsSheetPdf(
+    `Salary_ChakKa_${normFy}`,
+    onNotify,
+    db.officer
+  );
 
   const handleSave = () => {
     const res = onSaveSalaryRows(normFy, draft);
@@ -1023,10 +1911,11 @@ export const SalaryScheduleView: React.FC<{
         </div>
       </div>
 
-      <div
-        ref={sheetRef}
-        className="rounded-2xl border border-slate-200 bg-white p-4 overflow-x-auto"
-      >
+      <ReportZoomFrame naturalWidthPx={1123} zoomPct={FIXED_REPORT_ZOOM_PCT} disabled={editMode}>
+        <div
+          ref={sheetRef}
+          className="official-report-sheet rounded-2xl border border-slate-200 bg-white p-4 overflow-x-auto"
+        >
         <AccountsOfficialHeader
           officer={db.officer}
           office={accounts.settings.office}
@@ -1234,7 +2123,8 @@ export const SalaryScheduleView: React.FC<{
           signDesig={accounts.settings.signDesig}
           signPlace={accounts.settings.signPlace}
         />
-      </div>
+        </div>
+      </ReportZoomFrame>
     </div>
   );
 };
@@ -1265,6 +2155,7 @@ export const PayMasterView: React.FC<{
     office: accounts.settings.office || '',
     officeId: accounts.settings.officeId || '',
     nid: '',
+    deduction: '',
     amounts: Object.fromEntries(SAL_CODES.map(([c]) => [c, ''])) as Record<string, string>,
   });
 
@@ -1284,6 +2175,7 @@ export const PayMasterView: React.FC<{
       office: form.office,
       officeId: form.officeId,
       nid: form.nid,
+      deduction: Math.max(0, k2(accNum(form.deduction || 0))),
       items: SAL_CODES.map(([code, name]) => ({
         code,
         name,
@@ -1297,6 +2189,14 @@ export const PayMasterView: React.FC<{
   const totalEntered = useMemo(
     () => SAL_CODES.reduce((s, [c]) => k2(s + accNum(form.amounts[c] || 0)), 0),
     [form.amounts]
+  );
+  const totalDeduction = useMemo(
+    () => Math.max(0, k2(accNum(form.deduction || 0))),
+    [form.deduction]
+  );
+  const netPayablePreview = useMemo(
+    () => Math.max(0, k2(totalEntered - totalDeduction)),
+    [totalEntered, totalDeduction]
   );
 
   return (
@@ -1389,18 +2289,46 @@ export const PayMasterView: React.FC<{
           ))}
         </div>
 
-        <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
-          <div className="font-bold text-slate-800 tabular-nums">
-            মোট মাসিক বেতন-ভাতা: <span className="text-[#E2136E]">{formatInrZeroBn(totalEntered)}</span>
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5 pt-1 items-center">
+          <div className="rounded-xl border border-amber-200 bg-amber-50/50 p-2">
+            <label className="block text-[11px] font-bold text-amber-900">
+              মোট কর্তন (টাকা)
+            </label>
+            <input
+              type="text"
+              inputMode="decimal"
+              value={form.deduction}
+              onChange={(e) => setForm({ ...form, deduction: e.target.value })}
+              placeholder="০"
+              className="mt-1 w-full rounded-lg border border-amber-300 bg-white px-2.5 py-1 text-right font-bold text-amber-900 tabular-nums"
+            />
           </div>
-          <button
-            type="button"
-            onClick={handleSave}
-            className="min-h-[38px] inline-flex items-center gap-1.5 rounded-xl bg-[#E2136E] hover:bg-[#B80D58] px-4 py-2 font-bold text-white cursor-pointer"
-          >
-            <Save className="h-4 w-4" />
-            <span>{form.id ? 'আপডেট সেভ করুন' : 'বেতন মাস্টারে সেভ করুন'}</span>
-          </button>
+          <div className="sm:col-span-1 lg:col-span-2 flex flex-wrap items-center gap-x-4 gap-y-1 font-bold text-slate-800 tabular-nums px-1">
+            <span>
+              মোট বেতন-ভাতা:{' '}
+              <span className="text-[#E2136E]">{formatInrZeroBn(totalEntered)}</span>
+            </span>
+            {totalDeduction > 0 && (
+              <span>
+                মোট কর্তন:{' '}
+                <span className="text-amber-800">-{formatInrZeroBn(totalDeduction)}</span>
+              </span>
+            )}
+            <span>
+              নিট প্রাপ্য:{' '}
+              <span className="text-emerald-700">{formatInrZeroBn(netPayablePreview)}</span>
+            </span>
+          </div>
+          <div className="flex justify-end">
+            <button
+              type="button"
+              onClick={handleSave}
+              className="min-h-[38px] inline-flex items-center gap-1.5 rounded-xl bg-[#E2136E] hover:bg-[#B80D58] px-4 py-2 font-bold text-white cursor-pointer"
+            >
+              <Save className="h-4 w-4" />
+              <span>{form.id ? 'আপডেট সেভ করুন' : 'বেতন মাস্টারে সেভ করুন'}</span>
+            </button>
+          </div>
         </div>
       </div>
 
@@ -1420,12 +2348,16 @@ export const PayMasterView: React.FC<{
                   <th className="py-2 px-3 text-left font-bold">নাম ও পদবী</th>
                   <th className="py-2 px-3 text-left font-bold">NID / কোড</th>
                   <th className="py-2 px-3 text-right font-bold">মোট বেতন-ভাতা</th>
+                  <th className="py-2 px-3 text-right font-bold">মোট কর্তন</th>
+                  <th className="py-2 px-3 text-right font-bold">নিট প্রাপ্য</th>
                   <th className="py-2 px-3 text-right font-bold">অ্যাকশন</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100 tabular-nums">
                 {list.map((p) => {
                   const sum = (p.items || []).reduce((s, it) => k2(s + accNum(it.amt)), 0);
+                  const ded = Math.max(0, k2(accNum(p.deduction)));
+                  const net = Math.max(0, k2(sum - ded));
                   return (
                     <tr key={p.id}>
                       <td className="py-2 px-3">
@@ -1436,8 +2368,14 @@ export const PayMasterView: React.FC<{
                         {p.nid ? `NID: ${toBnDigits(p.nid)}` : ''}
                         {p.officeId ? ` · কোড: ${toBnDigits(p.officeId)}` : ''}
                       </td>
-                      <td className="py-2 px-3 text-right font-bold text-emerald-700">
+                      <td className="py-2 px-3 text-right font-bold text-slate-800">
                         {formatInrZeroBn(sum)}
+                      </td>
+                      <td className="py-2 px-3 text-right font-bold text-amber-800">
+                        {ded > 0 ? formatInrZeroBn(ded) : '০'}
+                      </td>
+                      <td className="py-2 px-3 text-right font-bold text-emerald-700">
+                        {formatInrZeroBn(net)}
                       </td>
                       <td className="py-2 px-3 text-right">
                         <div className="inline-flex items-center gap-1.5">
@@ -1455,6 +2393,7 @@ export const PayMasterView: React.FC<{
                                 office: p.office,
                                 officeId: p.officeId,
                                 nid: p.nid,
+                                deduction: accNum(p.deduction) > 0 ? String(k2(accNum(p.deduction))) : '',
                                 amounts: nextAmts,
                               });
                             }}
@@ -1532,7 +2471,11 @@ export const KhaScheduleView: React.FC<{
     setDraft(m);
   }, [normFy, savedMap, allSectors]);
 
-  const { sheetRef, isGenerating, downloadPdf } = useAccountsSheetPdf(`ChakKha_${normFy}`, onNotify);
+  const { sheetRef, isGenerating, downloadPdf } = useAccountsSheetPdf(
+    `ChakKha_${normFy}`,
+    onNotify,
+    db.officer
+  );
   const visibleList = editMode
     ? allSectors
     : allSectors.filter((s) => accNum(savedMap[s.code]?.demand) > 0);
@@ -1606,10 +2549,11 @@ export const KhaScheduleView: React.FC<{
         )}
       </div>
 
-      <div
-        ref={sheetRef}
-        className="rounded-2xl border border-slate-200 bg-white p-4 overflow-x-auto"
-      >
+      <ReportZoomFrame naturalWidthPx={1123} zoomPct={FIXED_REPORT_ZOOM_PCT} disabled={editMode}>
+        <div
+          ref={sheetRef}
+          className="official-report-sheet rounded-2xl border border-slate-200 bg-white p-4 overflow-x-auto"
+        >
         <AccountsOfficialHeader
           officer={db.officer}
           office={accounts.settings.office}
@@ -1740,7 +2684,8 @@ export const KhaScheduleView: React.FC<{
           signDesig={accounts.settings.signDesig}
           signPlace={accounts.settings.signPlace}
         />
-      </div>
+        </div>
+      </ReportZoomFrame>
     </div>
   );
 };
@@ -1791,7 +2736,11 @@ export const SurrenderView: React.FC<{
     B = k2(B + t.b);
   }
 
-  const { sheetRef, isGenerating, downloadPdf } = useAccountsSheetPdf(`Surrender_${normFy}`, onNotify);
+  const { sheetRef, isGenerating, downloadPdf } = useAccountsSheetPdf(
+    `Surrender_${normFy}`,
+    onNotify,
+    db.officer
+  );
 
   const handleSave = () => {
     const res = onSaveNotesPrefix(normFy, 'surr:', {
@@ -1831,11 +2780,11 @@ export const SurrenderView: React.FC<{
           <label className="font-bold text-slate-700">
             তারিখ:
             <input
-              type="text"
-              value={metaDate}
+              type="date"
+              value={toHtmlDateInputValue(metaDate)}
+              onClick={(e) => triggerDatePicker(e.currentTarget)}
               onChange={(e) => setMetaDate(e.target.value)}
-              placeholder="তারিখ"
-              className="ml-1.5 min-h-[34px] w-32 rounded-xl border border-slate-300 bg-white px-2.5 py-1"
+              className="ml-1.5 min-h-[34px] w-36 rounded-xl border border-slate-300 bg-white px-2.5 py-1 cursor-pointer"
             />
           </label>
           {!allowContentEdit && (
@@ -1909,14 +2858,15 @@ export const SurrenderView: React.FC<{
         </div>
       </div>
 
-      <div
-        ref={sheetRef}
-        className="rounded-2xl border border-slate-200 bg-white p-4 overflow-x-auto"
-      >
+      <ReportZoomFrame naturalWidthPx={1123} zoomPct={FIXED_REPORT_ZOOM_PCT} disabled={editMode}>
+        <div
+          ref={sheetRef}
+          className="official-report-sheet rounded-2xl border border-slate-200 bg-white p-4 overflow-x-auto"
+        >
         {(metaMemo || metaDate) && (
           <div className="flex justify-between items-center text-xs mb-2">
             <div>স্মারক নং: {toBnDigits(metaMemo || '................')}</div>
-            <div>তারিখ: {toBnDigits(metaDate || '............')}</div>
+            <div>তারিখ: {toBnDigits(normalizeAccountsDateStr(metaDate) || '............')}</div>
           </div>
         )}
         <AccountsOfficialHeader
@@ -2009,7 +2959,8 @@ export const SurrenderView: React.FC<{
           signDesig={accounts.settings.signDesig}
           signPlace={accounts.settings.signPlace}
         />
-      </div>
+        </div>
+      </ReportZoomFrame>
     </div>
   );
 };
@@ -2022,8 +2973,9 @@ export const ProcurementDemandView: React.FC<{
   db: AllocationDatabase;
   fy: string;
   onSaveNotesPrefix: (fy: string, prefix: string, values: Record<string, string>) => ActionResult;
+  onChangeFy?: (fy: string) => void;
   onNotify?: (ok: boolean, text: string) => void;
-}> = ({ kind, db, fy, onSaveNotesPrefix, onNotify }) => {
+}> = ({ kind, db, fy, onSaveNotesPrefix, onChangeFy, onNotify }) => {
   const accounts = useMemo(() => ensureAccountsData(db.accounts, db.officer), [db.accounts, db.officer]);
   const normFy = bnToEnDigits(fy).trim();
   const prevFy = fyPrev(normFy);
@@ -2066,6 +3018,10 @@ export const ProcurementDemandView: React.FC<{
     () => getLsdProcurementByFyAndMonth(db.lsdKhamars || [], db.lsdReceiptSectors, normFy, defaultMon),
     [db.lsdKhamars, db.lsdReceiptSectors, normFy, defaultMon]
   );
+  const otherFyProcs = useMemo(
+    () => listLsdProcurementByOtherFys(db.lsdKhamars || [], db.lsdReceiptSectors, normFy),
+    [db.lsdKhamars, db.lsdReceiptSectors, normFy]
+  );
   const rates = useMemo(
     () => getProcurementRatesForFy(accounts.settings, normFy),
     [accounts.settings, normFy]
@@ -2103,7 +3059,8 @@ export const ProcurementDemandView: React.FC<{
 
   const { sheetRef, isGenerating, downloadPdf } = useAccountsSheetPdf(
     `${kind === 'cal' ? 'Chal_Demand_4124101' : 'Bank_Charge_3221108'}_${normFy}`,
-    onNotify
+    onNotify,
+    db.officer
   );
 
   const handleSave = () => {
@@ -2170,6 +3127,32 @@ export const ProcurementDemandView: React.FC<{
         </div>
       </div>
 
+      {((lsdProc.usedKhamars.length === 0 && otherFyProcs.length > 0) ||
+        (lsdProc.boroChalMt === 0 &&
+          lsdProc.amonChalMt === 0 &&
+          otherFyProcs.some((o) => o.boroChalMt > 0 || o.amonChalMt > 0))) && (
+        <div className="no-print rounded-xl border border-amber-200 bg-amber-50 px-3.5 py-2 text-xs text-amber-950 flex flex-wrap items-center justify-between gap-2">
+          <span>
+            অন্য অর্থবছরে এলএসডি সংগ্রহ খামাল রয়েছে:{' '}
+            {otherFyProcs
+              .map(
+                (o) =>
+                  `${toBnDigits(o.fy)} (ধান ${formatMtfBn(o.boroDhanMt + o.amonDhanMt)}, চাল ${formatMtfBn(o.boroChalMt + o.amonChalMt)})`
+              )
+              .join(' | ')}
+          </span>
+          {onChangeFy && otherFyProcs[0] && (
+            <button
+              type="button"
+              onClick={() => onChangeFy(otherFyProcs[0].fy)}
+              className="rounded-lg border border-amber-300 bg-white hover:bg-amber-100 px-2.5 py-1 font-bold text-amber-900 cursor-pointer whitespace-nowrap"
+            >
+              {toBnDigits(otherFyProcs[0].fy)} অর্থবছর দেখুন
+            </button>
+          )}
+        </div>
+      )}
+
       {mismatch && (
         <div className="no-print rounded-xl border border-amber-300 bg-amber-50 px-3.5 py-2 text-xs font-bold text-amber-950 flex items-center gap-2">
           <AlertCircle className="h-4 w-4 shrink-0 text-amber-700" />
@@ -2180,10 +3163,11 @@ export const ProcurementDemandView: React.FC<{
         </div>
       )}
 
-      <div
-        ref={sheetRef}
-        className="rounded-2xl border border-slate-200 bg-white p-4 overflow-x-auto"
-      >
+      <ReportZoomFrame naturalWidthPx={1123} zoomPct={FIXED_REPORT_ZOOM_PCT} disabled={editMode}>
+        <div
+          ref={sheetRef}
+          className="official-report-sheet rounded-2xl border border-slate-200 bg-white p-4 overflow-x-auto"
+        >
         <AccountsOfficialHeader
           officer={db.officer}
           office={accounts.settings.office}
@@ -2434,7 +3418,8 @@ export const ProcurementDemandView: React.FC<{
           signDesig={accounts.settings.signDesig}
           signPlace={accounts.settings.signPlace}
         />
-      </div>
+        </div>
+      </ReportZoomFrame>
     </div>
   );
 };
@@ -2452,18 +3437,15 @@ export const MexpView: React.FC<{
   const accounts = useMemo(() => ensureAccountsData(db.accounts, db.officer), [db.accounts, db.officer]);
   const normFy = bnToEnDigits(fy).trim();
 
-  const [month, setMonth] = useState<string>('জুলাই');
+  const [month, setMonth] = useState<string>(() => currentMxMonth());
   const [editMode, setEditMode] = useState(false);
-  const [showDraft, setShowDraft] = useState(false);
-  const [showSalaryModal, setShowSalaryModal] = useState(false);
-  const [selectedPmIds, setSelectedPmIds] = useState<Record<string, boolean>>({});
   const [showManualModal, setShowManualModal] = useState(false);
-  const [manualSectorCode, setManualSectorCode] = useState(accounts.sectors[0]?.code || '3111101');
+  const [manualSectorCode, setManualSectorCode] = useState('');
   const [manualAmount, setManualAmount] = useState('');
 
   const computed = useMemo(
-    () => computeMexpState(accounts.mexp, normFy, month, accounts.sectors),
-    [accounts.mexp, normFy, month, accounts.sectors]
+    () => computeMexpState(accounts.mexp, normFy, month, accounts.sectors, accounts.bills),
+    [accounts.mexp, normFy, month, accounts.sectors, accounts.bills]
   );
 
   const [draftMeta, setDraftMeta] = useState<{ memo?: string; date?: string }>({});
@@ -2478,17 +3460,7 @@ export const MexpView: React.FC<{
   }, [normFy, month, computed.currentEntry, computed.rows]);
 
   const activeRows = allowContentEdit && editMode ? draftRows : computed.rows;
-  const activeApproved = allowContentEdit && editMode ? draftApproved : computed.currentEntry.approved || [];
   const activeMeta = editMode || !allowContentEdit ? draftMeta : computed.currentEntry.meta || {};
-
-  const fyBills = useMemo(
-    () => accounts.bills.filter((b) => bnToEnDigits(b.fy).trim() === normFy),
-    [accounts.bills, normFy]
-  );
-  const fyPayMaster = useMemo(
-    () => accounts.payMaster.filter((p) => bnToEnDigits(p.fy).trim() === normFy),
-    [accounts.payMaster, normFy]
-  );
 
   const sectorNameByCode = useMemo(() => {
     const m = new Map<string, string>();
@@ -2518,55 +3490,11 @@ export const MexpView: React.FC<{
     });
   };
 
-  const approveBill = (billId: string, code: string, gross: number, salaryBreakdown?: Array<{ code: string; name: string; amt: number }>) => {
-    if (!editMode) return;
-    if (computed.usedIds[billId]) {
-      onNotify?.(
-        false,
-        `এই বিলটি ইতিমধ্যে "${computed.usedIds[billId]}" মাসে অনুমোদন করা হয়েছে।`
-      );
-      return;
-    }
-    if (draftApproved.some((a) => a.id === billId || a.id.startsWith(`${billId}::`))) return;
-    if (salaryBreakdown && salaryBreakdown.length > 0) {
-      const entries = salaryBreakdown
-        .filter((sb) => accNum(sb.amt) > 0)
-        .map((sb) => ({ id: `${billId}::${sb.code}`, code: sb.code, amt: accNum(sb.amt) }));
-      setDraftApproved((prev) => [...prev, ...entries]);
-      entries.forEach((e) => adjustRowAmount(e.code, e.amt));
-      return;
-    }
-    setDraftApproved((prev) => [...prev, { id: billId, code, amt: gross }]);
-    adjustRowAmount(code, gross);
-  };
-
-  const unapproveBill = (billId: string) => {
-    if (!editMode) return;
-    const matched = draftApproved.filter((a) => a.id === billId || a.id.startsWith(`${billId}::`));
-    if (matched.length === 0) return;
-    setDraftApproved((prev) => prev.filter((a) => a.id !== billId && !a.id.startsWith(`${billId}::`)));
-    for (const item of matched) {
-      adjustRowAmount(item.code, -accNum(item.amt));
-    }
-  };
-
-  const handleApplySalaryMaster = () => {
-    const chosen = fyPayMaster.filter((p) => selectedPmIds[p.id]);
-    if (!chosen.length) {
-      onNotify?.(false, 'কমপক্ষে একজন কর্মকর্তা/কর্মচারী নির্বাচন করুন।');
-      return;
-    }
-    for (const emp of chosen) {
-      for (const it of emp.items || []) {
-        if (accNum(it.amt) > 0) adjustRowAmount(it.code, accNum(it.amt));
-      }
-    }
-    setShowSalaryModal(false);
-    setSelectedPmIds({});
-    onNotify?.(true, `${toBnDigits(chosen.length)} জনের বেতন-ভাতা চলতি মাসে যোগ হয়েছে।`);
-  };
-
   const handleApplyManualAdd = () => {
+    if (!bnToEnDigits(manualSectorCode).trim()) {
+      onNotify?.(false, 'অনুগ্রহ করে অর্থনৈতিক খাত নির্বাচন করুন।');
+      return;
+    }
     const amt = accNum(manualAmount);
     if (!amt) {
       onNotify?.(false, 'সঠিক টাকার পরিমাণ দিন।');
@@ -2574,6 +3502,7 @@ export const MexpView: React.FC<{
     }
     adjustRowAmount(manualSectorCode, amt);
     setManualAmount('');
+    setManualSectorCode('');
     setShowManualModal(false);
     onNotify?.(true, 'খাতে টাকা যোগ হয়েছে।');
   };
@@ -2706,9 +3635,17 @@ export const MexpView: React.FC<{
   const officeParts = String(accounts.settings.office || '').split(',');
   const officeLine1 = officeParts[0] || '';
   const officeLine2 = officeParts.slice(1).join(',').trim();
+  const mexpBaseFont = Math.min(20, Math.max(8, Number(db.officer.mexpFontSize ?? 12)));
+  const mexpReportScale = Math.min(1.5, Math.max(0.7, Number(db.officer.reportFontScale ?? 100) / 100));
+  const mexpTableScale = Math.min(1.5, Math.max(0.7, Number(db.officer.tableFontScale ?? 100) / 100));
+  const mexpOutsidePx = Math.round(mexpBaseFont * mexpReportScale * 100) / 100;
+  const mexpTablePx = Math.round(mexpBaseFont * mexpTableScale * 100) / 100;
   const { sheetRef, isGenerating, downloadPdf } = useAccountsSheetPdf(
     `Mexp_${month}_${yrStr}_${normFy}`,
-    onNotify
+    onNotify,
+    db.officer,
+    { outsidePx: mexpOutsidePx, tablePx: mexpTablePx },
+    `মাসিক প্রকৃত ব্যয়ের হিসাব বিবরণী — ${month}/${toBnDigits(yrStr)}`
   );
 
   const handleSaveMetaOnly = () => {
@@ -2753,11 +3690,11 @@ export const MexpView: React.FC<{
                 className="min-h-[36px] w-36 rounded-xl border border-slate-300 bg-white px-2.5 py-1 text-xs"
               />
               <input
-                type="text"
-                value={draftMeta.date || ''}
+                type="date"
+                value={toHtmlDateInputValue(draftMeta.date)}
+                onClick={(e) => triggerDatePicker(e.currentTarget)}
                 onChange={(e) => setDraftMeta({ ...draftMeta, date: e.target.value })}
-                placeholder="তারিখ"
-                className="min-h-[36px] w-28 rounded-xl border border-slate-300 bg-white px-2.5 py-1 text-xs"
+                className="min-h-[36px] w-36 rounded-xl border border-slate-300 bg-white px-2.5 py-1 text-xs cursor-pointer"
               />
               <button
                 type="button"
@@ -2772,32 +3709,8 @@ export const MexpView: React.FC<{
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          {allowContentEdit && (
-            <button
-              type="button"
-              onClick={() => setShowDraft((v) => !v)}
-              className={`min-h-[36px] rounded-xl border px-3 py-1.5 text-xs font-bold cursor-pointer ${
-                showDraft
-                  ? 'border-[#E2136E] bg-rose-50 text-[#E2136E]'
-                  : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-50'
-              }`}
-            >
-              খসড়া ছক (বিল বাছাই)
-            </button>
-          )}
-
           {allowContentEdit && editMode ? (
             <>
-              <button
-                type="button"
-                onClick={() => {
-                  setSelectedPmIds({});
-                  setShowSalaryModal(true);
-                }}
-                className="min-h-[36px] rounded-xl border border-sky-300 bg-sky-50 hover:bg-sky-100 px-3 py-1.5 text-xs font-bold text-sky-900 cursor-pointer"
-              >
-                বেতন মাস্টার থেকে যোগ
-              </button>
               <button
                 type="button"
                 onClick={() => setShowManualModal(true)}
@@ -2844,11 +3757,11 @@ export const MexpView: React.FC<{
               <button
                 type="button"
                 disabled={isGenerating}
-                onClick={() => void downloadPdf(false)}
-                className="min-h-[36px] inline-flex items-center gap-1 rounded-xl border border-emerald-300 bg-emerald-50 hover:bg-emerald-100 px-3 py-1.5 text-xs font-bold text-emerald-900 cursor-pointer"
+                onClick={() => void downloadPdf(false, true)}
+                className="min-h-[36px] inline-flex items-center gap-1 rounded-xl border border-emerald-300 bg-emerald-50 hover:bg-emerald-100 px-3 py-1.5 text-xs font-bold text-emerald-900 cursor-pointer whitespace-nowrap"
               >
                 <Download className="h-3.5 w-3.5" />
-                <span>পিডিএফ</span>
+                <span>পিডিএফ (১ পাতা)</span>
               </button>
             </>
           )}
@@ -2862,121 +3775,34 @@ export const MexpView: React.FC<{
         </div>
       )}
 
-      {/* খসড়া ছক (বিল বাছাই) */}
-      {allowContentEdit && showDraft && (
-        <div className="no-print rounded-2xl border border-rose-200 bg-rose-50/30 p-4 space-y-2.5 text-xs">
-          <div className="flex items-center justify-between gap-2">
-            <div>
-              <h4 className="font-bold text-slate-900">খসড়া ছক (টি.আর. ২১ বিল বাছাই)</h4>
-              <p className="text-[11px] text-slate-600">
-                অনুমোদিত বিলের মোট (ক) সংশ্লিষ্ট খাতের চলতি মাসে যোগ হয়। আগে “এডিট মোড” চালু করে অনুমোদন/বাতিল করুন।
-              </p>
-            </div>
-            <button
-              type="button"
-              onClick={() => setShowDraft(false)}
-              className="p-1 rounded-lg hover:bg-white cursor-pointer"
-            >
-              <X className="h-4 w-4" />
-            </button>
-          </div>
-          {fyBills.length === 0 ? (
-            <p className="text-slate-500">
-              এই অর্থবছরে কোনো বিল নেই। আগে “বিল (টি.আর. ফরম ২১)” থেকে বিল তৈরি করুন।
-            </p>
-          ) : (
-            <div className="overflow-x-auto bg-white rounded-xl border border-slate-200">
-              <table className="w-full text-xs border-collapse">
-                <thead>
-                  <tr className="border-b border-slate-200 bg-slate-50">
-                    <th className="py-2 px-2.5 text-left">ভাউচার / প্রাপক</th>
-                    <th className="py-2 px-2.5 text-left">খাত</th>
-                    <th className="py-2 px-2.5 text-right">মোট (ক)</th>
-                    <th className="py-2 px-2.5 text-right">অবস্থা</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-100 tabular-nums">
-                  {fyBills.map((b) => {
-                    const isMine = activeApproved.some(
-                      (a) => a.id === b.id || a.id.startsWith(`${b.id}::`)
-                    );
-                    const otherMonth = computed.usedIds[b.id];
-                    const bGross = calcBillTotals(b, 0).g;
-                    return (
-                      <tr key={b.id}>
-                        <td className="py-2 px-2.5">
-                          <span className="font-bold">
-                            {b.billKind === 'salary'
-                              ? `বেতন বিল${b.voucher ? ` (${toBnDigits(b.voucher)})` : ''}`
-                              : toBnDigits(b.voucher || '(ভাউচার নেই)')}
-                          </span>
-                          {b.payee ? ` — ${b.payee}` : ''}
-                        </td>
-                        <td className="py-2 px-2.5">
-                          {b.billKind === 'salary'
-                            ? `${b.title || 'বেতন-ভাতাদি'} (${toBnDigits(b.salaryBreakdown?.length || b.items.length)}টি খাত)`
-                            : `${toBnDigits(b.code)} · ${sectorNameByCode.get(b.code) || b.title}`}
-                        </td>
-                        <td className="py-2 px-2.5 text-right font-bold">
-                          {formatInrZeroBn(bGross)}
-                        </td>
-                        <td className="py-2 px-2.5 text-right">
-                          {editMode ? (
-                            isMine ? (
-                              <button
-                                type="button"
-                                onClick={() => unapproveBill(b.id)}
-                                className="rounded-lg border border-rose-300 bg-rose-50 text-rose-700 px-2.5 py-1 text-[11px] font-bold cursor-pointer"
-                              >
-                                বাতিল
-                              </button>
-                            ) : otherMonth ? (
-                              <span className="text-[11px] text-slate-500">
-                                {otherMonth} মাসে অনুমোদিত
-                              </span>
-                            ) : (
-                              <button
-                                type="button"
-                                onClick={() => approveBill(b.id, b.code, bGross, b.salaryBreakdown)}
-                                className="rounded-lg bg-emerald-600 text-white px-2.5 py-1 text-[11px] font-bold cursor-pointer"
-                              >
-                                অনুমোদন
-                              </button>
-                            )
-                          ) : isMine ? (
-                            <span className="inline-flex items-center gap-1 text-emerald-700 font-bold">
-                              <Check className="h-3.5 w-3.5" /> এই মাসে অনুমোদিত
-                            </span>
-                          ) : otherMonth ? (
-                            <span className="text-slate-500">{otherMonth} মাসে অনুমোদিত</span>
-                          ) : (
-                            <span className="text-slate-400">অনুমোদিত নয়</span>
-                          )}
-                        </td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
-            </div>
-          )}
+      {computed.autoLinkedBillIds.length > 0 && (
+        <div className="no-print rounded-xl border border-emerald-200 bg-emerald-50 px-3.5 py-2 text-xs text-emerald-950 font-semibold">
+          স্বয়ংক্রিয় হিসাব: এই মাসে উত্তোলনকৃত {toBnDigits(computed.autoLinkedBillIds.length)}টি বিল “বিল উত্তোলন” থেকে সরাসরি “চলতি মাসের প্রকৃত ব্যয়” কলামে যুক্ত হয়েছে।
         </div>
       )}
 
       {/* Printable Official Statement */}
-      <div
-        ref={sheetRef}
-        className="rounded-2xl border border-slate-200 bg-white p-5 sm:p-6 overflow-x-auto text-xs"
-      >
-        <OfficialDualLogoHeader officer={db.officer} mode="report" className="mb-3">
-          <div className="text-center leading-relaxed">
-            <div className="text-sm sm:text-base font-bold">গণপ্রজাতন্ত্রী বাংলাদেশ সরকার</div>
+      <ReportZoomFrame naturalWidthPx={794} zoomPct={FIXED_REPORT_ZOOM_PCT} disabled={editMode}>
+        <div
+          ref={sheetRef}
+          style={
+            {
+              '--mexp-outside-font': `${mexpOutsidePx}px`,
+              '--mexp-table-font': `${mexpTablePx}px`,
+              fontSize: `${mexpOutsidePx}px`,
+            } as React.CSSProperties
+          }
+          className="official-report-sheet official-report-sheet--mexp rounded-2xl border border-slate-200 bg-white p-4 sm:p-5 overflow-x-auto"
+        >
+        <OfficialDualLogoHeader officer={db.officer} mode="report" className="mb-2">
+          <div className="text-center leading-snug">
+            <div className="font-bold">গণপ্রজাতন্ত্রী বাংলাদেশ সরকার</div>
             <div>{officeLine1}</div>
             {officeLine2 && <div>{officeLine2}</div>}
           </div>
         </OfficialDualLogoHeader>
 
-        <div className="flex flex-wrap justify-between items-center gap-3 mb-2">
+        <div className="flex flex-wrap justify-between items-center gap-3 mb-1.5">
           <div>
             স্মারক নং :{' '}
             {editMode ? (
@@ -2994,26 +3820,28 @@ export const MexpView: React.FC<{
             তারিখ:{' '}
             {editMode ? (
               <input
-                type="text"
-                value={activeMeta.date || ''}
+                type="date"
+                value={toHtmlDateInputValue(activeMeta.date)}
+                onClick={(e) => triggerDatePicker(e.currentTarget)}
                 onChange={(e) => setDraftMeta({ ...draftMeta, date: e.target.value })}
-                className="min-w-[120px] border border-slate-300 rounded px-2 py-1"
+                className="min-w-[140px] border border-slate-300 rounded px-2 py-1 bg-white cursor-pointer"
               />
             ) : (
-              toBnDigits(activeMeta.date || '................')
+              formatBnDate(normalizeAccountsDateStr(activeMeta.date)) || '................'
             )}
           </div>
         </div>
 
-        <p className="font-semibold mb-3 leading-relaxed">
+        <div className="font-semibold mb-1.5 leading-snug">
           বিষয়: মাসিক প্রকৃত ব্যয়ের হিসাব বিবরণী।
-          <br />
-          অর্থবছর - {toBnDigits(normFy)}
-          <br />
-          হিসাবের মাস: {month}/{toBnDigits(yrStr)}
-        </p>
+        </div>
+        <div className="text-center font-bold whitespace-nowrap mb-2 leading-snug">
+          <span>অর্থবছর - {toBnDigits(normFy)}</span>
+          <span className="inline-block w-6" aria-hidden="true" />
+          <span>হিসাবের মাস: {month}/{toBnDigits(yrStr)}</span>
+        </div>
 
-        <table className="official-table text-xs">
+        <table className="official-table">
           <thead>
             <tr>
               <th>অর্থনৈতিক খাতের বিবরণ</th>
@@ -3101,7 +3929,7 @@ export const MexpView: React.FC<{
           </tbody>
         </table>
 
-        <div className="flex flex-wrap justify-between items-end gap-4 mt-8">
+        <div className="flex flex-wrap justify-between items-end gap-4 mt-5">
           <div className="leading-relaxed">
             <div className="font-bold">প্রাপক:</div>
             <div>{accounts.settings.rcptName}</div>
@@ -3111,76 +3939,11 @@ export const MexpView: React.FC<{
             signName={accounts.settings.signName}
             signDesig={accounts.settings.signDesig}
             signPlace={accounts.settings.signPlace}
+            className="mt-0 text-right leading-relaxed"
           />
         </div>
-      </div>
-
-      {/* Salary Master Modal */}
-      {showSalaryModal && (
-        <div
-          role="dialog"
-          aria-modal="true"
-          className="no-print fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-4"
-          onClick={() => setShowSalaryModal(false)}
-        >
-          <div
-            className="w-full max-w-lg rounded-2xl bg-white p-4 space-y-3 shadow-xl border border-slate-200 max-h-[80vh] overflow-y-auto text-xs"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <h4 className="text-sm font-bold text-slate-900">বেতন মাস্টার থেকে যোগ</h4>
-            {fyPayMaster.length === 0 ? (
-              <p className="text-slate-500">
-                এই অর্থবছরে কোনো কর্মকর্তা/কর্মচারী বেতন মাস্টারে নেই। আগে “বেতন মাস্টার” পেজে যোগ করুন।
-              </p>
-            ) : (
-              <div className="space-y-1.5">
-                {fyPayMaster.map((emp) => {
-                  const sum = (emp.items || []).reduce((s, it) => k2(s + accNum(it.amt)), 0);
-                  return (
-                    <label
-                      key={emp.id}
-                      className="flex items-center justify-between gap-2 rounded-xl border border-slate-200 p-2.5 cursor-pointer hover:bg-rose-50/40"
-                    >
-                      <div className="flex items-center gap-2">
-                        <input
-                          type="checkbox"
-                          checked={Boolean(selectedPmIds[emp.id])}
-                          onChange={(e) =>
-                            setSelectedPmIds((prev) => ({ ...prev, [emp.id]: e.target.checked }))
-                          }
-                        />
-                        <span className="font-bold text-slate-800">{emp.name}</span>
-                        <span className="text-slate-500">({emp.desig})</span>
-                      </div>
-                      <span className="font-bold text-emerald-700 tabular-nums">
-                        {formatInrZeroBn(sum)}
-                      </span>
-                    </label>
-                  );
-                })}
-              </div>
-            )}
-            <div className="flex justify-end gap-2 pt-2">
-              <button
-                type="button"
-                onClick={() => setShowSalaryModal(false)}
-                className="rounded-xl border border-slate-300 px-3 py-1.5 font-bold cursor-pointer"
-              >
-                বাতিল
-              </button>
-              {fyPayMaster.length > 0 && (
-                <button
-                  type="button"
-                  onClick={handleApplySalaryMaster}
-                  className="rounded-xl bg-[#E2136E] text-white px-4 py-1.5 font-bold cursor-pointer"
-                >
-                  যোগ করুন
-                </button>
-              )}
-            </div>
-          </div>
         </div>
-      )}
+      </ReportZoomFrame>
 
       {/* Manual Add Modal */}
       {showManualModal && (
@@ -3202,6 +3965,7 @@ export const MexpView: React.FC<{
                 onChange={(e) => setManualSectorCode(e.target.value)}
                 className="w-full min-h-[38px] rounded-xl border border-slate-300 px-2.5 py-1.5 font-bold"
               >
+                <option value="">-- অর্থনৈতিক খাত নির্বাচন করুন --</option>
                 {accounts.sectors.map((s) => (
                   <option key={s.code} value={s.code}>
                     {toBnDigits(s.code)} — {s.name}
@@ -3252,8 +4016,17 @@ export const ReimbursementReportView: React.FC<{
   allowContentEdit?: boolean;
   onSaveNotesPrefix: (fy: string, prefix: string, values: Record<string, string>) => ActionResult;
   onSaveProcRatesForFy?: (fy: string, rates: AccountsProcurementRates) => ActionResult;
+  onChangeFy?: (fy: string) => void;
   onNotify?: (ok: boolean, text: string) => void;
-}> = ({ db, fy, allowContentEdit = true, onSaveNotesPrefix, onNotify }) => {
+}> = ({
+  db,
+  fy,
+  allowContentEdit = true,
+  onSaveNotesPrefix,
+  onSaveProcRatesForFy,
+  onChangeFy,
+  onNotify,
+}) => {
   const accounts = useMemo(() => ensureAccountsData(db.accounts, db.officer), [db.accounts, db.officer]);
   const normFy = bnToEnDigits(fy).trim();
   const prevFy = fyPrev(normFy);
@@ -3272,9 +4045,16 @@ export const ReimbursementReportView: React.FC<{
   );
   const placeParts = (accounts.settings.signPlace || '').split(',').map((s) => s.trim());
 
-  const [month, setMonth] = useState<string>(() => savedRep.month || 'জুলাই');
+  const [month, setMonth] = useState<string>(() => savedRep.month || 'জুন');
   const [editMode, setEditMode] = useState(false);
   const [draft, setDraft] = useState<Record<string, string>>({});
+  const [showInlineRates, setShowInlineRates] = useState(false);
+  const [inlineRatesDraft, setInlineRatesDraft] = useState<AccountsProcurementRates>({
+    bd: 0,
+    ad: 0,
+    bc: 0,
+    ac: 0,
+  });
 
   const activeRates = useMemo(
     () => getProcurementRatesForFy(accounts.settings, normFy),
@@ -3282,8 +4062,12 @@ export const ReimbursementReportView: React.FC<{
   );
 
   useEffect(() => {
+    setInlineRatesDraft(activeRates);
+  }, [activeRates]);
+
+  useEffect(() => {
     setEditMode(false);
-    setMonth(savedRep.month || 'জুলাই');
+    setMonth(savedRep.month || 'জুন');
     setDraft({
       memo: savedRep.memo || '',
       date: savedRep.date || '',
@@ -3296,11 +4080,29 @@ export const ReimbursementReportView: React.FC<{
     });
   }, [normFy, savedRep, activeRates]);
 
+  const effSectors = useMemo(
+    () =>
+      db.lsdReceiptSectors && db.lsdReceiptSectors.length > 0
+        ? db.lsdReceiptSectors
+        : DEFAULT_LSD_RECEIPT_SECTORS,
+    [db.lsdReceiptSectors]
+  );
+
   // Pull farmer/internal procurement ONLY from LSD khamars within [FY Start .. Month End]
-  // Strictly excludes ভি ইনভয়েস, ফলিত, and গম
+  // Strictly excludes ভি ইনভয়েস, ফলিত, বদলি, and গম
   const lsdProc = useMemo(
-    () => getLsdProcurementByFyAndMonth(db.lsdKhamars || [], db.lsdReceiptSectors, normFy, month),
-    [db.lsdKhamars, db.lsdReceiptSectors, normFy, month]
+    () => getLsdProcurementByFyAndMonth(db.lsdKhamars || [], effSectors, normFy, month),
+    [db.lsdKhamars, effSectors, normFy, month]
+  );
+
+  const fullFyProc = useMemo(
+    () => getLsdProcurementByFyAndMonth(db.lsdKhamars || [], effSectors, normFy, 'জুন'),
+    [db.lsdKhamars, effSectors, normFy]
+  );
+
+  const otherFyProcs = useMemo(
+    () => listLsdProcurementByOtherFys(db.lsdKhamars || [], effSectors, normFy),
+    [db.lsdKhamars, effSectors, normFy]
   );
 
   const rep = useMemo(
@@ -3320,6 +4122,20 @@ export const ReimbursementReportView: React.FC<{
     [allowContentEdit, editMode, draft.ar_dhan, draft.ar_chal, savedRep, lsdProc, activeRates, reg2Totals]
   );
 
+  const cardBreakdown = useMemo(() => {
+    const bdAmt = k2(lsdProc.boroDhanMt * accNum(activeRates.bd));
+    const adAmt = k2(lsdProc.amonDhanMt * accNum(activeRates.ad));
+    const bcAmt = k2(lsdProc.boroChalMt * accNum(activeRates.bc));
+    const acAmt = k2(lsdProc.amonChalMt * accNum(activeRates.ac));
+    return { bdAmt, adAmt, bcAmt, acAmt };
+  }, [lsdProc, activeRates]);
+
+  const missingRateExists =
+    (lsdProc.boroDhanMt > 0 && accNum(activeRates.bd) <= 0) ||
+    (lsdProc.amonDhanMt > 0 && accNum(activeRates.ad) <= 0) ||
+    (lsdProc.boroChalMt > 0 && accNum(activeRates.bc) <= 0) ||
+    (lsdProc.amonChalMt > 0 && accNum(activeRates.ac) <= 0);
+
   const prevClosing = prevRep.closing;
   const hasClosingMismatch =
     prevClosing !== undefined && Math.abs(accNum(prevClosing) - rep.c5) > 0.01;
@@ -3327,7 +4143,8 @@ export const ReimbursementReportView: React.FC<{
 
   const { sheetRef, isGenerating, downloadPdf } = useAccountsSheetPdf(
     `Reimbursement_${month}_${yrStr}_${normFy}`,
-    onNotify
+    onNotify,
+    db.officer
   );
 
   const handleSave = () => {
@@ -3386,11 +4203,11 @@ export const ReimbursementReportView: React.FC<{
                 className="min-h-[36px] w-40 rounded-xl border border-slate-300 bg-white px-2.5 py-1 text-xs"
               />
               <input
-                type="text"
-                value={draft.date || ''}
+                type="date"
+                value={toHtmlDateInputValue(draft.date)}
+                onClick={(e) => triggerDatePicker(e.currentTarget)}
                 onChange={(e) => setDraft({ ...draft, date: e.target.value })}
-                placeholder="তারিখ"
-                className="min-h-[36px] w-28 rounded-xl border border-slate-300 bg-white px-2.5 py-1 text-xs"
+                className="min-h-[36px] w-36 rounded-xl border border-slate-300 bg-white px-2.5 py-1 text-xs cursor-pointer"
               />
               <button
                 type="button"
@@ -3446,40 +4263,152 @@ export const ReimbursementReportView: React.FC<{
               <button
                 type="button"
                 disabled={isGenerating}
-                onClick={() => void downloadPdf(true)}
-                className="min-h-[36px] inline-flex items-center gap-1 rounded-xl border border-emerald-300 bg-emerald-50 hover:bg-emerald-100 px-3 py-1.5 text-xs font-bold text-emerald-900 cursor-pointer"
+                onClick={() => void downloadPdf(true, true)}
+                className="min-h-[36px] inline-flex items-center gap-1 rounded-xl border border-emerald-300 bg-emerald-50 hover:bg-emerald-100 px-3 py-1.5 text-xs font-bold text-emerald-900 cursor-pointer whitespace-nowrap"
               >
                 <Download className="h-3.5 w-3.5" />
-                <span>পিডিএফ</span>
+                <span>পিডিএফ (১ পাতা)</span>
               </button>
             </>
           )}
         </div>
       </div>
 
-      {/* LSD Live Quantity Strip */}
+      {/* LSD Live Quantity + Taka Strip */}
       <div className="no-print grid grid-cols-2 sm:grid-cols-4 gap-2.5 text-xs tabular-nums">
         <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-2.5">
-          <div className="text-[11px] font-bold text-slate-500">বোরো ধান সংগ্রহ</div>
+          <div className="text-[11px] font-bold text-slate-500">অভ্যন্তরীণ বোরো সংগ্রহ (ধান)</div>
           <div className="font-bold text-slate-900 mt-0.5">{formatMtfBn(lsdProc.boroDhanMt)}</div>
           <div className="text-[11px] text-slate-600">দর: {formatInrZeroBn(activeRates.bd)}/মে.টন</div>
+          <div className="text-[11px] font-bold text-[#E2136E] mt-0.5">
+            হিসাব: {formatInrZeroBn(cardBreakdown.bdAmt)} ৳
+          </div>
         </div>
         <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-2.5">
-          <div className="text-[11px] font-bold text-slate-500">আমন ধান সংগ্রহ</div>
+          <div className="text-[11px] font-bold text-slate-500">অভ্যন্তরীণ আমন সংগ্রহ (ধান)</div>
           <div className="font-bold text-slate-900 mt-0.5">{formatMtfBn(lsdProc.amonDhanMt)}</div>
           <div className="text-[11px] text-slate-600">দর: {formatInrZeroBn(activeRates.ad)}/মে.টন</div>
+          <div className="text-[11px] font-bold text-[#E2136E] mt-0.5">
+            হিসাব: {formatInrZeroBn(cardBreakdown.adAmt)} ৳
+          </div>
         </div>
-        <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-2.5">
-          <div className="text-[11px] font-bold text-slate-500">বোরো চাল সংগ্রহ</div>
+        <div className="rounded-xl border border-emerald-200 bg-emerald-50/50 p-2.5">
+          <div className="text-[11px] font-bold text-emerald-800">অভ্যন্তরীণ বোরো সংগ্রহ (চাল)</div>
           <div className="font-bold text-slate-900 mt-0.5">{formatMtfBn(lsdProc.boroChalMt)}</div>
           <div className="text-[11px] text-slate-600">দর: {formatInrZeroBn(activeRates.bc)}/মে.টন</div>
+          <div className="text-[11px] font-bold text-emerald-800 mt-0.5">
+            হিসাব: {formatInrZeroBn(cardBreakdown.bcAmt)} ৳
+          </div>
         </div>
-        <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-2.5">
-          <div className="text-[11px] font-bold text-slate-500">আমন চাল সংগ্রহ</div>
+        <div className="rounded-xl border border-emerald-200 bg-emerald-50/50 p-2.5">
+          <div className="text-[11px] font-bold text-emerald-800">অভ্যন্তরীণ আমন সংগ্রহ (চাল)</div>
           <div className="font-bold text-slate-900 mt-0.5">{formatMtfBn(lsdProc.amonChalMt)}</div>
           <div className="text-[11px] text-slate-600">দর: {formatInrZeroBn(activeRates.ac)}/মে.টন</div>
+          <div className="text-[11px] font-bold text-emerald-800 mt-0.5">
+            হিসাব: {formatInrZeroBn(cardBreakdown.acAmt)} ৳
+          </div>
         </div>
       </div>
+
+      {missingRateExists && (
+        <div className="no-print rounded-xl border border-amber-300 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-950 space-y-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="font-bold">
+              {toBnDigits(normFy)} অর্থবছরের ধান/চালের সংগ্রহ দর ০ টাকা রয়েছে — টাকার হিসাব পেতে সংগ্রহ দর সেট করুন।
+            </span>
+            {onSaveProcRatesForFy && (
+              <button
+                type="button"
+                onClick={() => setShowInlineRates((v) => !v)}
+                className="rounded-lg border border-amber-400 bg-white hover:bg-amber-100 px-2.5 py-1 font-bold text-amber-900 cursor-pointer"
+              >
+                {showInlineRates ? 'বন্ধ করুন' : 'এখানেই দর সেট করুন'}
+              </button>
+            )}
+          </div>
+          {showInlineRates && onSaveProcRatesForFy && (
+            <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 pt-1 border-t border-amber-200 items-end">
+              {(
+                [
+                  ['bd', 'বোরো ধান দর'],
+                  ['ad', 'আমন ধান দর'],
+                  ['bc', 'বোরো চাল দর'],
+                  ['ac', 'আমন চাল দর'],
+                ] as const
+              ).map(([rk, lbl]) => (
+                <div key={rk}>
+                  <label className="block text-[11px] font-bold text-amber-900 mb-0.5">{lbl}</label>
+                  <input
+                    type="text"
+                    inputMode="decimal"
+                    value={inlineRatesDraft[rk] ? String(inlineRatesDraft[rk]) : ''}
+                    onChange={(e) =>
+                      setInlineRatesDraft({ ...inlineRatesDraft, [rk]: accNum(e.target.value) })
+                    }
+                    placeholder="৳/মে.টন"
+                    className="w-full min-h-[34px] rounded-lg border border-amber-300 bg-white px-2 py-1 text-right font-bold tabular-nums"
+                  />
+                </div>
+              ))}
+              <button
+                type="button"
+                onClick={() => {
+                  const res = onSaveProcRatesForFy(normFy, inlineRatesDraft);
+                  onNotify?.(res.ok, res.ok ? res.message || 'দর সেভ হয়েছে।' : res.error || 'ত্রুটি');
+                  if (res.ok) setShowInlineRates(false);
+                }}
+                className="min-h-[34px] rounded-lg bg-amber-700 hover:bg-amber-800 px-3 py-1 font-bold text-white cursor-pointer"
+              >
+                দর সেভ করুন
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+
+      {month !== 'জুন' && fullFyProc.usedKhamars.length > lsdProc.usedKhamars.length && (
+        <div className="no-print rounded-xl border border-sky-200 bg-sky-50 px-3.5 py-2 text-xs text-sky-950 flex flex-wrap items-center justify-between gap-2">
+          <span>
+            তথ্য: বর্তমানে <strong>“{month}”</strong> মাস পর্যন্ত হিসাব দেখানো হচ্ছে (মোট{' '}
+            {toBnDigits(lsdProc.usedKhamars.length)}টি সংগ্রহ খামাল)। পুরো{' '}
+            {toBnDigits(normFy)} অর্থবছরের <strong>“জুন”</strong> মাস পর্যন্ত{' '}
+            <strong>{toBnDigits(fullFyProc.usedKhamars.length)}টি</strong> সংগ্রহ খামাল রয়েছে।
+          </span>
+          <button
+            type="button"
+            onClick={() => setMonth('জুন')}
+            className="rounded-lg border border-sky-300 bg-white hover:bg-sky-100 px-2.5 py-1 font-bold text-sky-900 cursor-pointer whitespace-nowrap"
+          >
+            জুন পর্যন্ত পুরো অর্থবছর দেখুন
+          </button>
+        </div>
+      )}
+
+      {((lsdProc.usedKhamars.length === 0 && otherFyProcs.length > 0) ||
+        (lsdProc.boroChalMt === 0 &&
+          lsdProc.amonChalMt === 0 &&
+          otherFyProcs.some((o) => o.boroChalMt > 0 || o.amonChalMt > 0))) && (
+        <div className="no-print rounded-xl border border-amber-200 bg-amber-50 px-3.5 py-2 text-xs text-amber-950 flex flex-wrap items-center justify-between gap-2">
+          <span>
+            অন্য অর্থবছরের এলএসডি সংগ্রহ খামাল পাওয়া গেছে:{' '}
+            {otherFyProcs
+              .map(
+                (o) =>
+                  `${toBnDigits(o.fy)} (ধান ${formatMtfBn(o.boroDhanMt + o.amonDhanMt)}, চাল ${formatMtfBn(o.boroChalMt + o.amonChalMt)})`
+              )
+              .join(' | ')}
+          </span>
+          {onChangeFy && otherFyProcs[0] && (
+            <button
+              type="button"
+              onClick={() => onChangeFy(otherFyProcs[0].fy)}
+              className="rounded-lg border border-amber-300 bg-white hover:bg-amber-100 px-2.5 py-1 font-bold text-amber-900 cursor-pointer whitespace-nowrap"
+            >
+              {toBnDigits(otherFyProcs[0].fy)} অর্থবছরে দেখুন
+            </button>
+          )}
+        </div>
+      )}
 
       {hasClosingMismatch && (
         <div className="no-print rounded-xl border border-amber-300 bg-amber-50 px-3.5 py-2 text-xs font-bold text-amber-950 flex items-center gap-2">
@@ -3493,10 +4422,11 @@ export const ReimbursementReportView: React.FC<{
       )}
 
       {/* Printable Official 15-Column Reimbursement Report */}
-      <div
-        ref={sheetRef}
-        className="rounded-2xl border border-slate-200 bg-white p-4 sm:p-5 overflow-x-auto text-xs"
-      >
+      <ReportZoomFrame naturalWidthPx={1123} zoomPct={FIXED_REPORT_ZOOM_PCT} disabled={editMode}>
+        <div
+          ref={sheetRef}
+          className="official-report-sheet rounded-2xl border border-slate-200 bg-white p-4 sm:p-5 overflow-x-auto text-xs"
+        >
         <OfficialDualLogoHeader officer={db.officer} mode="report" className="mb-3">
           <div className="text-center leading-relaxed">
             <div className="text-sm sm:text-base font-bold">গণপ্রজাতন্ত্রী বাংলাদেশ সরকার</div>
@@ -3689,7 +4619,8 @@ export const ReimbursementReportView: React.FC<{
             signPlace={accounts.settings.signPlace}
           />
         </div>
-      </div>
+        </div>
+      </ReportZoomFrame>
 
       {/* Breakdown of included LSD Procurement Khamals */}
       <div className="no-print rounded-2xl border border-slate-200 bg-white p-4 space-y-2.5">
@@ -3699,7 +4630,7 @@ export const ReimbursementReportView: React.FC<{
             <span>এলএসডি থেকে প্রাপ্ত ধান ও চাল সংগ্রহ খামালের তালিকা ({toBnDigits(lsdProc.usedKhamars.length)}টি)</span>
           </h4>
           <span className="text-[11px] text-slate-500">
-            শুধুমাত্র কৃষক ও অভ্যন্তরীণ ধান/চাল সংগ্রহ খামাল ধরা হয়েছে (ভি ইনভয়েস, ফলিত ও গম সম্পূর্ণ বাদ)।
+            অভ্যন্তরীণ বোরো/আমন সংগ্রহের মোট প্রাপ্তি ধরা হয়েছে — ভি ইনভয়েস, ফলিত, বদলি ও গম বাদ।
           </span>
         </div>
 
@@ -3714,22 +4645,59 @@ export const ReimbursementReportView: React.FC<{
                 <tr className="border-b border-slate-200 bg-slate-50 text-slate-700">
                   <th className="py-2 px-3 text-left font-bold">তারিখ</th>
                   <th className="py-2 px-3 text-left font-bold">খামাল নং</th>
-                  <th className="py-2 px-3 text-left font-bold">খাত</th>
+                  <th className="py-2 px-3 text-left font-bold">খাত (মৌসুম)</th>
                   <th className="py-2 px-3 text-center font-bold">পণ্য</th>
-                  <th className="py-2 px-3 text-right font-bold">পরিমাণ (মে.টন)</th>
+                  <th className="py-2 px-3 text-right font-bold">প্রাপ্তি (মে.টন)</th>
+                  <th className="py-2 px-3 text-right font-bold">দর (৳/মে.টন)</th>
+                  <th className="py-2 px-3 text-right font-bold">মোট টাকা</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100 tabular-nums">
-                {lsdProc.usedKhamars.map((k) => (
-                  <tr key={k.id}>
-                    <td className="py-2 px-3">{toBnDigits(k.receiptDate)}</td>
-                    <td className="py-2 px-3 font-bold text-slate-900">{k.khamarNo}</td>
-                    <td className="py-2 px-3">{k.sectorName}</td>
-                    <td className="py-2 px-3 text-center font-bold text-[#E2136E]">{k.commodity}</td>
-                    <td className="py-2 px-3 text-right font-bold">{toBnDigits(k.initialQty.toFixed(3))}</td>
-                  </tr>
-                ))}
+                {lsdProc.usedKhamars.map((k) => {
+                  const comm = normLsdCommodity(k.commodity);
+                  const season = detectSeasonFromKhamar(k, effSectors);
+                  const unitRate =
+                    comm === 'ধান'
+                      ? season === 'boro'
+                        ? accNum(activeRates.bd)
+                        : accNum(activeRates.ad)
+                      : season === 'boro'
+                        ? accNum(activeRates.bc)
+                        : accNum(activeRates.ac);
+                  const qty = Number(k.initialQty) || 0;
+                  const amt = k2(qty * unitRate);
+                  return (
+                    <tr key={k.id}>
+                      <td className="py-2 px-3">{toBnDigits(k.receiptDate)}</td>
+                      <td className="py-2 px-3 font-bold text-slate-900">{k.khamarNo}</td>
+                      <td className="py-2 px-3">
+                        {k.sectorName || (season === 'boro' ? 'অভ্যন্তরীণ বোরো সংগ্রহ' : 'অভ্যন্তরীণ আমন সংগ্রহ')}{' '}
+                        <span className="text-[10px] text-slate-500">
+                          ({season === 'boro' ? 'বোরো' : 'আমন'})
+                        </span>
+                      </td>
+                      <td className="py-2 px-3 text-center font-bold text-[#E2136E]">{comm || k.commodity}</td>
+                      <td className="py-2 px-3 text-right font-bold">{toBnDigits(qty.toFixed(3))}</td>
+                      <td className="py-2 px-3 text-right text-slate-600">{formatInrZeroBn(unitRate)}</td>
+                      <td className="py-2 px-3 text-right font-bold text-slate-900">{formatInrBn(amt, true)}</td>
+                    </tr>
+                  );
+                })}
               </tbody>
+              <tfoot>
+                <tr className="border-t-2 border-slate-200 bg-slate-50 font-bold tabular-nums">
+                  <td colSpan={4} className="py-2 px-3 text-right text-slate-700">
+                    সর্বমোট (ধান {formatMtfBn(rep.c6)} মে.টন + চাল {formatMtfBn(rep.c7)} মে.টন):
+                  </td>
+                  <td className="py-2 px-3 text-right text-slate-900">
+                    {toBnDigits((rep.c6 + rep.c7).toFixed(3))}
+                  </td>
+                  <td className="py-2 px-3" />
+                  <td className="py-2 px-3 text-right text-[#E2136E]">
+                    {formatInrZeroBn(rep.c10)} ৳
+                  </td>
+                </tr>
+              </tfoot>
             </table>
           </div>
         )}

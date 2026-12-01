@@ -314,6 +314,7 @@ export interface DCAllocation {
   dcMemo: string;
   dcMemoDate: string;
   allocationQty: number;
+  comment?: string;
   scannedLetterId?: string;
   createdAt: string;
 }
@@ -333,6 +334,7 @@ export interface DealerSuballocation {
   allocationQty: number;
   totalAmount: number;
   taxAmount: number;
+  comment?: string;
   scannedLetterId?: string;
   createdAt: string;
 }
@@ -346,6 +348,7 @@ export interface ProjectEntry {
   presidentName: string;
   unionName: string;
   allocationQty: number;
+  comment?: string;
   createdAt: string;
 }
 
@@ -361,6 +364,7 @@ export interface UNOSuballocation {
   projectNo?: string;
   projectName?: string;
   allocationQty: number;
+  comment?: string;
   scannedLetterId?: string;
   createdAt: string;
 }
@@ -397,7 +401,9 @@ export interface DOIssue {
   id: string;
   doNo: string;
   issueDate: string;
+  lsdName?: string;
   category: AllocationCategory;
+  grain?: GrainType;
   unionName: string;
   recipientName: string;
   salesCenter?: string;
@@ -415,6 +421,7 @@ export interface DOIssue {
   taxChallanAmount?: number;
   requiredAmount?: number;
   requiredTaxAmount?: number;
+  comment?: string;
   createdAt: string;
 }
 
@@ -529,8 +536,12 @@ export interface OfficerProfileSettings {
   recvPlace: string;
   signatureImageUrl: string;
   unions: string[];
+  lsdNames?: string[];
   lockPin: string;
   uiFontScale?: number;
+  reportFontScale?: number;
+  tableFontScale?: number;
+  mexpFontSize?: number;
   registerSignatureHeightPx?: number;
   reportSignatureHeightPx?: number;
   leftLogoUrl?: string;
@@ -542,6 +553,7 @@ export interface OfficerProfileSettings {
   fiscalYearStartDay?: number;
   defaultFiscalYear?: string;
   customFiscalYears?: string[];
+  monthlyDistPrevKernelByFy?: Record<string, number>;
 }
 
 export interface ReportTemplateConfig {
@@ -812,12 +824,43 @@ export interface AccountsBill {
   items: AccountsBillItem[];
   deds: AccountsBillDeduction[];
   billKind?: 'tr21' | 'salary';
+  salarySubType?: 'regular' | 'festival' | 'nababarsha' | 'arrear';
+  salaryMonth?: string;
   salaryBreakdown?: AccountsPayMasterItem[];
   salaryEmployeeNames?: string[];
+  salaryEmployeeEntries?: AccountsSalaryEmployeeEntry[];
   withdrawn?: boolean;
   withdrawDate?: string;
   withdrawMonth?: string;
+  stampDeduction?: number;
   createdAt?: string;
+}
+
+export interface AccountsSalaryEmployeeEntry {
+  empId?: string;
+  name: string;
+  desig?: string;
+  gross: number;
+  ded: number;
+  stamp: number;
+  net: number;
+  dedNote?: string;
+  items?: AccountsPayMasterItem[];
+}
+
+export interface AccountsCashBookEntry {
+  id: string;
+  fy: string;
+  date: string;
+  particularsReceipt: string;
+  col3Treasury: number;
+  col4PermAdv: number;
+  col5Other: number;
+  particularsPayment: string;
+  col8Treasury: number;
+  col9PermAdv: number;
+  col10Other: number;
+  remark: string;
 }
 
 export interface AccountsSalaryRow {
@@ -845,6 +888,7 @@ export interface AccountsPayMasterEntry {
   office: string;
   officeId: string;
   nid: string;
+  deduction?: number;
   items: AccountsPayMasterItem[];
 }
 
@@ -1051,14 +1095,14 @@ export const REPORT_TEMPLATE_CATALOG: TemplateCatalogItem[] = [
   { id: 'alloc-summary', label: 'বরাদ্দ ও বিতরণ স্থিতি', kind: 'report', defaultOrientation: 'portrait', defaultSubject: 'খাত ভিত্তিক প্রাপ্ত বরাদ্দ, উপবরাদ্দ, ডিও ইস্যু ও অবশিষ্ট স্থিতির বিবরণী।' },
   { id: 'monthly-cash', label: 'নগদ বিক্রয় রিপোর্ট', kind: 'report', defaultOrientation: 'portrait', defaultSubject: 'নগদ মূল্যে বিক্রিত খাদ্য শস্যের মাসিক হিসাব বিবরণী।' },
   { id: 'monthly-ep', label: 'ইপি রেশন রিপোর্ট', kind: 'report', defaultOrientation: 'portrait', defaultSubject: 'ইপি গ্রাহকদের অনুকূলে সরবরাহকৃত রেশনের (চাল ও গম) পরিমাণ।' },
-  { id: 'alloc-food', label: 'খাদ্য বান্ধব বরাদ্দাদেশ', kind: 'report', defaultOrientation: 'landscape', defaultSubject: '' },
+  { id: 'alloc-food', label: 'খাদ্য বান্ধব বরাদ্দাদেশ', kind: 'report', defaultOrientation: 'portrait', defaultSubject: '' },
   { id: 'alloc-oms-gen', label: 'ওএমএস (সাধারণ) বরাদ্দাদেশ', kind: 'report', defaultOrientation: 'portrait', defaultSubject: '' },
   { id: 'alloc-oms-spc', label: 'ওএমএস (বিশেষ) বরাদ্দাদেশ', kind: 'report', defaultOrientation: 'portrait', defaultSubject: '' },
   {
     id: 'alloc-oms-tcb',
     label: 'ওএমএস (টিসিবি) বরাদ্দাদেশ',
     kind: 'report',
-    defaultOrientation: 'landscape',
+    defaultOrientation: 'portrait',
     defaultSubject:
       "টিসিবির উপকারভোগী স্মার্ট কার্ডধারীদের নিকট টিসিবি'র পণ্য বিক্রয়ের সাথে খাদ্য অধিদপ্তরের ওএমএস চাল বিক্রয়ের নিমিত্ত {মাস_বক্স} মাসের চালের উপ-বরাদ্দ প্রদান প্রসঙ্গে।",
   },
@@ -1069,6 +1113,44 @@ export const REPORT_TEMPLATE_CATALOG: TemplateCatalogItem[] = [
   { id: 'dlr-rep-oms', label: 'ডিলার রিপোর্ট — ওএমএস', kind: 'report', defaultOrientation: 'landscape', defaultSubject: 'উপজেলা ওএমএস (OMS) ডিলারগণের পূর্ণাঙ্গ তালিকা' },
   { id: 'lsd-pakkhik', label: 'পাক্ষিক মজুদ যাচাই প্রতিবেদন (এলএসডি)', kind: 'report', defaultOrientation: 'portrait', defaultSubject: 'শিকারপুর এলএসডির পাক্ষিক মজুদ যাচাই প্রতিবেদন।' },
 ];
+
+export const DEFAULT_LSD_NAMES: string[] = [
+  'শিকারপুর এলএসডি',
+  'বরিশাল সদর এলএসডি',
+];
+
+export function resolveDefaultLsdForGrain(
+  grain?: string,
+  category?: AllocationCategory | string
+): string {
+  const g = String(grain || '').trim();
+  const catGrain = category
+    ? CATEGORY_BY_NAME[category as AllocationCategory]?.defaultGrain
+    : undefined;
+  const effGrain = g || catGrain || '';
+  if (effGrain === 'গম' || String(category || '').includes('গম')) {
+    return 'বরিশাল সদর এলএসডি';
+  }
+  return 'শিকারপুর এলএসডি';
+}
+
+export function resolveDoLsdName(
+  d: { lsdName?: string; category?: AllocationCategory | string; ministryMemo?: string },
+  ministryAllocations?: Array<{ category: AllocationCategory; memoNo: string; grain: GrainType }>,
+  fallbackGrain?: string
+): string {
+  const explicit = String(d.lsdName || '').trim();
+  if (explicit) return explicit;
+  let matchedGrain = fallbackGrain;
+  if (!matchedGrain && ministryAllocations && d.category && d.ministryMemo) {
+    const cleanMemo = String(d.ministryMemo).trim();
+    const minRec = ministryAllocations.find(
+      (m) => m.category === d.category && String(m.memoNo || '').trim() === cleanMemo
+    );
+    if (minRec?.grain) matchedGrain = minRec.grain;
+  }
+  return resolveDefaultLsdForGrain(matchedGrain, d.category);
+}
 
 export const DEFAULT_OFFICER_PROFILE: OfficerProfileSettings = {
   govLine: 'গণপ্রজাতন্ত্রী বাংলাদেশ সরকার',
@@ -1083,8 +1165,10 @@ export const DEFAULT_OFFICER_PROFILE: OfficerProfileSettings = {
   recvPlace: 'বরিশাল',
   signatureImageUrl: '/default-signature.png',
   unions: [...DEFAULT_UNIONS],
+  lsdNames: [...DEFAULT_LSD_NAMES],
   lockPin: '',
   uiFontScale: 108,
+  mexpFontSize: 12,
   registerSignatureHeightPx: 26,
   reportSignatureHeightPx: 38,
   leftLogoUrl: '',

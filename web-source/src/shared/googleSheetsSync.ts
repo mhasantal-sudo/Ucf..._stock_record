@@ -20,11 +20,24 @@ export class PublicSheetAccessError extends Error {
   }
 }
 
+import { getApiBaseOrigin } from './googleAuth';
+
 export function extractSpreadsheetId(rawInput: string): string {
   const trimmed = String(rawInput || '').trim();
   if (!trimmed) return '';
-  const match = trimmed.match(/\/spreadsheets\/d\/([a-zA-Z0-9-_]+)/);
+  // Published-to-web URLs (/spreadsheets/d/e/2PACX-...) cannot use /d/ ID directly
+  const pubMatch = trimmed.match(/\/spreadsheets\/(?:u\/\d+\/)?d\/e\/([a-zA-Z0-9-_]+)/);
+  if (pubMatch && pubMatch[1]) return '';
+  const match = trimmed.match(/\/spreadsheets\/(?:u\/\d+\/)?d\/([a-zA-Z0-9-_]+)/);
   if (match && match[1]) return match[1];
+  const driveMatch = trimmed.match(/\/file\/d\/([a-zA-Z0-9-_]+)/);
+  if (driveMatch && driveMatch[1]) return driveMatch[1];
+  const queryIdMatch = trimmed.match(/[?&#](?:id|key)=([a-zA-Z0-9-_]{15,})/);
+  if (queryIdMatch && queryIdMatch[1]) return queryIdMatch[1];
+  // If user pasted text alongside URL or raw ID without URL path
+  if (!trimmed.includes('/') && !trimmed.includes(' ')) return trimmed;
+  const bareIdMatch = trimmed.match(/\b([a-zA-Z0-9-_]{25,})\b/);
+  if (bareIdMatch && bareIdMatch[1]) return bareIdMatch[1];
   return trimmed;
 }
 
@@ -182,53 +195,127 @@ function isAndroidNativeHttpAvailable(): boolean {
   return typeof w.AndroidBlobBridge?.httpRequest === 'function';
 }
 
-async function fetchPublicGoogleUrl(
+export async function fetchPublicGoogleUrl(
   url: string
-): Promise<{ ok: boolean; status: number; text: string; privateSheet?: boolean }> {
-  if (isAndroidNativeHttpAvailable()) {
-    const res = await callAndroidNativeHttp('GET', url);
-    const body = res.text || '';
-    const isPrivate =
-      res.status === 401 ||
-      res.status === 403 ||
-      body.includes('accounts.google.com/ServiceLogin') ||
-      /<title>\s*Sign in/i.test(body);
-    return {
-      ok: res.ok && !isPrivate,
-      status: res.status,
-      text: body,
-      privateSheet: isPrivate,
+): Promise<{
+  ok: boolean;
+  status: number;
+  text: string;
+  privateSheet?: boolean;
+  rateLimited?: boolean;
+}> {
+  for (let attempt = 0; attempt < 3; attempt++) {
+    if (isAndroidNativeHttpAvailable()) {
+      const res = await callAndroidNativeHttp('GET', url);
+      const body = res.text || '';
+      if (res.status === 429) {
+        if (attempt < 2) {
+          await new Promise((r) => setTimeout(r, 500 * (attempt + 1)));
+          continue;
+        }
+        return { ok: false, status: 429, text: '', rateLimited: true };
+      }
+      const isPrivate =
+        res.status === 401 ||
+        res.status === 403 ||
+        body.includes('accounts.google.com/ServiceLogin') ||
+        /<title>\s*Sign in/i.test(body);
+      return {
+        ok: res.ok && !isPrivate,
+        status: res.status,
+        text: body,
+        privateSheet: isPrivate,
+      };
+    }
+
+    const proxyEndpoint = `${getApiBaseOrigin()}/api/public-sheets/fetch`;
+    const res = await fetch(proxyEndpoint, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ url }),
+    });
+    const data = (await res.json().catch(() => ({}))) as {
+      ok?: boolean;
+      code?: string;
+      status?: number;
+      text?: string;
+      error?: string;
     };
+    if (data.code === 'RATE_LIMITED' || data.status === 429) {
+      if (attempt < 2) {
+        await new Promise((r) => setTimeout(r, 500 * (attempt + 1)));
+        continue;
+      }
+      return { ok: false, status: 429, text: '', rateLimited: true };
+    }
+    if (data.code === 'PRIVATE_SHEET') {
+      return {
+        ok: false,
+        status: Number(data.status || 403),
+        text: '',
+        privateSheet: true,
+      };
+    }
+    if (!res.ok) {
+      throw new Error(data.error || `Google Sheet পড়া যায়নি (HTTP ${res.status})`);
+    }
+    return {
+      ok: Boolean(data.ok),
+      status: Number(data.status || 200),
+      text: String(data.text || ''),
+    };
+  }
+  return { ok: false, status: 429, text: '', rateLimited: true };
+}
+
+export async function fetchPublicCsvWithFallback(
+  spreadsheetId: string,
+  gid?: string,
+  sheetName?: string
+): Promise<unknown[][]> {
+  const candidates: string[] = [];
+  if (gid) {
+    candidates.push(
+      `https://docs.google.com/spreadsheets/d/${encodeURIComponent(spreadsheetId)}/export?format=csv&gid=${encodeURIComponent(gid)}`
+    );
+  }
+  if (sheetName) {
+    candidates.push(
+      `https://docs.google.com/spreadsheets/d/${encodeURIComponent(spreadsheetId)}/gviz/tq?tqx=out:csv&sheet=${encodeURIComponent(sheetName)}`
+    );
+  }
+  if (gid) {
+    candidates.push(
+      `https://docs.google.com/spreadsheets/d/${encodeURIComponent(spreadsheetId)}/gviz/tq?tqx=out:csv&gid=${encodeURIComponent(gid)}`
+    );
   }
 
-  const res = await fetch('/api/public-sheets/fetch', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ url }),
-  });
-  const data = (await res.json().catch(() => ({}))) as {
-    ok?: boolean;
-    code?: string;
-    status?: number;
-    text?: string;
-    error?: string;
-  };
-  if (data.code === 'PRIVATE_SHEET') {
-    return {
-      ok: false,
-      status: Number(data.status || 403),
-      text: '',
-      privateSheet: true,
-    };
+  let sawPrivate = false;
+  let sawNonPrivateSuccessOrNotFound = false;
+
+  for (const url of candidates) {
+    const res = await fetchPublicGoogleUrl(url);
+    if (res.ok && res.text && !res.text.trim().startsWith('<')) {
+      return parseCsvToRows(res.text);
+    }
+    if (res.ok && res.text === '') {
+      // Empty tab returns 200 with empty CSV body
+      sawNonPrivateSuccessOrNotFound = true;
+      return [];
+    }
+    if (res.privateSheet) {
+      sawPrivate = true;
+      continue;
+    }
+    if (!res.rateLimited) {
+      sawNonPrivateSuccessOrNotFound = true;
+    }
   }
-  if (!res.ok) {
-    throw new Error(data.error || `Google Sheet পড়া যায়নি (HTTP ${res.status})`);
+
+  if (sawPrivate && !sawNonPrivateSuccessOrNotFound) {
+    throw new PublicSheetAccessError();
   }
-  return {
-    ok: Boolean(data.ok),
-    status: Number(data.status || 200),
-    text: String(data.text || ''),
-  };
+  return [];
 }
 
 function decodeHtmlEntities(str: string): string {
@@ -248,38 +335,17 @@ function decodeJsQuotedString(raw: string): string {
   }
 }
 
-export async function getPublicSpreadsheetMetadata(
-  rawSpreadsheetId: string
-): Promise<{ meta: SpreadsheetMetadata; gidMap: Record<string, string> }> {
-  const spreadsheetId = extractSpreadsheetId(rawSpreadsheetId);
-  if (!spreadsheetId) {
-    throw new Error('Spreadsheet ID খালি রয়েছে।');
-  }
-
-  const htmlRes = await fetchPublicGoogleUrl(
-    `https://docs.google.com/spreadsheets/d/${encodeURIComponent(spreadsheetId)}/htmlview`
-  );
-  if (htmlRes.privateSheet) {
-    throw new PublicSheetAccessError();
-  }
-  if (!htmlRes.ok || !htmlRes.text) {
-    throw new Error(
-      `Google Sheet পাওয়া যায়নি (HTTP ${htmlRes.status})। লিংক/ID সঠিক কিনা ও Share অপশন চালু আছে কিনা দেখুন।`
-    );
-  }
-
-  const html = htmlRes.text;
-  if (
-    html.includes('accounts.google.com/ServiceLogin') ||
-    /<title>\s*Sign in/i.test(html)
-  ) {
-    throw new PublicSheetAccessError();
-  }
-
+function parseTabsFromHtml(html: string): {
+  title?: string;
+  locale?: string;
+  sheetTitles: string[];
+  sheetIdMap: Record<string, number>;
+  gidMap: Record<string, string>;
+} {
   const titleMatch = html.match(/<title>([\s\S]*?)<\/title>/i);
   const title = titleMatch?.[1]
-    ? decodeHtmlEntities(titleMatch[1].replace(/\s*-\s*Google Sheets\s*$/i, '').trim())
-    : spreadsheetId;
+    ? decodeHtmlEntities(titleMatch[1].replace(/\s*-\s*Google (?:Sheets|ドライブ|スプレッドシート)\s*$/i, '').trim())
+    : undefined;
 
   const sheetTitles: string[] = [];
   const sheetIdMap: Record<string, number> = {};
@@ -314,14 +380,98 @@ export async function getPublicSpreadsheetMetadata(
   const localeMatch = html.match(/["']locale["']\s*[:=]\s*["']([a-z]{2}_[A-Z]{2})["']/);
   const locale = localeMatch?.[1];
 
-  return {
-    meta: {
-      spreadsheetId,
-      title,
-      locale,
-      sheetTitles,
-      sheetIdMap,
-    },
-    gidMap,
-  };
+  return { title, locale, sheetTitles, sheetIdMap, gidMap };
+}
+
+export async function getPublicSpreadsheetMetadata(
+  rawSpreadsheetId: string
+): Promise<{ meta: SpreadsheetMetadata; gidMap: Record<string, string> }> {
+  const spreadsheetId = extractSpreadsheetId(rawSpreadsheetId);
+  if (!spreadsheetId) {
+    throw new Error(
+      'সঠিক Google Sheet ID বা লিংক দিন (Published /d/e/ লিংকের বদলে মূল /spreadsheets/d/... লিংক দিন)।'
+    );
+  }
+
+  const htmlEndpoints = [
+    `https://docs.google.com/spreadsheets/d/${encodeURIComponent(spreadsheetId)}/htmlview`,
+    `https://docs.google.com/spreadsheets/d/${encodeURIComponent(spreadsheetId)}/edit?usp=sharing`,
+  ];
+
+  let sawPrivate = false;
+  let sawRateLimit = false;
+  let lastStatus = 0;
+
+  for (const url of htmlEndpoints) {
+    const htmlRes = await fetchPublicGoogleUrl(url);
+    lastStatus = htmlRes.status;
+    if (htmlRes.rateLimited) {
+      sawRateLimit = true;
+      continue;
+    }
+    if (htmlRes.privateSheet) {
+      sawPrivate = true;
+      continue;
+    }
+    if (!htmlRes.ok || !htmlRes.text) {
+      continue;
+    }
+
+    const html = htmlRes.text;
+    if (
+      html.includes('accounts.google.com/ServiceLogin') ||
+      /<title>\s*Sign in/i.test(html)
+    ) {
+      sawPrivate = true;
+      continue;
+    }
+
+    const parsed = parseTabsFromHtml(html);
+    if (parsed.sheetTitles.length > 0 || url.endsWith('/htmlview')) {
+      return {
+        meta: {
+          spreadsheetId,
+          title: parsed.title || spreadsheetId,
+          locale: parsed.locale,
+          sheetTitles: parsed.sheetTitles,
+          sheetIdMap: parsed.sheetIdMap,
+        },
+        gidMap: parsed.gidMap,
+      };
+    }
+  }
+
+  // Fallback: verify whether gviz/tq or export?format=csv responds publicly even when htmlview failed
+  const probeUrls = [
+    `https://docs.google.com/spreadsheets/d/${encodeURIComponent(spreadsheetId)}/gviz/tq?tqx=out:csv`,
+    `https://docs.google.com/spreadsheets/d/${encodeURIComponent(spreadsheetId)}/export?format=csv&gid=0`,
+  ];
+  for (const probeUrl of probeUrls) {
+    const probe = await fetchPublicGoogleUrl(probeUrl);
+    if (probe.ok && !probe.text.trim().startsWith('<')) {
+      return {
+        meta: {
+          spreadsheetId,
+          title: spreadsheetId,
+          sheetTitles: [],
+          sheetIdMap: {},
+        },
+        gidMap: {},
+      };
+    }
+    if (probe.rateLimited) sawRateLimit = true;
+    if (probe.privateSheet) sawPrivate = true;
+  }
+
+  if (sawRateLimit && !sawPrivate) {
+    throw new Error(
+      'Google Sheets সার্ভার সাময়িকভাবে বেশি অনুরোধের কারণে সীমিত করেছে (HTTP 429)। কয়েক সেকেন্ড পর আবার চেষ্টা করুন।'
+    );
+  }
+  if (sawPrivate) {
+    throw new PublicSheetAccessError();
+  }
+  throw new Error(
+    `Google Sheet পাওয়া যায়নি (HTTP ${lastStatus || 404})। লিংক/ID সঠিক কিনা ও Share অপশন চালু আছে কিনা দেখুন।`
+  );
 }

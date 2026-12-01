@@ -24,6 +24,7 @@ import {
   X,
 } from 'lucide-react';
 import { prepareImageForOcr, runAiAccountsBillOcr } from '../shared/aiClient';
+import { FIXED_REPORT_ZOOM_PCT, ReportZoomFrame } from './ReportZoomFrame';
 import type {
   AccountsBill,
   AccountsBillDeduction,
@@ -40,10 +41,17 @@ import {
   formatInrBn,
   formatInrPlainBn,
   formatInrZeroBn,
+  isSalaryBillRecord,
   moneyTakaPaisaCells,
   takaInWordsBn,
 } from '../shared/accountsEngine';
-import { bnToEnDigits, toBnDigits } from '../shared/bnUtils';
+import {
+  bnToEnDigits,
+  normalizeAccountsDateStr,
+  toBnDigits,
+  toHtmlDateInputValue,
+  triggerDatePicker,
+} from '../shared/bnUtils';
 import { OfficialDualLogoHeader } from './OfficialDualLogoHeader';
 
 type ActionResult = { ok: boolean; billId?: string; message?: string; error?: string };
@@ -83,6 +91,7 @@ interface EditableBillState {
   withdrawn?: boolean;
   withdrawDate?: string;
   withdrawMonth?: string;
+  stampDeduction?: number;
   createdAt?: string;
 }
 
@@ -101,7 +110,6 @@ function buildBlankBillState(
   const cleanPref = preferredCode ? bnToEnDigits(preferredCode).trim() : '';
   const matched =
     (cleanPref ? sectors.find((s) => bnToEnDigits(s.code).trim() === cleanPref) : undefined) ||
-    sectors[0] ||
     { code: cleanPref || '', name: '' };
   return {
     fy,
@@ -157,9 +165,9 @@ function toEditableBillState(b: AccountsBill): EditableBillState {
     code: bnToEnDigits(b.code || '').trim(),
     title: b.title || '',
     token: b.token || '',
-    tokenDate: b.tokenDate || '',
+    tokenDate: normalizeAccountsDateStr(b.tokenDate),
     voucher: b.voucher || '',
-    voucherDate: b.voucherDate || '',
+    voucherDate: normalizeAccountsDateStr(b.voucherDate),
     tin: b.tin || '',
     bin: b.bin || '',
     payee: b.payee || '',
@@ -173,8 +181,9 @@ function toEditableBillState(b: AccountsBill): EditableBillState {
     items,
     deds,
     withdrawn: b.withdrawn,
-    withdrawDate: b.withdrawDate,
+    withdrawDate: normalizeAccountsDateStr(b.withdrawDate),
     withdrawMonth: b.withdrawMonth,
+    stampDeduction: b.stampDeduction,
     createdAt: b.createdAt,
   };
 }
@@ -196,7 +205,7 @@ export const AccountsTr21BillView: React.FC<AccountsTr21BillViewProps> = ({
   const billsInFy = useMemo(
     () =>
       accounts.bills.filter(
-        (b) => bnToEnDigits(b.fy).trim() === normFy && b.billKind !== 'salary'
+        (b) => bnToEnDigits(b.fy).trim() === normFy && !isSalaryBillRecord(b)
       ),
     [accounts.bills, normFy]
   );
@@ -263,8 +272,10 @@ export const AccountsTr21BillView: React.FC<AccountsTr21BillViewProps> = ({
   }, [cleanPropCode, normFy, sectors, accounts.bills, accounts.reg1]);
 
   const openNewBill = (codeOverride?: string) => {
-    const targetCode = bnToEnDigits(codeOverride || cleanPropCode || sectors[0]?.code || '').trim();
-    const nextChain = computeTr21Page2Chain(accounts.bills, accounts.reg1, normFy, targetCode);
+    const targetCode = bnToEnDigits(codeOverride || cleanPropCode || '').trim();
+    const nextChain = targetCode
+      ? computeTr21Page2Chain(accounts.bills, accounts.reg1, normFy, targetCode)
+      : undefined;
     const base = buildBlankBillState(normFy, sectors, targetCode || undefined, nextChain);
     setConfirmDeleteId(null);
     setShowOldBillsPanel(false);
@@ -358,7 +369,7 @@ export const AccountsTr21BillView: React.FC<AccountsTr21BillViewProps> = ({
               : prev.voucher,
           voucherDate:
             res.voucherDateText?.trim() && (!prev.voucherDate.trim() || !billOcrAppendMode)
-              ? res.voucherDateText.trim()
+              ? normalizeAccountsDateStr(res.voucherDateText.trim())
               : prev.voucherDate,
           payee:
             res.payeeName?.trim() && (!prev.payee.trim() || !billOcrAppendMode)
@@ -553,6 +564,10 @@ export const AccountsTr21BillView: React.FC<AccountsTr21BillViewProps> = ({
 
   const handleSave = () => {
     if (!editing) return;
+    if (!bnToEnDigits(editing.code).trim()) {
+      onNotify?.(false, 'অনুগ্রহ করে প্রথমে অর্থনৈতিক খাত নির্বাচন করুন।');
+      return;
+    }
     const res = onSaveBill({
       id: editing.id,
       fy: normFy,
@@ -582,6 +597,7 @@ export const AccountsTr21BillView: React.FC<AccountsTr21BillViewProps> = ({
       withdrawn: editing.withdrawn,
       withdrawDate: editing.withdrawDate,
       withdrawMonth: editing.withdrawMonth,
+      ...(editing.stampDeduction !== undefined ? { stampDeduction: editing.stampDeduction } : {}),
       createdAt: editing.createdAt,
     });
     if (res.ok && res.billId) {
@@ -627,6 +643,23 @@ export const AccountsTr21BillView: React.FC<AccountsTr21BillViewProps> = ({
           scale: 2.2,
           useCORS: true,
           backgroundColor: '#ffffff',
+          width: 794,
+          windowWidth: 794,
+          scrollX: 0,
+          scrollY: 0,
+          onclone: (clonedDoc, clonedNode) => {
+            clonedDoc.documentElement.style.margin = '0';
+            clonedDoc.documentElement.style.padding = '0';
+            clonedDoc.documentElement.style.width = '794px';
+            clonedDoc.body.style.margin = '0';
+            clonedDoc.body.style.padding = '0';
+            clonedDoc.body.style.width = '794px';
+            clonedDoc.body.style.background = '#ffffff';
+            clonedNode.style.margin = '0';
+            clonedNode.style.transform = 'none';
+            clonedNode.style.boxShadow = 'none';
+            clonedDoc.body.replaceChildren(clonedNode);
+          },
         });
         if (i > 0) pdf.addPage();
         const imgHeight = Math.min(297, (210 * cv.height) / cv.width);
@@ -701,7 +734,11 @@ export const AccountsTr21BillView: React.FC<AccountsTr21BillViewProps> = ({
                           {b.voucher ? `ভাউচার: ${toBnDigits(b.voucher)}` : '(ভাউচার নং নেই)'}
                         </div>
                         <div className="text-[11px] text-slate-500">
-                          {b.voucherDate ? toBnDigits(b.voucherDate) : b.tokenDate ? toBnDigits(b.tokenDate) : ''}
+                          {b.voucherDate
+                            ? toBnDigits(normalizeAccountsDateStr(b.voucherDate))
+                            : b.tokenDate
+                              ? toBnDigits(normalizeAccountsDateStr(b.tokenDate))
+                              : ''}
                           {b.payee ? ` · ${b.payee}` : ''}
                         </div>
                       </td>
@@ -949,7 +986,7 @@ export const AccountsTr21BillView: React.FC<AccountsTr21BillViewProps> = ({
                             {b.voucher ? `ভাউচার: ${toBnDigits(b.voucher)}` : '(ভাউচার নং নেই)'}
                           </div>
                           <div className="text-[11px] text-slate-500">
-                            {b.voucherDate ? toBnDigits(b.voucherDate) : ''}
+                            {b.voucherDate ? toBnDigits(normalizeAccountsDateStr(b.voucherDate)) : ''}
                           </div>
                         </td>
                         <td className="py-2 px-3">
@@ -1259,6 +1296,7 @@ export const AccountsTr21BillView: React.FC<AccountsTr21BillViewProps> = ({
               onChange={(e) => handleSectorChange(e.target.value)}
               className="w-full min-h-[38px] rounded-xl border border-slate-300 bg-white px-2.5 py-1.5 font-bold"
             >
+              <option value="">-- অর্থনৈতিক খাত নির্বাচন করুন --</option>
               {sectors.map((s) => (
                 <option key={s.code} value={s.code}>
                   {toBnDigits(s.code)} — {s.name}
@@ -1278,11 +1316,11 @@ export const AccountsTr21BillView: React.FC<AccountsTr21BillViewProps> = ({
           <div>
             <label className="block font-bold text-slate-700 mb-1">টোকেন তারিখ</label>
             <input
-              type="text"
-              value={editing.tokenDate}
+              type="date"
+              value={toHtmlDateInputValue(editing.tokenDate)}
+              onClick={(e) => triggerDatePicker(e.currentTarget)}
               onChange={(e) => setEditing({ ...editing, tokenDate: e.target.value })}
-              placeholder="যেমন: ১০/১১/২০২৬"
-              className="w-full min-h-[38px] rounded-xl border border-slate-300 bg-white px-2.5 py-1.5"
+              className="w-full min-h-[38px] rounded-xl border border-slate-300 bg-white px-2.5 py-1.5 cursor-pointer"
             />
           </div>
 
@@ -1298,11 +1336,11 @@ export const AccountsTr21BillView: React.FC<AccountsTr21BillViewProps> = ({
           <div>
             <label className="block font-bold text-slate-700 mb-1">ভাউচার তারিখ</label>
             <input
-              type="text"
-              value={editing.voucherDate}
+              type="date"
+              value={toHtmlDateInputValue(editing.voucherDate)}
+              onClick={(e) => triggerDatePicker(e.currentTarget)}
               onChange={(e) => setEditing({ ...editing, voucherDate: e.target.value })}
-              placeholder="যেমন: ১২/১১/২০২৬"
-              className="w-full min-h-[38px] rounded-xl border border-slate-300 bg-white px-2.5 py-1.5"
+              className="w-full min-h-[38px] rounded-xl border border-slate-300 bg-white px-2.5 py-1.5 cursor-pointer"
             />
           </div>
           <div>
@@ -1600,7 +1638,11 @@ export const AccountsTr21BillView: React.FC<AccountsTr21BillViewProps> = ({
       </div>
 
       {/* Printable Official 2-Page TR Form 21 */}
-      <div className="official-print-scroll-wrap bg-slate-200/80 rounded-2xl p-3 sm:p-5 overflow-x-auto">
+      <ReportZoomFrame
+        naturalWidthPx={794}
+        zoomPct={FIXED_REPORT_ZOOM_PCT}
+        scrollClassName="official-print-scroll-wrap bg-slate-200/80 rounded-2xl p-2 sm:p-4 overflow-x-auto"
+      >
         <div
           ref={printHostRef}
           className="official-print-pages-host flex flex-col items-center gap-5 min-w-[210mm]"
@@ -1658,7 +1700,7 @@ export const AccountsTr21BillView: React.FC<AccountsTr21BillViewProps> = ({
                 </span>{' '}
                 তারিখ{' '}
                 <span className="inline-block border-b border-dotted border-black px-1.5 min-w-[95px] text-center">
-                  {toBnDigits(editing.tokenDate)}
+                  {toBnDigits(normalizeAccountsDateStr(editing.tokenDate))}
                 </span>
               </span>
             </div>
@@ -1673,7 +1715,7 @@ export const AccountsTr21BillView: React.FC<AccountsTr21BillViewProps> = ({
               <span>
                 তারিখ{' '}
                 <span className="inline-block border-b border-dotted border-black px-1.5 min-w-[85px] text-center">
-                  {toBnDigits(editing.voucherDate)}
+                  {toBnDigits(normalizeAccountsDateStr(editing.voucherDate))}
                 </span>
               </span>
               <span>
@@ -2131,7 +2173,7 @@ export const AccountsTr21BillView: React.FC<AccountsTr21BillViewProps> = ({
             </div>
           </div>
         </div>
-      </div>
+      </ReportZoomFrame>
     </div>
   );
 };

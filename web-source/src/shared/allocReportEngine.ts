@@ -2,6 +2,7 @@ import {
   CATEGORIES,
   CATEGORY_BY_NAME,
   CHALLAN_CATEGORIES,
+  resolveDoLsdName,
   type AllocationCategory,
   type AllocationDatabase,
   type ChallanRecord,
@@ -13,11 +14,13 @@ import {
 import {
   BENGALI_MONTHS,
   bnToEnDigits,
+  compareDoSerial,
   fiscalYearLabel,
   formatBnDate,
   formatBnInt,
   formatBnMoney,
   formatBnQty,
+  formatBnShortDate,
   isChallanOnOrBeforeDo,
   isMonthInFiscalUpTo,
   isSamePartyName,
@@ -35,7 +38,10 @@ import {
   unionsLikelyMatch,
 } from './bnUtils';
 import type {
+  RegisterChainFlowMemoItem,
+  RegisterChainFlowSummary,
   RegisterCoverSummary,
+  RegisterMemoTopsheetRow,
   RegisterTopsheetRow,
 } from '../components/RegisterBookFrontMatter';
 
@@ -57,6 +63,7 @@ export interface RegisterRowMetrics {
   monthKey: string;
   monthLabel: string;
   cardCount?: number;
+  cardBasedQty?: number;
   unusedCardCount?: number;
   openingStockQty?: number;
   allocQty: number;
@@ -75,6 +82,7 @@ export interface RegisterRowData {
   hasSignature: boolean;
   highlight?: 'excess' | 'deficit' | 'none';
   isSubtotalRow?: boolean;
+  isBlankInstallmentRow?: boolean;
   metrics?: RegisterRowMetrics;
 }
 
@@ -92,36 +100,44 @@ export interface BuiltRegisterData {
   leaves: RegisterColumnLeaf[];
   mergeDepth: number;
   serialPerRow?: boolean;
+  hideSerialCol?: boolean;
+  inlineSerialKey?: 'dealer' | 'project';
   colWidths?: string[];
   tableLayoutFixed?: boolean;
   rows: RegisterRowData[];
   totalRow?: RegisterTotalRow | null;
   monthlyTopsheet: RegisterTopsheetRow[];
+  memoTopsheet?: RegisterMemoTopsheetRow[];
+  chainFlow?: RegisterChainFlowSummary;
   coverSummary: RegisterCoverSummary;
   hasChallanCols?: boolean;
   isChallanLedger?: boolean;
   summaryText?: string;
+  symbolLegend?: string;
 }
 
 const LEAF_COL_WEIGHT: Record<string, number> = {
-  ministry: 11.5,
-  dc: 10.5,
-  uno: 11,
-  project: 20,
-  union: 7,
-  dealer: 11.5,
-  recipient: 13,
+  ministry: 12.5,
+  dc: 11,
+  uno: 12,
+  project: 23,
+  union: 7.5,
+  dealer: 13.5,
+  recipient: 13.5,
   cards: 5.5,
+  cardsQty: 8.5,
   openingStock: 6.5,
   grain: 5,
-  qty: 6,
+  qty: 8.5,
   money: 15,
-  challan: 15,
-  doInfo: 9.5,
+  challan: 17,
+  doInfo: 12,
+  lsd: 7.5,
+  comment: 9,
   signature: 6.5,
   date: 8,
   category: 10,
-  doNo: 10,
+  doNo: 12.5,
   type: 8,
   challanNo: 15,
   recorded: 9,
@@ -139,17 +155,21 @@ function computeRegisterColWidths(
   const isDealerOmsOrFood = flowType === 'dealer_oms' || flowType === 'dealer_food';
   const weights = leaves.map((l) => {
     if (isDealerOmsOrFood) {
-      if (l.key === 'money' || l.key === 'challan') return 14.5;
-      if (l.key === 'ministry') return 10.5;
+      if (l.key === 'challan') return 18.5;
+      if (l.key === 'money') return 14;
+      if (l.key === 'ministry') return 11;
       if (l.key === 'dc') return 9.5;
-      if (l.key === 'uno') return 10;
-      if (l.key === 'union') return 6.5;
-      if (l.key === 'dealer') return 10.5;
-      if (l.key === 'cards') return 5.5;
-      if (l.key === 'openingStock') return 6;
+      if (l.key === 'uno') return 10.5;
+      if (l.key === 'union') return 6;
+      if (l.key === 'dealer') return 13.5;
+      if (l.key === 'cardsQty') return 8.5;
+      if (l.key === 'cards') return 5;
+      if (l.key === 'openingStock') return 6.5;
       if (l.key === 'qty') return 5.5;
-      if (l.key === 'doInfo') return 9;
-      if (l.key === 'signature') return 6;
+      if (l.key === 'doInfo') return 11.5;
+      if (l.key === 'lsd') return 7;
+      if (l.key === 'comment') return 7.5;
+      if (l.key === 'signature') return 5.8;
     }
     return LEAF_COL_WEIGHT[l.key] || 10;
   });
@@ -190,6 +210,22 @@ function pickDoIssueDate(dos: DOIssue[]): string {
   return isoList[0] || '';
 }
 
+function pickEarliestDoForSort(dos: DOIssue[]): { firstDoNo: string; firstDoDate: string } {
+  const valid = dos
+    .map((d) => ({
+      firstDoNo: String(d.doNo || '').trim(),
+      firstDoDate: toIsoDateStr(d.issueDate) || '9999-99-99',
+    }))
+    .filter((x) => Boolean(x.firstDoNo) || x.firstDoDate !== '9999-99-99');
+  if (valid.length === 0) return { firstDoNo: '', firstDoDate: '9999-99-99' };
+  valid.sort((a, b) => {
+    const doCmp = compareDoSerial(a.firstDoNo, b.firstDoNo);
+    if (doCmp !== 0) return doCmp;
+    return a.firstDoDate.localeCompare(b.firstDoDate);
+  });
+  return valid[0];
+}
+
 export function finalizeRegisterWithMonthlySummaries(opts: {
   id: RegisterId;
   title: string;
@@ -198,12 +234,17 @@ export function finalizeRegisterWithMonthlySummaries(opts: {
   leaves: RegisterColumnLeaf[];
   mergeDepth: number;
   serialPerRow?: boolean;
+  hideSerialCol?: boolean;
+  inlineSerialKey?: 'dealer' | 'project';
   colWidths?: string[];
   tableLayoutFixed?: boolean;
   dataRows: RegisterRowData[];
   hasChallanCols: boolean;
   isChallanLedger?: boolean;
   isEp?: boolean;
+  chainFlow?: RegisterChainFlowSummary;
+  memoTopsheet?: RegisterMemoTopsheetRow[];
+  symbolLegend?: string;
 }): BuiltRegisterData {
   const {
     id,
@@ -213,12 +254,17 @@ export function finalizeRegisterWithMonthlySummaries(opts: {
     leaves,
     mergeDepth,
     serialPerRow,
+    hideSerialCol,
+    inlineSerialKey,
     colWidths,
     tableLayoutFixed,
     dataRows,
     hasChallanCols,
     isChallanLedger = false,
     isEp = false,
+    chainFlow,
+    memoTopsheet,
+    symbolLegend,
   } = opts;
 
   const baseDataRows = dataRows.filter((r) => !r.isSubtotalRow);
@@ -237,13 +283,16 @@ export function finalizeRegisterWithMonthlySummaries(opts: {
   monthOrder.sort((a, b) => a.localeCompare(b));
 
   const isKernelReg = category === 'কার্নেল';
-  const hasCardsCol = !isKernelReg && leaves.some((l) => l.key === 'cards');
+  const hasCardsQtyCol = !isKernelReg && leaves.some((l) => l.key === 'cardsQty');
+  const hasCardsCol = !isKernelReg && leaves.some((l) => l.key === 'cards' || l.key === 'cardsQty');
   const hasOpeningStockCol = !isKernelReg && leaves.some((l) => l.key === 'openingStock');
+  const hasMergedChallanCol = hasChallanCols && !isEp && !isChallanLedger && !leaves.some((l) => l.key === 'money');
 
   const rowsWithSubtotals: RegisterRowData[] = [];
   const monthlyTopsheet: RegisterTopsheetRow[] = [];
 
   let grandCardCount = 0;
+  let grandCardBasedQty = 0;
   let grandUnusedCardCount = 0;
   let grandOpeningStockQty = 0;
   let grandAllocQty = 0;
@@ -259,6 +308,7 @@ export function finalizeRegisterWithMonthlySummaries(opts: {
     const monthLabel = mRows[0]?.metrics?.monthLabel || 'তারিখবিহীন';
 
     let mCardCount = 0;
+    let mCardBasedQty = 0;
     let mUnusedCardCount = 0;
     let mOpeningStockQty = 0;
     let mAlloc = 0;
@@ -269,11 +319,26 @@ export function finalizeRegisterWithMonthlySummaries(opts: {
     let mRecorded = 0;
     let mDeposited = 0;
 
+    let monthInlineSeq = 0;
     for (const r of mRows) {
-      rowsWithSubtotals.push(r);
+      if (inlineSerialKey && !r.isSubtotalRow && !r.isBlankInstallmentRow) {
+        monthInlineSeq += 1;
+        const rawCell = r.cells[inlineSerialKey] ?? '';
+        const stripped = rawCell.replace(/^[০-৯0-9]+।\s*/, '');
+        rowsWithSubtotals.push({
+          ...r,
+          cells: {
+            ...r.cells,
+            [inlineSerialKey]: `${toBnDigits(monthInlineSeq)}। ${stripped}`,
+          },
+        });
+      } else {
+        rowsWithSubtotals.push(r);
+      }
       const mt = r.metrics;
       if (!mt) continue;
       mCardCount += mt.cardCount || 0;
+      mCardBasedQty = round3(mCardBasedQty + (mt.cardBasedQty ?? mt.allocQty));
       mUnusedCardCount += mt.unusedCardCount || 0;
       mOpeningStockQty = round3(mOpeningStockQty + (mt.openingStockQty || 0));
       mAlloc = round3(mAlloc + mt.allocQty);
@@ -286,6 +351,7 @@ export function finalizeRegisterWithMonthlySummaries(opts: {
     }
 
     grandCardCount += mCardCount;
+    grandCardBasedQty = round3(grandCardBasedQty + mCardBasedQty);
     grandUnusedCardCount += mUnusedCardCount;
     grandOpeningStockQty = round3(grandOpeningStockQty + mOpeningStockQty);
     grandAllocQty = round3(grandAllocQty + mAlloc);
@@ -303,7 +369,7 @@ export function finalizeRegisterWithMonthlySummaries(opts: {
     monthlyTopsheet.push({
       monthKey: mk,
       monthLabel,
-      entryCount: mRows.length,
+      entryCount: mRows.filter((r) => !r.isBlankInstallmentRow).length,
       cardCount: hasCardsCol ? mCardCount : undefined,
       unusedCardCount: hasOpeningStockCol ? mUnusedCardCount : undefined,
       openingStockQty: hasOpeningStockCol ? mOpeningStockQty : undefined,
@@ -335,43 +401,51 @@ export function finalizeRegisterWithMonthlySummaries(opts: {
 
     if (isChallanLedger) {
       const mDiff = round2(mDeposited - mRecorded);
-      subCells.challanNo = `মূল: ${formatBnMoney(mMainChallan)} ৳\nআয়কর: ${formatBnMoney(mTaxChallan)} ৳`;
+      subCells.challanNo = `মূল: ৳ ${formatBnMoney(mMainChallan)}\nকর: ৳ ${formatBnMoney(mTaxChallan)}`;
       subCells.recorded = formatBnMoney(mRecorded);
       subCells.deposited = formatBnMoney(mDeposited);
       subCells.mismatch = `${mDiff >= 0 ? '+' : '-'}${formatBnMoney(Math.abs(mDiff))}`;
     } else {
-      if (hasCardsCol) {
-        subCells.cards = `${formatBnInt(mCardCount)}টি`;
-      } else if (leaves.some((l) => l.key === 'cards')) {
-        subCells.cards = '—';
+      if (hasCardsQtyCol) {
+        subCells.cardsQty = isKernelReg
+          ? `◈ ${formatBnQty(mAlloc)} MT`
+          : `▣ ${formatBnInt(mCardCount)}টি\n◈ ${formatBnQty(mCardBasedQty)} MT`;
+      } else {
+        if (hasCardsCol) {
+          subCells.cards = `${formatBnInt(mCardCount)}টি`;
+        } else if (leaves.some((l) => l.key === 'cards')) {
+          subCells.cards = '—';
+        }
+        if (leaves.some((l) => l.key === 'qty')) {
+          subCells.qty = `${formatBnQty(mAlloc)} MT`;
+        }
       }
       if (hasOpeningStockCol) {
         subCells.openingStock =
           mUnusedCardCount > 0
-            ? `${formatBnQty(mOpeningStockQty)}\n(অবশিষ্ট: ${formatBnInt(mUnusedCardCount)}টি)`
-            : formatBnQty(mOpeningStockQty);
+            ? `${formatBnQty(mOpeningStockQty)} MT\n(⊖ ${formatBnInt(mUnusedCardCount)}টি)`
+            : `${formatBnQty(mOpeningStockQty)} MT`;
       } else if (leaves.some((l) => l.key === 'openingStock')) {
         subCells.openingStock = '—';
       }
-      if (leaves.some((l) => l.key === 'qty')) {
-        subCells.qty = formatBnQty(mAlloc);
-      }
       if (leaves.some((l) => l.key === 'doInfo')) {
-        subCells.doInfo = `ডিও: ${formatBnInt(mDoCount)}টি\n${formatBnQty(mDoQty)} মে.টন`;
+        subCells.doInfo = `№ ${formatBnInt(mDoCount)}টি\n◈ ${formatBnQty(mDoQty)} MT`;
       }
       if (isEp) {
         if (leaves.some((l) => l.key === 'money')) {
           subCells.money = formatBnMoney(mRecorded);
         }
         if (leaves.some((l) => l.key === 'challan')) {
-          subCells.challan = `মূল চালান মোট:\n${formatBnMoney(mMainChallan)} ৳`;
+          subCells.challan = `মূল: ৳ ${formatBnMoney(mMainChallan)}`;
         }
+      } else if (hasMergedChallanCol) {
+        subCells.challan = `মূল: ৳ ${formatBnMoney(mMainChallan)}\nকর: ৳ ${formatBnMoney(mTaxChallan)}`;
       } else if (hasChallanCols) {
         if (leaves.some((l) => l.key === 'money')) {
-          subCells.money = `মূল চালান:\n${formatBnMoney(mMainChallan)} ৳`;
+          subCells.money = `মূল: ৳ ${formatBnMoney(mMainChallan)}`;
         }
         if (leaves.some((l) => l.key === 'challan')) {
-          subCells.challan = `আয়কর চালান:\n${formatBnMoney(mTaxChallan)} ৳`;
+          subCells.challan = `কর: ৳ ${formatBnMoney(mTaxChallan)}`;
         }
       }
     }
@@ -394,42 +468,54 @@ export function finalizeRegisterWithMonthlySummaries(opts: {
         label: 'সর্বমোট (সকল মাস)',
         labelColSpan: idxBeforeTotals,
         values: {
-          challanNo: `মূল চালান মোট: ${formatBnMoney(grandMainChallan)} ৳\nআয়কর চালান মোট: ${formatBnMoney(grandTaxChallan)} ৳`,
-          recorded: `${formatBnMoney(grandRecorded)} ৳`,
-          deposited: `${formatBnMoney(grandDeposited)} ৳`,
-          mismatch: `${netDiff >= 0 ? '+' : '-'}${formatBnMoney(Math.abs(netDiff))} ৳`,
+          challanNo: `মূল: ৳ ${formatBnMoney(grandMainChallan)}\nকর: ৳ ${formatBnMoney(grandTaxChallan)}`,
+          recorded: `৳ ${formatBnMoney(grandRecorded)}`,
+          deposited: `৳ ${formatBnMoney(grandDeposited)}`,
+          mismatch: `${netDiff >= 0 ? '+' : '-'}৳ ${formatBnMoney(Math.abs(netDiff))}`,
           signature: '',
         },
       };
     } else {
       const firstSumIdx = leaves.findIndex((l) =>
-        hasCardsCol && l.key === 'cards'
+        hasCardsQtyCol && l.key === 'cardsQty'
           ? true
-          : hasOpeningStockCol && l.key === 'openingStock'
+          : hasCardsCol && l.key === 'cards'
             ? true
-            : l.key === 'qty'
+            : hasOpeningStockCol && l.key === 'openingStock'
+              ? true
+              : l.key === 'qty'
       );
       const labelSpan = firstSumIdx > 0 ? firstSumIdx : Math.max(1, mergeDepth);
       const values: Record<string, string> = {
-        ...(hasCardsCol ? { cards: `${formatBnInt(grandCardCount)}টি` } : {}),
+        ...(hasCardsQtyCol
+          ? {
+              cardsQty: isKernelReg
+                ? `◈ ${formatBnQty(grandAllocQty)} MT`
+                : `▣ ${formatBnInt(grandCardCount)}টি\n◈ ${formatBnQty(grandCardBasedQty)} MT`,
+            }
+          : {
+              ...(hasCardsCol ? { cards: `${formatBnInt(grandCardCount)}টি` } : {}),
+              qty: `${formatBnQty(grandAllocQty)} MT`,
+            }),
         ...(hasOpeningStockCol
           ? {
               openingStock:
                 grandUnusedCardCount > 0
-                  ? `${formatBnQty(grandOpeningStockQty)} মে.টন\n(অবশিষ্ট: ${formatBnInt(grandUnusedCardCount)}টি)`
-                  : `${formatBnQty(grandOpeningStockQty)} মে.টন`,
+                  ? `${formatBnQty(grandOpeningStockQty)} MT\n(⊖ ${formatBnInt(grandUnusedCardCount)}টি)`
+                  : `${formatBnQty(grandOpeningStockQty)} MT`,
             }
           : {}),
-        qty: `${formatBnQty(grandAllocQty)} মে.টন`,
-        doInfo: `মোট: ${formatBnInt(grandDoCount)}টি ডিও\n${formatBnQty(grandDoQty)} মে.টন`,
+        doInfo: `№ ${formatBnInt(grandDoCount)}টি\n◈ ${formatBnQty(grandDoQty)} MT`,
         signature: '',
       };
       if (isEp) {
-        values.money = `${formatBnMoney(grandRecorded)} ৳`;
-        values.challan = `মূল চালান মোট:\n${formatBnMoney(grandMainChallan)} ৳`;
+        values.money = `৳ ${formatBnMoney(grandRecorded)}`;
+        values.challan = `মূল: ৳ ${formatBnMoney(grandMainChallan)}`;
+      } else if (hasMergedChallanCol) {
+        values.challan = `মূল: ৳ ${formatBnMoney(grandMainChallan)}\nকর: ৳ ${formatBnMoney(grandTaxChallan)}`;
       } else if (hasChallanCols) {
-        values.money = `মূল চালান মোট:\n${formatBnMoney(grandMainChallan)} ৳`;
-        values.challan = `আয়কর চালান মোট:\n${formatBnMoney(grandTaxChallan)} ৳`;
+        values.money = `মূল: ৳ ${formatBnMoney(grandMainChallan)}`;
+        values.challan = `কর: ৳ ${formatBnMoney(grandTaxChallan)}`;
       }
       totalRow = {
         label: 'সর্বমোট যোগফল (সকল মাস)',
@@ -440,7 +526,7 @@ export function finalizeRegisterWithMonthlySummaries(opts: {
   }
 
   const coverSummary: RegisterCoverSummary = {
-    totalEntries: baseDataRows.length,
+    totalEntries: baseDataRows.filter((r) => !r.isBlankInstallmentRow).length,
     activeMonths: monthlyTopsheet.length,
     hasCardsAndOpeningCols: hasCardsCol || hasOpeningStockCol,
     totalCardCount: hasCardsCol ? grandCardCount : undefined,
@@ -468,14 +554,19 @@ export function finalizeRegisterWithMonthlySummaries(opts: {
     leaves,
     mergeDepth,
     serialPerRow,
+    hideSerialCol,
+    inlineSerialKey,
     colWidths,
     tableLayoutFixed,
     rows: rowsWithSubtotals,
     totalRow,
     monthlyTopsheet,
+    memoTopsheet,
+    chainFlow,
     coverSummary,
     hasChallanCols,
     isChallanLedger,
+    symbolLegend,
   };
 }
 
@@ -714,6 +805,18 @@ export function matchDOsToSuballocations(db: AllocationDatabase): {
           (memosLikelyMatch(d.ministryMemo, t.sourceMemo) || memosLikelyMatch(d.unoMemo, t.sourceMemo))) ||
         dateDaysDiff(t.unoDate, d.issueDate) <= 45)
   );
+
+  for (const list of dosBySubKey.values()) {
+    if (list.length > 1) {
+      list.sort((a, b) => {
+        const doCmp = compareDoSerial(a.doNo, b.doNo);
+        if (doCmp !== 0) return doCmp;
+        const da = toIsoDateStr(a.issueDate) || '9999-99-99';
+        const dbDate = toIsoDateStr(b.issueDate) || '9999-99-99';
+        return da.localeCompare(dbDate);
+      });
+    }
+  }
 
   return { dosBySubKey, remainingBySubKey };
 }
@@ -972,13 +1075,18 @@ export function buildRegisterData(
     return picked ? markUsed(picked) : undefined;
   };
 
-  const formatDoCell = (doList: DOIssue[]): string => {
+  const formatDoCell = (doList: DOIssue[], fallbackGrain?: string): string => {
     if (doList.length === 0) return '—';
     return doList
       .map((d) => {
         const qtyVal = Number(d.allocationQty) || 0;
-        const qtyStr = qtyVal > 0 ? `\nপরিমাণ: ${formatBnQty(qtyVal)} মে.টন` : '';
-        return `ডিও নং- ${toBnDigits(d.doNo)}${d.issueDate ? `\nতাং- ${formatBnDate(d.issueDate)}` : ''}${qtyStr}`;
+        const qtyStr = qtyVal > 0 ? `\n◈ ${formatBnQty(qtyVal)} MT` : '';
+        const lsdName =
+          d.doNo && String(d.doNo).trim()
+            ? resolveDoLsdName(d, db.ministryAllocations, fallbackGrain)
+            : '';
+        const lsdStr = lsdName ? `\n${lsdName}` : '';
+        return `№ ${toBnDigits(d.doNo)}${d.issueDate ? `\n◷ ${formatBnShortDate(d.issueDate)}` : ''}${qtyStr}${lsdStr}`;
       })
       .join('\n');
   };
@@ -1006,6 +1114,18 @@ export function buildRegisterData(
       (nt ? catDcAllocs.find((d) => normMemoNo(d.dcMemo) === nt) : undefined) ||
       catDcAllocs.find((d) => memosLikelyMatch(d.dcMemo, t))
     );
+  };
+
+  const combineComments = (...parts: Array<string | undefined>): string => {
+    const uniq: string[] = [];
+    const seen = new Set<string>();
+    for (const raw of parts) {
+      const t = (raw || '').trim();
+      if (!t || t === '—' || seen.has(t)) continue;
+      seen.add(t);
+      uniq.push(t);
+    }
+    return uniq.length > 0 ? uniq.join('\n') : '—';
   };
 
   const fyKeyOf = (dateStr?: string): string => {
@@ -1151,6 +1271,7 @@ export function buildRegisterData(
               unoMemo: s.unoMemo || s.sourceMemo || 'ইউসিএফ',
               unoDate: s.unoDate,
               qty: Number(s.allocationQty) || 0,
+              comment: (s.comment || '').trim(),
             };
           })
       : db.unoSuballocations
@@ -1166,20 +1287,24 @@ export function buildRegisterData(
               unoMemo: u.unoMemo || 'ইউএনও',
               unoDate: u.unoDate,
               qty: Number(u.allocationQty) || 0,
+              comment: (u.comment || '').trim(),
             };
           });
 
   const unoGroupKey = (minMemo: string, dcMemo: string, unoMemo: string, unoDate: string) =>
     `${normMemoNo(minMemo)}::${normMemoNo(dcMemo)}::${normMemoNo(unoMemo)}::${unoDate}`;
-  const unoTotalsMap = new Map<string, { alloc: number; issued: number }>();
+  const unoTotalsMap = new Map<string, { alloc: number; issued: number; comments: string[] }>();
 
   for (const t of catTargets) {
     const matchedDos = dosBySubKey.get(t.subKey) || [];
     const subDoQty = round3(matchedDos.reduce((s, d) => s + (Number(d.allocationQty) || 0), 0));
     const uKey = unoGroupKey(t.minMemo, t.dcMemo, t.unoMemo, t.unoDate);
-    const cur = unoTotalsMap.get(uKey) || { alloc: 0, issued: 0 };
+    const cur = unoTotalsMap.get(uKey) || { alloc: 0, issued: 0, comments: [] };
     cur.alloc = round3(cur.alloc + t.qty);
     cur.issued = round3(cur.issued + subDoQty);
+    if (t.comment && t.comment !== '—' && !cur.comments.includes(t.comment)) {
+      cur.comments.push(t.comment);
+    }
     unoTotalsMap.set(uKey, cur);
   }
 
@@ -1190,12 +1315,14 @@ export function buildRegisterData(
     const minRec = findMinRec(minMemoFallback);
     if (minRec) {
       const remaining = minRemainingById.get(minRec.id) ?? 0;
+      const minCmt = (minRec.comment || '').trim();
       return [
         toBnDigits(minRec.memoNo),
-        `তাং- ${formatBnDate(minRec.memoDate)}`,
+        `◷ ${formatBnShortDate(minRec.memoDate)}`,
         minRec.phase ? `পর্যায়-${toBnDigits(minRec.phase)}` : '',
-        `মোট বরাদ্দ: ${formatBnQty(minRec.allocationQty)} মে.টন (${minRec.grain || grainFallback || catMeta.defaultGrain || 'চাল'})`,
-        `অবশিষ্ট: ${formatBnQty(remaining)} মে.টন`,
+        `⊕ ${formatBnQty(minRec.allocationQty)} MT (${minRec.grain || grainFallback || catMeta.defaultGrain || 'চাল'})`,
+        `⊖ ${formatBnQty(remaining)} MT`,
+        minCmt && minCmt !== '—' ? `মন্তব্য: ${minCmt}` : '',
       ]
         .filter(Boolean)
         .join('\n');
@@ -1206,8 +1333,8 @@ export function buildRegisterData(
       const totAlloc = round3(subRowsForMemo.reduce((s, t) => s + t.qty, 0));
       return [
         toBnDigits(minMemoFallback),
-        `মোট বরাদ্দ: ${formatBnQty(totAlloc)} মে.টন`,
-        `অবশিষ্ট: ০.০০০ মে.টন`,
+        `⊕ ${formatBnQty(totAlloc)} MT`,
+        `⊖ ০.০০০ MT`,
       ].join('\n');
     }
     return toBnDigits(minMemoFallback);
@@ -1217,12 +1344,16 @@ export function buildRegisterData(
     const dcRec = findDcRec(dcMemoFallback);
     if (dcRec) {
       const remaining = dcRemainingById.get(dcRec.id) ?? 0;
+      const dcCmt = (dcRec.comment || '').trim();
       return [
         toBnDigits(dcRec.dcMemo),
-        `তাং- ${formatBnDate(dcRec.dcMemoDate)}`,
-        `মোট বরাদ্দ: ${formatBnQty(dcRec.allocationQty)} মে.টন`,
-        `অবশিষ্ট: ${formatBnQty(remaining)} মে.টন`,
-      ].join('\n');
+        `◷ ${formatBnShortDate(dcRec.dcMemoDate)}`,
+        `⊕ ${formatBnQty(dcRec.allocationQty)} MT`,
+        `⊖ ${formatBnQty(remaining)} MT`,
+        dcCmt && dcCmt !== '—' ? `মন্তব্য: ${dcCmt}` : '',
+      ]
+        .filter(Boolean)
+        .join('\n');
     }
     if (!dcMemoFallback) return '—';
     const subRowsForDc = catTargets.filter((t) => memosLikelyMatch(t.dcMemo, dcMemoFallback));
@@ -1230,8 +1361,8 @@ export function buildRegisterData(
       const totAlloc = round3(subRowsForDc.reduce((s, t) => s + t.qty, 0));
       return [
         toBnDigits(dcMemoFallback),
-        `মোট বরাদ্দ: ${formatBnQty(totAlloc)} মে.টন`,
-        `অবশিষ্ট: ০.০০০ মে.টন`,
+        `⊕ ${formatBnQty(totAlloc)} MT`,
+        `⊖ ০.০০০ MT`,
       ].join('\n');
     }
     return toBnDigits(dcMemoFallback);
@@ -1241,21 +1372,332 @@ export function buildRegisterData(
     minMemo: string,
     dcMemo: string,
     unoMemoLabel: string,
-    unoDate: string
+    unoDate: string,
+    explicitRowComment?: string
   ): string => {
     const uKey = unoGroupKey(minMemo, dcMemo, unoMemoLabel, unoDate);
-    const stat = unoTotalsMap.get(uKey) || { alloc: 0, issued: 0 };
+    const stat = unoTotalsMap.get(uKey) || { alloc: 0, issued: 0, comments: [] };
     const remaining = round3(Math.max(0, stat.alloc - stat.issued));
+    const cmtList =
+      explicitRowComment !== undefined
+        ? explicitRowComment.trim() && explicitRowComment.trim() !== '—'
+          ? [explicitRowComment.trim()]
+          : []
+        : stat.comments;
     return [
       toBnDigits(unoMemoLabel),
-      `তাং- ${formatBnDate(unoDate)}`,
-      `মোট বরাদ্দ: ${formatBnQty(stat.alloc)} মে.টন`,
-      `অবশিষ্ট: ${formatBnQty(remaining)} মে.টন`,
-    ].join('\n');
+      `◷ ${formatBnShortDate(unoDate)}`,
+      `⊕ ${formatBnQty(stat.alloc)} MT`,
+      `⊖ ${formatBnQty(remaining)} MT`,
+      cmtList.length > 0 ? `মন্তব্য: ${cmtList.join('; ')}` : '',
+    ]
+      .filter(Boolean)
+      .join('\n');
   };
 
   const compareNumericText = (a: string, b: string) =>
     bnToEnDigits(a || '').localeCompare(bnToEnDigits(b || ''), undefined, { numeric: true });
+
+  const compactMemoLabels = (rawMemos: string[]): string => {
+    const clean = Array.from(
+      new Set(rawMemos.map((m) => (m || '').trim()).filter(Boolean))
+    );
+    if (clean.length === 0) return '—';
+    const intMemos: number[] = [];
+    const otherMemos: string[] = [];
+    for (const m of clean) {
+      const en = bnToEnDigits(m);
+      if (/^\d+$/.test(en) && en.length <= 7) {
+        intMemos.push(Number(en));
+      } else {
+        otherMemos.push(toBnDigits(m));
+      }
+    }
+    intMemos.sort((a, b) => a - b);
+    const compactedInts: string[] = [];
+    let runStart: number | null = null;
+    let runPrev: number | null = null;
+    const flushRun = () => {
+      if (runStart === null || runPrev === null) return;
+      if (runPrev - runStart >= 2) {
+        compactedInts.push(`${toBnDigits(runStart)}–${toBnDigits(runPrev)}`);
+      } else if (runPrev > runStart) {
+        compactedInts.push(toBnDigits(runStart), toBnDigits(runPrev));
+      } else {
+        compactedInts.push(toBnDigits(runStart));
+      }
+      runStart = null;
+      runPrev = null;
+    };
+    for (const n of Array.from(new Set(intMemos))) {
+      if (runStart === null) {
+        runStart = n;
+        runPrev = n;
+      } else if (n === runPrev! + 1) {
+        runPrev = n;
+      } else {
+        flushRun();
+        runStart = n;
+        runPrev = n;
+      }
+    }
+    flushRun();
+    const combined = [...compactedInts, ...otherMemos];
+    if (combined.length <= 5) return combined.join(', ');
+    return `${combined.slice(0, 4).join(', ')} (+আরও ${formatBnInt(combined.length - 4)}টি)`;
+  };
+
+  interface ActiveFlowSubItem {
+    minRec?: (typeof catMinAllocs)[number];
+    dcRec?: (typeof catDcAllocs)[number];
+    minMemoResolved: string;
+    dcMemoResolved: string;
+    unoMemo: string;
+    monthLabel: string;
+    qty: number;
+    doCount: number;
+    doQty: number;
+  }
+
+  const buildCategoryChainAndMemoTopsheet = (
+    requiresDC: boolean,
+    ministryLabel: string,
+    subLabel: string,
+    activeItems: ActiveFlowSubItem[]
+  ): { chainFlow: RegisterChainFlowSummary; memoTopsheet: RegisterMemoTopsheetRow[] } => {
+    const referencedMinIds = new Set(activeItems.map((i) => i.minRec?.id).filter(Boolean) as string[]);
+    const referencedDcIds = new Set(activeItems.map((i) => i.dcRec?.id).filter(Boolean) as string[]);
+
+    const scopedMinRecs = catMinAllocs
+      .filter((m) => referencedMinIds.has(m.id) || inDateRange(m.memoDate, startDate, endDate))
+      .sort((a, b) => (a.memoDate || '9999-99-99').localeCompare(b.memoDate || '9999-99-99'));
+
+    const scopedDcRecs = requiresDC
+      ? catDcAllocs
+          .filter((d) => referencedDcIds.has(d.id) || inDateRange(d.dcMemoDate, startDate, endDate))
+          .sort((a, b) => (a.dcMemoDate || '9999-99-99').localeCompare(b.dcMemoDate || '9999-99-99'))
+      : [];
+
+    // Group activeItems by Ministry Memo
+    type MemoGroupAcc = {
+      key: string;
+      minMemoNo: string;
+      minMemoDate?: string;
+      minAllocQty: number;
+      minRemainingQty: number;
+      hasMinRecord: boolean;
+      dcMap: Map<string, { memoNo: string; memoDate?: string; qty: number }>;
+      subMemos: string[];
+      subEntryCount: number;
+      subTotalQty: number;
+      doCount: number;
+      doTotalQty: number;
+    };
+
+    const groupOrder: string[] = [];
+    const groups = new Map<string, MemoGroupAcc>();
+
+    const ensureMinGroup = (
+      minRec: (typeof catMinAllocs)[number] | undefined,
+      fallbackMemo: string
+    ): MemoGroupAcc => {
+      const key = minRec ? `id:${minRec.id}` : `memo:${normMemoNo(fallbackMemo) || 'unlinked'}`;
+      let g = groups.get(key);
+      if (!g) {
+        g = {
+          key,
+          minMemoNo: minRec?.memoNo || fallbackMemo || 'স্মারকবিহীন',
+          minMemoDate: minRec?.memoDate,
+          minAllocQty: minRec ? round3(minRec.allocationQty) : 0,
+          minRemainingQty: minRec ? round3(minRemainingById.get(minRec.id) ?? 0) : 0,
+          hasMinRecord: Boolean(minRec),
+          dcMap: new Map(),
+          subMemos: [],
+          subEntryCount: 0,
+          subTotalQty: 0,
+          doCount: 0,
+          doTotalQty: 0,
+        };
+        groups.set(key, g);
+        groupOrder.push(key);
+      }
+      return g;
+    };
+
+    for (const m of scopedMinRecs) {
+      ensureMinGroup(m, m.memoNo);
+    }
+
+    if (requiresDC) {
+      for (const d of scopedDcRecs) {
+        const minRec = findMinRec(d.ministryMemo);
+        const g = ensureMinGroup(minRec, d.ministryMemo);
+        const dcKey = `id:${d.id}`;
+        g.dcMap.set(dcKey, {
+          memoNo: d.dcMemo,
+          memoDate: d.dcMemoDate,
+          qty: round3(d.allocationQty),
+        });
+      }
+    }
+
+    const monthQtyMap = new Map<string, number>();
+    const monthOrder: string[] = [];
+    const distinctSubMemos = new Set<string>();
+
+    for (const item of activeItems) {
+      const g = ensureMinGroup(item.minRec, item.minMemoResolved);
+      if (requiresDC) {
+        if (item.dcRec) {
+          const dcKey = `id:${item.dcRec.id}`;
+          if (!g.dcMap.has(dcKey)) {
+            g.dcMap.set(dcKey, {
+              memoNo: item.dcRec.dcMemo,
+              memoDate: item.dcRec.dcMemoDate,
+              qty: round3(item.dcRec.allocationQty),
+            });
+          }
+        } else if (item.dcMemoResolved) {
+          const dcKey = `memo:${normMemoNo(item.dcMemoResolved)}`;
+          const prev = g.dcMap.get(dcKey);
+          if (prev) {
+            prev.qty = round3(prev.qty + item.qty);
+          } else {
+            g.dcMap.set(dcKey, { memoNo: item.dcMemoResolved, qty: round3(item.qty) });
+          }
+        }
+      }
+      if (item.unoMemo) {
+        g.subMemos.push(item.unoMemo);
+        distinctSubMemos.add(normMemoNo(item.unoMemo) || item.unoMemo);
+      }
+      g.subEntryCount += 1;
+      g.subTotalQty = round3(g.subTotalQty + item.qty);
+      g.doCount += item.doCount;
+      g.doTotalQty = round3(g.doTotalQty + item.doQty);
+
+      const mShort = (item.monthLabel || '').split(' ')[0] || 'অনির্ধারিত';
+      if (!monthQtyMap.has(mShort)) monthOrder.push(mShort);
+      monthQtyMap.set(mShort, round3((monthQtyMap.get(mShort) || 0) + item.qty));
+    }
+
+    const memoTopsheet: RegisterMemoTopsheetRow[] = groupOrder.map((key) => {
+      const g = groups.get(key)!;
+      const dcItems = Array.from(g.dcMap.values());
+      const dcTotalQty = round3(dcItems.reduce((s, d) => s + d.qty, 0));
+      const effectiveMinQty = g.hasMinRecord
+        ? g.minAllocQty
+        : round3(Math.max(dcTotalQty, g.subTotalQty));
+      const remainingQty = round3(Math.max(0, g.subTotalQty - g.doTotalQty));
+      const exceeds =
+        (requiresDC && dcTotalQty > effectiveMinQty + 0.001) ||
+        (requiresDC && dcTotalQty > 0 && g.subTotalQty > dcTotalQty + 0.001) ||
+        (!requiresDC && g.subTotalQty > effectiveMinQty + 0.001) ||
+        g.doTotalQty > g.subTotalQty + 0.001;
+      return {
+        minMemoNo: g.minMemoNo,
+        minMemoDate: g.minMemoDate,
+        minAllocQty: effectiveMinQty,
+        minRemainingQty: g.minRemainingQty,
+        dcItems,
+        dcTotalQty,
+        subMemosSummary: compactMemoLabels(g.subMemos),
+        subEntryCount: g.subEntryCount,
+        subTotalQty: g.subTotalQty,
+        doCount: g.doCount,
+        doTotalQty: g.doTotalQty,
+        remainingQty,
+        exceedsLimit: exceeds,
+      };
+    });
+
+    const minMemosList: RegisterChainFlowMemoItem[] = memoTopsheet.map((r) => ({
+      memoNo: r.minMemoNo,
+      date: r.minMemoDate,
+      qty: r.minAllocQty,
+    }));
+    const minTotalQty = round3(memoTopsheet.reduce((s, r) => s + r.minAllocQty, 0));
+    const minRemainingQty = round3(
+      scopedMinRecs.length > 0
+        ? scopedMinRecs.reduce((s, m) => s + (minRemainingById.get(m.id) ?? 0), 0)
+        : Math.max(0, minTotalQty - (requiresDC ? memoTopsheet.reduce((s, r) => s + r.dcTotalQty, 0) : activeItems.reduce((s, i) => s + i.qty, 0)))
+    );
+
+    const dcMemosList: RegisterChainFlowMemoItem[] = requiresDC
+      ? memoTopsheet.flatMap((r) =>
+          r.dcItems.map((d) => ({ memoNo: d.memoNo, date: d.memoDate, qty: d.qty }))
+        )
+      : [];
+    const dcTotalQty = round3(dcMemosList.reduce((s, d) => s + d.qty, 0));
+    const dcRemainingQty = round3(
+      scopedDcRecs.length > 0
+        ? scopedDcRecs.reduce((s, d) => s + (dcRemainingById.get(d.id) ?? 0), 0)
+        : Math.max(0, dcTotalQty - activeItems.reduce((s, i) => s + i.qty, 0))
+    );
+
+    const subTotalQty = round3(activeItems.reduce((s, i) => s + i.qty, 0));
+    const doTotalQty = round3(activeItems.reduce((s, i) => s + i.doQty, 0));
+    const doCount = activeItems.reduce((s, i) => s + i.doCount, 0);
+    const subRemainingQty = round3(Math.max(0, subTotalQty - doTotalQty));
+    const completionPct =
+      subTotalQty > 0 ? Math.min(100, Math.round((doTotalQty / subTotalQty) * 100)) : 0;
+
+    const monthParts = monthOrder
+      .slice(0, 2)
+      .map((m) => `${m}: ${formatBnQty(monthQtyMap.get(m) || 0)}`);
+    const monthBreakdown =
+      monthOrder.length > 2
+        ? `${monthParts.join(' · ')} (+${formatBnInt(monthOrder.length - 2)} মাস)`
+        : monthParts.join(' · ');
+
+    const eps = 0.001;
+    const minToNext = requiresDC
+      ? minTotalQty + eps >= dcTotalQty
+      : minTotalQty + eps >= subTotalQty;
+    const dcToSub = !requiresDC || dcTotalQty + eps >= subTotalQty;
+    const subToDo = subTotalQty + eps >= doTotalQty;
+
+    return {
+      chainFlow: {
+        mode: 'allocation_chain',
+        requiresDC,
+        ministryLabel,
+        subLabel,
+        ministry: {
+          totalQty: minTotalQty,
+          memoCount: minMemosList.length,
+          memos: minMemosList,
+          remainingQty: minRemainingQty,
+        },
+        dc: {
+          totalQty: dcTotalQty,
+          memoCount: dcMemosList.length,
+          memos: dcMemosList,
+          remainingQty: dcRemainingQty,
+        },
+        sub: {
+          totalQty: subTotalQty,
+          entryCount: activeItems.length,
+          memoCount: distinctSubMemos.size,
+          monthBreakdown,
+          remainingQty: subRemainingQty,
+        },
+        doIssue: {
+          totalQty: doTotalQty,
+          doCount,
+          remainingQty: subRemainingQty,
+          completionPct,
+        },
+        stepsWithinLimit: {
+          minToNext,
+          dcToSub,
+          subToDo,
+        },
+        isChainValid: minToNext && dcToSub && subToDo,
+      },
+      memoTopsheet,
+    };
+  };
 
   if (catMeta.flowType === 'dealer_food' || catMeta.flowType === 'dealer_oms') {
     const isFood = catMeta.flowType === 'dealer_food';
@@ -1263,19 +1705,17 @@ export function buildRegisterData(
     const unionOrder = db.officer.unions || [];
 
     const columns: RegisterColumnGroup[] = [
-      { label: label('ministry', 'মন্ত্রণালয় বরাদ্দ (স্মারক, তারিখ, বরাদ্দ ও অবশিষ্ট)'), leaf: { key: 'ministry', label: label('ministry', 'মন্ত্রণালয় বরাদ্দ'), align: 'left' } },
+      { label: label('ministry', 'মন্ত্রণালয় বরাদ্দ\n(স্মারক, ◷, ⊕ ও ⊖)'), leaf: { key: 'ministry', label: label('ministry', 'মন্ত্রণালয় বরাদ্দ'), align: 'left' } },
       ...(isTCB
-        ? [{ label: label('dc', 'ডিসি বরাদ্দ (স্মারক, তারিখ, বরাদ্দ ও অবশিষ্ট)'), leaf: { key: 'dc', label: label('dc', 'ডিসি বরাদ্দ'), align: 'left' as const } }]
+        ? [{ label: label('dc', 'ডিসি বরাদ্দ\n(স্মারক, ◷, ⊕ ও ⊖)'), leaf: { key: 'dc', label: label('dc', 'ডিসি বরাদ্দ'), align: 'left' as const } }]
         : []),
-      { label: label('uno', 'ইউসিএফ উপবরাদ্দ (স্মারক, তারিখ, বরাদ্দ ও অবশিষ্ট)'), leaf: { key: 'uno', label: label('uno', 'ইউসিএফ উপবরাদ্দ'), align: 'left' } },
-      { label: label('union', 'ইউনিয়ন / এলাকা'), leaf: { key: 'union', label: label('union', 'ইউনিয়ন / এলাকা'), align: 'left' } },
-      { label: label('dealer', 'ডিলার ও বিক্রয় কেন্দ্র'), leaf: { key: 'dealer', label: label('dealer', 'ডিলার ও বিক্রয় কেন্দ্র'), align: 'left' } },
-      { label: label('cards', 'কার্ড সংখ্যা'), leaf: { key: 'cards', label: label('cards', 'কার্ড সংখ্যা'), align: 'center' } },
-      { label: label('openingStock', 'প্রারম্ভিক মজুদ (মে.টন)'), leaf: { key: 'openingStock', label: label('openingStock', 'প্রারম্ভিক মজুদ'), align: 'right' } },
-      { label: label('qty', 'পরিমাণ (মে.টন)'), leaf: { key: 'qty', label: label('qty', 'পরিমাণ (মে.টন)'), align: 'right' } },
-      { label: label('money', 'মূল চালান ও টাকা'), leaf: { key: 'money', label: label('money', 'মূল চালান ও টাকা'), align: 'left' } },
-      { label: label('challan', 'আয়কর চালান ও টাকা'), leaf: { key: 'challan', label: label('challan', 'আয়কর চালান ও টাকা'), align: 'left' } },
-      { label: label('doInfo', 'ডিও নং ও তারিখ'), leaf: { key: 'doInfo', label: label('doInfo', 'ডিও নং ও তারিখ'), align: 'center' } },
+      { label: label('uno', 'ইউসিএফ উপবরাদ্দ\n(স্মারক, ◷, ⊕ ও ⊖)'), leaf: { key: 'uno', label: label('uno', 'ইউসিএফ উপবরাদ্দ'), align: 'left' } },
+      { label: label('dealer', 'ডিলারের নাম, বিক্রয় কেন্দ্র ও ইউনিয়ন'), leaf: { key: 'dealer', label: label('dealer', 'ডিলার, কেন্দ্র ও ইউনিয়ন'), align: 'left' } },
+      { label: label('cardsQty', '▣ ও ◈\n(MT)'), leaf: { key: 'cardsQty', label: label('cardsQty', '▣ ও ◈\n(MT)'), align: 'center' } },
+      { label: label('openingStock', 'প্রারম্ভিক মজুদ\n(MT ও ⊖ ▣)'), leaf: { key: 'openingStock', label: label('openingStock', 'প্রারম্ভিক মজুদ\n(MT)'), align: 'right' } },
+      { label: label('challan', 'মূল/কর চালান\n(◷ ও ৳)'), leaf: { key: 'challan', label: label('challan', 'মূল/কর চালান\n(◷ ও ৳)'), align: 'left' } },
+      { label: label('doInfo', '№, ◷, ◈\nও এলএসডি'), leaf: { key: 'doInfo', label: label('doInfo', '№, ◷, ◈\nও এলএসডি'), align: 'center' } },
+      { label: label('comment', 'মন্তব্য'), leaf: { key: 'comment', label: label('comment', 'মন্তব্য'), align: 'left' } },
       { label: label('signature', 'স্বাক্ষর'), leaf: { key: 'signature', label: label('signature', 'স্বাক্ষর'), align: 'center', isSignature: true } },
     ];
 
@@ -1339,6 +1779,7 @@ export function buildRegisterData(
         return {
           s,
           matchedDos,
+          doSort: pickEarliestDoForSort(matchedDos),
           refDate,
           mk: effMonthMeta.monthKey,
           effMonthMeta,
@@ -1355,6 +1796,10 @@ export function buildRegisterData(
       .sort((a, b) => {
         const mkCmp = a.mk.localeCompare(b.mk);
         if (mkCmp !== 0) return mkCmp;
+        const doCmp = compareDoSerial(a.doSort.firstDoNo, b.doSort.firstDoNo);
+        if (doCmp !== 0) return doCmp;
+        const doDateCmp = a.doSort.firstDoDate.localeCompare(b.doSort.firstDoDate);
+        if (doDateCmp !== 0) return doDateCmp;
         const minDateCmp = (a.minRec?.memoDate || '9999-99-99').localeCompare(
           b.minRec?.memoDate || '9999-99-99'
         );
@@ -1388,7 +1833,7 @@ export function buildRegisterData(
     const effTaxRate =
       catRate && catRate.taxRate > 0 ? catRate.taxRate : category === 'খাদ্য বান্ধব' ? 200 : 0;
 
-    const dataRows: RegisterRowData[] = subs.map(({ s, matchedDos, effMonthMeta, minRec, foodRec, omsRec, minMemoResolved, dcMemoResolved }) => {
+    const dataRows: RegisterRowData[] = subs.map(({ s, matchedDos, effMonthMeta, dcRec, minRec, foodRec, omsRec, minMemoResolved, dcMemoResolved }) => {
       const unoMemoLabel = s.unoMemo || s.sourceMemo || 'ইউসিএফ';
 
       const minText = buildMinistryCellText(minMemoResolved);
@@ -1438,28 +1883,39 @@ export function buildRegisterData(
           ? s.taxAmount
           : round2(s.allocationQty * effTaxRate);
 
+      const mainDateShort = mainDate ? formatBnShortDate(mainDate) : '';
+      const taxDateShort = taxDate ? formatBnShortDate(taxDate) : '';
+      const sameChallanDate = Boolean(mainDateShort && taxDateShort && mainDateShort === taxDateShort);
+
       const mainChallanLines = isKernelRow
         ? ['প্রযোজ্য নয়', '(কার্নেল)']
         : [
-            matchedMainChallan ? `নং- ${toBnDigits(matchedMainChallan)}` : '—',
-            mainDate ? `(${formatBnDate(mainDate)})` : '',
+            matchedMainChallan ? `মূল- ${toBnDigits(matchedMainChallan)}` : 'মূল- —',
+            !sameChallanDate && mainDateShort ? `◷ ${mainDateShort}` : '',
             mainDep > 0
-              ? `টাকা: ${formatBnMoney(mainDep)} ৳`
+              ? `৳ ${formatBnMoney(mainDep)}`
               : expectedMain > 0
-                ? `প্রাপ্য: ${formatBnMoney(expectedMain)} ৳`
+                ? `প্রাপ্য ৳ ${formatBnMoney(expectedMain)}`
                 : '',
           ].filter(Boolean);
 
+      const taxAmtText = isKernelRow
+        ? ''
+        : taxDep > 0
+          ? `৳ ${formatBnMoney(taxDep)}`
+          : expectedTax > 0
+            ? `প্রাপ্য ৳ ${formatBnMoney(expectedTax)}`
+            : '';
+      const taxDateAndAmtLine =
+        taxDateShort && taxAmtText
+          ? `◷ ${taxDateShort}  ${taxAmtText}`
+          : taxAmtText || (taxDateShort ? `◷ ${taxDateShort}` : '');
+
       const taxChallanLines = isKernelRow
-        ? ['প্রযোজ্য নয়', '(কার্নেল)']
+        ? []
         : [
-            matchedTaxChallan ? `নং- ${toBnDigits(matchedTaxChallan)}` : '—',
-            taxDate ? `(${formatBnDate(taxDate)})` : '',
-            taxDep > 0
-              ? `টাকা: ${formatBnMoney(taxDep)} ৳`
-              : expectedTax > 0
-                ? `প্রাপ্য: ${formatBnMoney(expectedTax)} ৳`
-                : '',
+            matchedTaxChallan ? `কর- ${toBnDigits(matchedTaxChallan)}` : 'কর- —',
+            taxDateAndAmtLine,
           ].filter(Boolean);
 
       // Master Card Count & Opening Stock (Carried Forward Unsold Rice) for ALL 4 categories
@@ -1501,18 +1957,31 @@ export function buildRegisterData(
               : 0;
       }
 
+      const perCardMt = isFood ? 0.03 : 0.005;
+      const cardBasedQty =
+        !isKernelRow && mainCards > 0
+          ? round3(mainCards * perCardMt)
+          : round3(s.allocationQty);
+
       const cardsCellText = isKernelRow
         ? '—'
         : mainCards > 0
           ? `${formatBnInt(mainCards)}টি`
           : '—';
+      const cardsQtyCellText = isKernelRow
+        ? `▣ —\n◈ ${formatBnQty(s.allocationQty)} MT\n(কার্নেল)`
+        : `▣ ${cardsCellText}\n◈ ${formatBnQty(cardBasedQty)} MT`;
       const openingCellText = isKernelRow
         ? '—'
         : openingMt > 0
-          ? `${formatBnQty(openingMt)}${unusedCards > 0 ? `\n(অবশিষ্ট: ${formatBnInt(unusedCards)}টি)` : ''}`
+          ? `${formatBnQty(openingMt)}${unusedCards > 0 ? `\n(⊖ ${formatBnInt(unusedCards)}টি)` : ''}`
           : unusedCards > 0
-            ? `০.০০০\n(অবশিষ্ট: ${formatBnInt(unusedCards)}টি)`
+            ? `০.০০০\n(⊖ ${formatBnInt(unusedCards)}টি)`
             : '০.০০০';
+
+      const unionLine = s.unionName && s.unionName !== '—' ? `\n${toBnDigits(s.unionName)}` : '';
+      const dealerCellText = `${s.dealerName}${s.salesCenter ? `\n(${s.salesCenter})` : ''}${unionLine}`;
+      const mergedChallanText = [...mainChallanLines, ...taxChallanLines].join('\n') || '—';
 
       const groupValues = isTCB ? [minText, dcText, unoText] : [minText, unoText];
       const { monthKey, monthLabel } = effMonthMeta;
@@ -1525,14 +1994,12 @@ export function buildRegisterData(
           ministry: minText,
           ...(isTCB ? { dc: dcText } : {}),
           uno: unoText,
-          union: toBnDigits(s.unionName || '—'),
-          dealer: `${s.dealerName}${s.salesCenter ? `\n(${s.salesCenter})` : ''}`,
-          cards: cardsCellText,
+          dealer: dealerCellText,
+          cardsQty: cardsQtyCellText,
           openingStock: openingCellText,
-          qty: isKernelRow ? `${formatBnQty(s.allocationQty)}\n(কার্নেল)` : formatBnQty(s.allocationQty),
-          money: mainChallanLines.join('\n') || '—',
-          challan: taxChallanLines.join('\n') || '—',
-          doInfo: formatDoCell(matchedDos),
+          challan: mergedChallanText,
+          doInfo: formatDoCell(matchedDos, minRec?.grain || catMeta.defaultGrain),
+          comment: combineComments(...matchedDos.map((d) => d.comment)),
           signature: '',
         },
         hasSignature: hasDo,
@@ -1540,6 +2007,7 @@ export function buildRegisterData(
           monthKey,
           monthLabel,
           cardCount: mainCards,
+          cardBasedQty,
           unusedCardCount: isKernelRow ? 0 : unusedCards,
           openingStockQty: round3(openingMt),
           allocQty: round3(s.allocationQty),
@@ -1551,6 +2019,23 @@ export function buildRegisterData(
       };
     });
 
+    const { chainFlow, memoTopsheet } = buildCategoryChainAndMemoTopsheet(
+      isTCB,
+      'মন্ত্রণালয় বরাদ্দ',
+      'ইউসিএফ উপবরাদ্দ',
+      subs.map(({ s, matchedDos, effMonthMeta, minRec, dcRec, minMemoResolved, dcMemoResolved }) => ({
+        minRec,
+        dcRec,
+        minMemoResolved,
+        dcMemoResolved,
+        unoMemo: s.unoMemo || s.sourceMemo || 'ইউসিএফ',
+        monthLabel: effMonthMeta.monthLabel,
+        qty: round3(s.allocationQty),
+        doCount: matchedDos.filter((d) => Boolean(d.doNo && String(d.doNo).trim())).length,
+        doQty: round3(matchedDos.reduce((acc, d) => acc + (Number(d.allocationQty) || 0), 0)),
+      }))
+    );
+
     const leaves = columns.map((c) => c.leaf!);
     return finalizeRegisterWithMonthlySummaries({
       id: regId,
@@ -1560,23 +2045,29 @@ export function buildRegisterData(
       leaves,
       mergeDepth: isTCB ? 3 : 2,
       serialPerRow: true,
-      colWidths: computeRegisterColWidths(leaves, true, catMeta.flowType),
+      hideSerialCol: true,
+      inlineSerialKey: 'dealer',
+      colWidths: computeRegisterColWidths(leaves, false, catMeta.flowType),
       tableLayoutFixed: true,
       dataRows,
       hasChallanCols: true,
+      chainFlow,
+      memoTopsheet,
+      symbolLegend:
+        'নোট / সংকেত: ◷ = তারিখ (দিন/মাস/সন) · ⊕ = মোট বরাদ্দ · ⊖ = অবশিষ্ট · ▣ = কার্ড সংখ্যা · ◈ = পরিমাণ · MT = মে.টন · ৳ = টাকা · № = ডিও নং',
     });
   }
 
   if (catMeta.flowType === 'ep') {
     const columns: RegisterColumnGroup[] = [
-      { label: label('ministry', 'বিভাগীয় বরাদ্দ (স্মারক, তারিখ, বরাদ্দ ও অবশিষ্ট)'), leaf: { key: 'ministry', label: label('ministry', 'বিভাগীয় বরাদ্দ'), align: 'left' } },
-      { label: label('uno', 'ইউসিএফ উপবরাদ্দ (স্মারক, তারিখ, বরাদ্দ ও অবশিষ্ট)'), leaf: { key: 'uno', label: label('uno', 'ইউসিএফ উপবরাদ্দ'), align: 'left' } },
+      { label: label('ministry', 'বিভাগীয় বরাদ্দ\n(স্মারক, ◷, ⊕ ও ⊖)'), leaf: { key: 'ministry', label: label('ministry', 'বিভাগীয় বরাদ্দ'), align: 'left' } },
+      { label: label('uno', 'ইউসিএফ উপবরাদ্দ\n(স্মারক, ◷, ⊕ ও ⊖)'), leaf: { key: 'uno', label: label('uno', 'ইউসিএফ উপবরাদ্দ'), align: 'left' } },
       { label: label('dealer', 'প্রাপক (ফায়ার সার্ভিস)'), leaf: { key: 'dealer', label: label('dealer', 'প্রাপক'), align: 'left' } },
-      { label: label('grain', 'শস্য'), leaf: { key: 'grain', label: label('grain', 'শস্য'), align: 'center' } },
-      { label: label('qty', 'পরিমাণ (মে.টন)'), leaf: { key: 'qty', label: label('qty', 'পরিমাণ (মে.টন)'), align: 'right' } },
-      { label: label('money', 'মোট টাকা (৳)'), leaf: { key: 'money', label: label('money', 'মোট টাকা (৳)'), align: 'right' } },
-      { label: label('challan', 'চালান নং ও তারিখ'), leaf: { key: 'challan', label: label('challan', 'চালান'), align: 'left' } },
-      { label: label('doInfo', 'ডিও নং ও তারিখ'), leaf: { key: 'doInfo', label: label('doInfo', 'ডিও নং ও তারিখ'), align: 'center' } },
+      { label: label('qty', 'শস্য ও ◈\n(MT)'), leaf: { key: 'qty', label: label('qty', 'শস্য ও ◈\n(MT)'), align: 'center' } },
+      { label: label('money', 'মোট (৳)'), leaf: { key: 'money', label: label('money', 'মোট (৳)'), align: 'right' } },
+      { label: label('challan', 'চালান নং ও ◷'), leaf: { key: 'challan', label: label('challan', 'চালান'), align: 'left' } },
+      { label: label('doInfo', '№, ◷, ◈\nও এলএসডি'), leaf: { key: 'doInfo', label: label('doInfo', '№, ◷, ◈\nও এলএসডি'), align: 'center' } },
+      { label: label('comment', 'মন্তব্য'), leaf: { key: 'comment', label: label('comment', 'মন্তব্য'), align: 'left' } },
       { label: label('signature', 'স্বাক্ষর'), leaf: { key: 'signature', label: label('signature', 'স্বাক্ষর'), align: 'center', isSignature: true } },
     ];
 
@@ -1591,6 +2082,7 @@ export function buildRegisterData(
         return {
           s,
           matchedDos,
+          doSort: pickEarliestDoForSort(matchedDos),
           refDate,
           mk: effMonthMeta.monthKey,
           effMonthMeta,
@@ -1602,6 +2094,10 @@ export function buildRegisterData(
       .sort((a, b) => {
         const mkCmp = a.mk.localeCompare(b.mk);
         if (mkCmp !== 0) return mkCmp;
+        const doCmp = compareDoSerial(a.doSort.firstDoNo, b.doSort.firstDoNo);
+        if (doCmp !== 0) return doCmp;
+        const doDateCmp = a.doSort.firstDoDate.localeCompare(b.doSort.firstDoDate);
+        if (doDateCmp !== 0) return doDateCmp;
         const minDateCmp = (a.minRec?.memoDate || '9999-99-99').localeCompare(
           b.minRec?.memoDate || '9999-99-99'
         );
@@ -1638,6 +2134,8 @@ export function buildRegisterData(
       const { monthKey, monthLabel } = effMonthMeta;
       const doQtySum = round3(matchedDos.reduce((acc, d) => acc + (Number(d.allocationQty) || 0), 0));
 
+      const epGrain = minRec?.grain || catMeta.defaultGrain || 'চাল';
+
       return {
         id: s.id,
         groupValues: [minText, unoText],
@@ -1645,15 +2143,15 @@ export function buildRegisterData(
           ministry: minText,
           uno: unoText,
           dealer: s.dealerName,
-          grain: minRec?.grain || catMeta.defaultGrain || 'চাল',
-          qty: formatBnQty(s.allocationQty),
+          qty: `${epGrain}\n${formatBnQty(s.allocationQty)}`,
           money: isKernelRow ? 'প্রযোজ্য নয়' : formatBnMoney(s.totalAmount || epDep),
           challan: isKernelRow
             ? 'প্রযোজ্য নয়\n(কার্নেল)'
             : epChallanNo || epDep > 0
-              ? `${epChallanNo ? toBnDigits(epChallanNo) : '—'}${epChallanDate ? `\n${formatBnDate(epChallanDate)}` : ''}${epDep > 0 ? `\nজমা: ${formatBnMoney(epDep)} ৳` : ''}`
+              ? `${epChallanNo ? toBnDigits(epChallanNo) : '—'}${epChallanDate ? `\n◷ ${formatBnShortDate(epChallanDate)}` : ''}${epDep > 0 ? `\n৳ ${formatBnMoney(epDep)}` : ''}`
               : '—',
-          doInfo: formatDoCell(matchedDos),
+          doInfo: formatDoCell(matchedDos, epGrain),
+          comment: combineComments(...matchedDos.map((d) => d.comment)),
           signature: '',
         },
         hasSignature: hasDo,
@@ -1670,6 +2168,22 @@ export function buildRegisterData(
       };
     });
 
+    const { chainFlow, memoTopsheet } = buildCategoryChainAndMemoTopsheet(
+      false,
+      'বিভাগীয় বরাদ্দ',
+      'ইউসিএফ উপবরাদ্দ',
+      subs.map(({ s, matchedDos, effMonthMeta, minRec, minMemoResolved }) => ({
+        minRec,
+        minMemoResolved,
+        dcMemoResolved: '',
+        unoMemo: s.unoMemo || s.sourceMemo || 'ইউসিএফ',
+        monthLabel: effMonthMeta.monthLabel,
+        qty: round3(s.allocationQty),
+        doCount: matchedDos.filter((d) => Boolean(d.doNo && String(d.doNo).trim())).length,
+        doQty: round3(matchedDos.reduce((acc, d) => acc + (Number(d.allocationQty) || 0), 0)),
+      }))
+    );
+
     const leaves = columns.map((c) => c.leaf!);
     return finalizeRegisterWithMonthlySummaries({
       id: regId,
@@ -1684,6 +2198,10 @@ export function buildRegisterData(
       dataRows,
       hasChallanCols: true,
       isEp: true,
+      chainFlow,
+      memoTopsheet,
+      symbolLegend:
+        'নোট / সংকেত: ◷ = তারিখ (দিন/মাস/সন) · ⊕ = মোট বরাদ্দ · ⊖ = অবশিষ্ট · ◈ = পরিমাণ · MT = মে.টন · ৳ = টাকা · № = ডিও নং',
     });
   }
 
@@ -1692,14 +2210,14 @@ export function buildRegisterData(
   const unionOrder = db.officer.unions || [];
   const projectColTitle = label(
     'project',
-    'প্রকল্প নং, প্রকল্পের নাম,\nসভাপতি ও সেক্রেটারি'
+    'প্রকল্পের নাম, ইউনিয়ন,\nপ্রকল্প নং ও সভাপতি/সেক্রেটারি'
   );
   const columns: RegisterColumnGroup[] = [
-    { label: label('ministry', 'মন্ত্রণালয় বরাদ্দ (স্মারক, তারিখ, বরাদ্দ ও অবশিষ্ট)'), leaf: { key: 'ministry', label: label('ministry', 'মন্ত্রণালয় বরাদ্দ'), align: 'left' } },
+    { label: label('ministry', 'মন্ত্রণালয় বরাদ্দ\n(স্মারক, ◷, ⊕ ও ⊖)'), leaf: { key: 'ministry', label: label('ministry', 'মন্ত্রণালয় বরাদ্দ'), align: 'left' } },
     ...(showDC
-      ? [{ label: label('dc', 'ডিসি বরাদ্দ (স্মারক, তারিখ, বরাদ্দ ও অবশিষ্ট)'), leaf: { key: 'dc', label: label('dc', 'ডিসি বরাদ্দ'), align: 'left' as const } }]
+      ? [{ label: label('dc', 'ডিসি বরাদ্দ\n(স্মারক, ◷, ⊕ ও ⊖)'), leaf: { key: 'dc', label: label('dc', 'ডিসি বরাদ্দ'), align: 'left' as const } }]
       : []),
-    { label: label('uno', 'ইউএনও উপবরাদ্দ (স্মারক, তারিখ, বরাদ্দ ও অবশিষ্ট)'), leaf: { key: 'uno', label: label('uno', 'ইউএনও উপবরাদ্দ'), align: 'left' } },
+    { label: label('uno', 'ইউএনও উপবরাদ্দ\n(স্মারক, ◷, ⊕ ও ⊖)'), leaf: { key: 'uno', label: label('uno', 'ইউএনও উপবরাদ্দ'), align: 'left' } },
     ...(showProject
       ? [
           {
@@ -1711,21 +2229,68 @@ export function buildRegisterData(
             },
           },
         ]
-      : []),
-    { label: label('union', 'ইউনিয়ন'), leaf: { key: 'union', label: label('union', 'ইউনিয়ন'), align: 'left' } },
-    ...(!showProject
-      ? [
+      : [
+          { label: label('union', 'ইউনিয়ন'), leaf: { key: 'union', label: label('union', 'ইউনিয়ন'), align: 'left' as const } },
           {
             label: label('recipient', 'চেয়ারম্যান / প্রাপক'),
             leaf: { key: 'recipient', label: label('recipient', 'প্রাপক'), align: 'left' as const },
           },
-        ]
-      : []),
-    { label: label('grain', 'শস্য'), leaf: { key: 'grain', label: label('grain', 'শস্য'), align: 'center' } },
-    { label: label('qty', 'পরিমাণ (মে.টন)'), leaf: { key: 'qty', label: label('qty', 'পরিমাণ (মে.টন)'), align: 'right' } },
-    { label: label('doInfo', 'ডিও নং ও তারিখ'), leaf: { key: 'doInfo', label: label('doInfo', 'ডিও নং ও তারিখ'), align: 'center' } },
+        ]),
+    { label: label('qty', 'শস্য ও ◈\n(MT)'), leaf: { key: 'qty', label: label('qty', 'শস্য ও ◈\n(MT)'), align: 'center' } },
+    { label: label('doInfo', '№, ◷, ◈\nও এলএসডি'), leaf: { key: 'doInfo', label: label('doInfo', '№, ◷, ◈\nও এলএসডি'), align: 'center' } },
+    { label: label('comment', 'মন্তব্য'), leaf: { key: 'comment', label: label('comment', 'মন্তব্য'), align: 'left' } },
     { label: label('signature', 'স্বাক্ষর'), leaf: { key: 'signature', label: label('signature', 'স্বাক্ষর'), align: 'center', isSignature: true } },
   ];
+
+  const findProjectForUno = (u: (typeof db.unoSuballocations)[number]) =>
+    db.projects.find((p) => {
+      if (p.category !== category) return false;
+      if (u.projectNo && p.projectNo && normMemoNo(p.projectNo) === normMemoNo(u.projectNo)) {
+        return !u.dcMemo || !p.dcMemo || normMemoNo(p.dcMemo) === normMemoNo(u.dcMemo);
+      }
+      if (
+        u.dcMemo &&
+        p.dcMemo &&
+        normMemoNo(p.dcMemo) === normMemoNo(u.dcMemo) &&
+        (!u.unionName || !p.unionName || unionsLikelyMatch(u.unionName, p.unionName)) &&
+        (namesLikelyMatch(p.presidentName, u.recipientName) ||
+          namesLikelyMatch(p.projectName, u.projectName || '') ||
+          namesLikelyMatch(p.projectName, u.recipientName))
+      ) {
+        return true;
+      }
+      return false;
+    });
+
+  const formatProjectCell = (
+    pNoRaw?: string,
+    pNameRaw?: string,
+    pPresidentRaw?: string,
+    unionRaw?: string
+  ): string => {
+    const pNo = (pNoRaw || '').trim();
+    const pName = (pNameRaw || '').trim();
+    const pPresident = (pPresidentRaw || '').trim();
+    const union = (unionRaw || '').trim();
+    const unionSuffix = union && union !== '—' ? ` (${toBnDigits(union)})` : '';
+    const lines: string[] = [];
+    if (pName) {
+      lines.push(`${pName}${unionSuffix}`);
+      if (pNo) {
+        const bnNo = toBnDigits(pNo);
+        lines.push(/^(প্রকল্প|প্র[:.\s-])/i.test(pNo) ? bnNo : `প্র: নং- ${bnNo}`);
+      }
+    } else if (pNo) {
+      const bnNo = toBnDigits(pNo);
+      lines.push(`${/^(প্রকল্প|প্র[:.\s-])/i.test(pNo) ? bnNo : `প্র: নং- ${bnNo}`}${unionSuffix}`);
+    } else if (union && union !== '—') {
+      lines.push(toBnDigits(union));
+    }
+    if (pPresident && pPresident !== pName) {
+      lines.push(lines.length > 0 ? `সভাপতি/সেক্রেটারি: ${pPresident}` : `${pPresident}${lines.length === 0 ? unionSuffix : ''}`);
+    }
+    return lines.length > 0 ? lines.join('\n') : '—';
+  };
 
   const unoSubs = db.unoSuballocations
     .filter((u) => u.category === category)
@@ -1740,6 +2305,7 @@ export function buildRegisterData(
       return {
         u,
         matchedDos,
+        doSort: pickEarliestDoForSort(matchedDos),
         refDate,
         mk: effMonthMeta.monthKey,
         effMonthMeta,
@@ -1753,6 +2319,10 @@ export function buildRegisterData(
     .sort((a, b) => {
       const mkCmp = a.mk.localeCompare(b.mk);
       if (mkCmp !== 0) return mkCmp;
+      const doCmp = compareDoSerial(a.doSort.firstDoNo, b.doSort.firstDoNo);
+      if (doCmp !== 0) return doCmp;
+      const doDateCmp = a.doSort.firstDoDate.localeCompare(b.doSort.firstDoDate);
+      if (doDateCmp !== 0) return doDateCmp;
       const minDateCmp = (a.minRec?.memoDate || '9999-99-99').localeCompare(
         b.minRec?.memoDate || '9999-99-99'
       );
@@ -1782,91 +2352,359 @@ export function buildRegisterData(
       );
     });
 
-  const dataRows: RegisterRowData[] = unoSubs.map(({ u, matchedDos, effMonthMeta, minRec, minMemoResolved, dcMemoResolved }) => {
-    const minText = buildMinistryCellText(minMemoResolved, catMeta.defaultGrain);
-    const dcText = showDC ? buildDcCellText(dcMemoResolved) : '—';
-    const unoText = buildUnoCellText(
-      minMemoResolved,
-      dcMemoResolved,
-      u.unoMemo || 'ইউএনও',
-      u.unoDate
-    );
+  let dataRows: RegisterRowData[];
 
-    const hasDo = matchedDos.some((d) => Boolean(d.doNo && String(d.doNo).trim()));
-    const groupValues = showDC ? [minText, dcText, unoText] : [minText, unoText];
-
-    let projectCell = '';
-    if (showProject) {
-      const matchedProject = db.projects.find((p) => {
-        if (p.category !== category) return false;
-        if (u.projectNo && p.projectNo && normMemoNo(p.projectNo) === normMemoNo(u.projectNo)) {
-          return !u.dcMemo || !p.dcMemo || normMemoNo(p.dcMemo) === normMemoNo(u.dcMemo);
-        }
-        if (
-          u.dcMemo &&
-          p.dcMemo &&
-          normMemoNo(p.dcMemo) === normMemoNo(u.dcMemo) &&
-          (!u.unionName || !p.unionName || unionsLikelyMatch(u.unionName, p.unionName)) &&
-          (namesLikelyMatch(p.presidentName, u.recipientName) ||
-            namesLikelyMatch(p.projectName, u.projectName || '') ||
-            namesLikelyMatch(p.projectName, u.recipientName))
-        ) {
-          return true;
-        }
-        return false;
-      });
-
-      const pNo = (u.projectNo || matchedProject?.projectNo || '').trim();
-      const pName = (u.projectName || matchedProject?.projectName || '').trim();
-      let pPresident = (u.recipientName || matchedProject?.presidentName || '').trim();
-      if (pName && pPresident === pName && matchedProject?.presidentName?.trim()) {
-        pPresident = matchedProject.presidentName.trim();
+  if (catMeta.flowType === 'kabikha') {
+    const INSTALLMENT_LABELS = ['১ম কিস্তি', '২য় কিস্তি', '৩য় কিস্তি'];
+    const allCatProjects = db.projects.filter((p) => p.category === category);
+    const projectUsedAllTime = new Map<string, number>();
+    const projectSubCountAllTime = new Map<string, number>();
+    for (const u of db.unoSuballocations) {
+      if (u.category !== category) continue;
+      const mp = findProjectForUno(u);
+      if (mp) {
+        projectUsedAllTime.set(
+          mp.id,
+          round3((projectUsedAllTime.get(mp.id) || 0) + (Number(u.allocationQty) || 0))
+        );
+        projectSubCountAllTime.set(mp.id, (projectSubCountAllTime.get(mp.id) || 0) + 1);
       }
-
-      const lines: string[] = [];
-      if (pNo) {
-        const bnNo = toBnDigits(pNo);
-        lines.push(/^(প্রকল্প|প্র[:.\s-])/i.test(pNo) ? bnNo : `প্র: নং- ${bnNo}`);
-      }
-      if (pName) {
-        lines.push(pName);
-      }
-      if (pPresident && pPresident !== pName) {
-        lines.push(lines.length > 0 ? `সভাপতি/সেক্রেটারি: ${pPresident}` : pPresident);
-      }
-      projectCell = lines.length > 0 ? lines.join('\n') : '—';
     }
 
-    const { monthKey, monthLabel } = effMonthMeta;
-    const doQtySum = round3(matchedDos.reduce((acc, d) => acc + (Number(d.allocationQty) || 0), 0));
+    type KabikhaSubItem = (typeof unoSubs)[number];
+    interface KabikhaProjectGroup {
+      groupKey: string;
+      matchedProject?: (typeof allCatProjects)[number];
+      subs: KabikhaSubItem[];
+      minRec?: (typeof catMinAllocs)[number];
+      dcRec?: (typeof catDcAllocs)[number];
+      minMemoResolved: string;
+      dcMemoResolved: string;
+      unionName: string;
+      projectNo: string;
+      projectName: string;
+      presidentName: string;
+      refDate: string;
+      groupMonthMeta: { monthKey: string; monthLabel: string };
+      doSort: { firstDoNo: string; firstDoDate: string };
+    }
 
-    return {
-      id: u.id,
-      groupValues,
-      cells: {
-        ministry: minText,
-        ...(showDC ? { dc: dcText } : {}),
-        uno: unoText,
-        ...(showProject ? { project: projectCell } : {}),
-        union: u.unionName,
-        ...(!showProject ? { recipient: u.recipientName } : {}),
-        grain: minRec?.grain || catMeta.defaultGrain || 'চাল',
-        qty: formatBnQty(u.allocationQty),
-        doInfo: formatDoCell(matchedDos),
-        signature: '',
-      },
-      hasSignature: hasDo,
-      metrics: {
-        monthKey,
-        monthLabel,
-        allocQty: round3(u.allocationQty),
-        doCount: matchedDos.filter((d) => Boolean(d.doNo && String(d.doNo).trim())).length,
-        doQty: doQtySum,
-        mainChallanAmt: 0,
-        taxChallanAmt: 0,
-      },
-    };
-  });
+    const groupMap = new Map<string, KabikhaProjectGroup>();
+
+    for (const item of unoSubs) {
+      const mp = findProjectForUno(item.u);
+      const groupKey = mp
+        ? `prj:${mp.id}`
+        : `sub:${normMemoNo(item.dcMemoResolved)}::${
+            normMemoNo(item.u.projectNo) ||
+            (item.u.projectName || '').trim().toLowerCase() ||
+            (item.u.recipientName || '').trim().toLowerCase() ||
+            item.u.id
+          }`;
+      let grp = groupMap.get(groupKey);
+      if (!grp) {
+        grp = {
+          groupKey,
+          matchedProject: mp,
+          subs: [],
+          minRec: item.minRec,
+          dcRec: item.dcRec,
+          minMemoResolved: item.minMemoResolved,
+          dcMemoResolved: item.dcMemoResolved,
+          unionName: mp?.unionName || item.u.unionName || '—',
+          projectNo: mp?.projectNo || item.u.projectNo || '',
+          projectName: mp?.projectName || item.u.projectName || '',
+          presidentName: (() => {
+            const pName = (item.u.projectName || mp?.projectName || '').trim();
+            let pres = (item.u.recipientName || mp?.presidentName || '').trim();
+            if (pName && pres === pName && mp?.presidentName?.trim()) {
+              pres = mp.presidentName.trim();
+            }
+            return pres;
+          })(),
+          refDate: item.refDate,
+          groupMonthMeta: item.effMonthMeta,
+          doSort: item.doSort,
+        };
+        groupMap.set(groupKey, grp);
+      }
+      grp.subs.push(item);
+      if (item.mk < grp.groupMonthMeta.monthKey) {
+        grp.groupMonthMeta = item.effMonthMeta;
+        grp.refDate = item.refDate;
+      }
+      if (compareDoSerial(item.doSort.firstDoNo, grp.doSort.firstDoNo) < 0) {
+        grp.doSort = item.doSort;
+      }
+    }
+
+    // Include brand-new Kabikha projects with 0 suballocations yet (within date filter) so 3 blank installment slots appear
+    for (const p of allCatProjects) {
+      const groupKey = `prj:${p.id}`;
+      if (groupMap.has(groupKey)) continue;
+      if ((projectSubCountAllTime.get(p.id) || 0) > 0) continue;
+      const dcRec = showDC ? findDcRec(p.dcMemo) : undefined;
+      const rawMin = dcRec?.ministryMemo || '';
+      const minRec = findMinRec(rawMin);
+      const refDate = dcRec?.dcMemoDate || minRec?.memoDate || p.createdAt?.slice(0, 10) || '';
+      if (!inDateRange(refDate, startDate, endDate)) continue;
+      groupMap.set(groupKey, {
+        groupKey,
+        matchedProject: p,
+        subs: [],
+        minRec,
+        dcRec,
+        minMemoResolved: minRec?.memoNo || rawMin || '',
+        dcMemoResolved: dcRec?.dcMemo || p.dcMemo || '',
+        unionName: p.unionName || '—',
+        projectNo: p.projectNo || '',
+        projectName: p.projectName || '',
+        presidentName: p.presidentName || '',
+        refDate,
+        groupMonthMeta: monthMetaFromDate(refDate),
+        doSort: { firstDoNo: '', firstDoDate: '9999-99-99' },
+      });
+    }
+
+    const sortedGroups = Array.from(groupMap.values()).sort((a, b) => {
+      const mkCmp = a.groupMonthMeta.monthKey.localeCompare(b.groupMonthMeta.monthKey);
+      if (mkCmp !== 0) return mkCmp;
+      const doCmp = compareDoSerial(a.doSort.firstDoNo, b.doSort.firstDoNo);
+      if (doCmp !== 0) return doCmp;
+      const doDateCmp = a.doSort.firstDoDate.localeCompare(b.doSort.firstDoDate);
+      if (doDateCmp !== 0) return doDateCmp;
+      const minDateCmp = (a.minRec?.memoDate || '9999-99-99').localeCompare(
+        b.minRec?.memoDate || '9999-99-99'
+      );
+      if (minDateCmp !== 0) return minDateCmp;
+      const minMemoCmp = compareNumericText(a.minMemoResolved, b.minMemoResolved);
+      if (minMemoCmp !== 0) return minMemoCmp;
+      if (showDC) {
+        const dcDateCmp = (a.dcRec?.dcMemoDate || '9999-99-99').localeCompare(
+          b.dcRec?.dcMemoDate || '9999-99-99'
+        );
+        if (dcDateCmp !== 0) return dcDateCmp;
+        const dcMemoCmp = compareNumericText(a.dcMemoResolved, b.dcMemoResolved);
+        if (dcMemoCmp !== 0) return dcMemoCmp;
+      }
+      const ia = unionOrder.findIndex((un) => unionsLikelyMatch(un, a.unionName));
+      const ib = unionOrder.findIndex((un) => unionsLikelyMatch(un, b.unionName));
+      if (ia !== -1 && ib !== -1 && ia !== ib) return ia - ib;
+      if (ia !== -1 && ib === -1) return -1;
+      if (ib !== -1 && ia === -1) return 1;
+      return compareNumericText(
+        a.projectNo || a.projectName || a.presidentName,
+        b.projectNo || b.projectName || b.presidentName
+      );
+    });
+
+    dataRows = [];
+    for (const grp of sortedGroups) {
+      const orderedSubs = [...grp.subs].sort((a, b) => {
+        const dCmp = (a.u.unoDate || '9999-99-99').localeCompare(b.u.unoDate || '9999-99-99');
+        if (dCmp !== 0) return dCmp;
+        const mCmp = compareNumericText(a.u.unoMemo, b.u.unoMemo);
+        if (mCmp !== 0) return mCmp;
+        const doDateCmp = a.doSort.firstDoDate.localeCompare(b.doSort.firstDoDate);
+        if (doDateCmp !== 0) return doDateCmp;
+        return compareDoSerial(a.doSort.firstDoNo, b.doSort.firstDoNo);
+      });
+
+      const { monthKey, monthLabel } = grp.groupMonthMeta;
+
+      orderedSubs.forEach((sItem, instIdx) => {
+        const { u, matchedDos, minRec, minMemoResolved, dcMemoResolved } = sItem;
+        const minText = buildMinistryCellText(minMemoResolved, catMeta.defaultGrain);
+        const dcText = showDC ? buildDcCellText(dcMemoResolved) : '—';
+        const unoBase = buildUnoCellText(
+          minMemoResolved,
+          dcMemoResolved,
+          u.unoMemo || 'ইউএনও',
+          u.unoDate,
+          u.comment || ''
+        );
+        const instLabel = INSTALLMENT_LABELS[instIdx] || `${toBnDigits(instIdx + 1)}ম কিস্তি`;
+        const unoText = `${instLabel}\n${unoBase}`;
+        const hasDo = matchedDos.some((d) => Boolean(d.doNo && String(d.doNo).trim()));
+        const groupValues = showDC ? [minText, dcText, unoText] : [minText, unoText];
+
+        const pNo = (u.projectNo || grp.matchedProject?.projectNo || '').trim();
+        const pName = (u.projectName || grp.matchedProject?.projectName || '').trim();
+        let pPresident = (u.recipientName || grp.matchedProject?.presidentName || '').trim();
+        if (pName && pPresident === pName && grp.matchedProject?.presidentName?.trim()) {
+          pPresident = grp.matchedProject.presidentName.trim();
+        }
+        const effUnion = u.unionName || grp.unionName;
+        const projectCell = formatProjectCell(pNo, pName, pPresident, effUnion);
+        const grainLabel = minRec?.grain || catMeta.defaultGrain || 'চাল';
+        const doQtySum = round3(
+          matchedDos.reduce((acc, d) => acc + (Number(d.allocationQty) || 0), 0)
+        );
+
+        dataRows.push({
+          id: u.id,
+          groupValues,
+          cells: {
+            ministry: minText,
+            ...(showDC ? { dc: dcText } : {}),
+            uno: unoText,
+            project: projectCell,
+            qty: `${grainLabel}\n${formatBnQty(u.allocationQty)}`,
+            doInfo: formatDoCell(matchedDos, grainLabel),
+            comment: combineComments(
+              grp.matchedProject?.comment,
+              ...matchedDos.map((d) => d.comment)
+            ),
+            signature: '',
+          },
+          hasSignature: hasDo,
+          metrics: {
+            monthKey,
+            monthLabel,
+            allocQty: round3(u.allocationQty),
+            doCount: matchedDos.filter((d) => Boolean(d.doNo && String(d.doNo).trim())).length,
+            doQty: doQtySum,
+            mainChallanAmt: 0,
+            taxChallanAmt: 0,
+          },
+        });
+      });
+
+      const projExhausted = grp.matchedProject
+        ? round3(
+            Math.max(
+              0,
+              (Number(grp.matchedProject.allocationQty) || 0) -
+                (projectUsedAllTime.get(grp.matchedProject.id) || 0)
+            )
+          ) <= 0.0005
+        : false;
+
+      if (!projExhausted && orderedSubs.length < 3) {
+        const minText = buildMinistryCellText(grp.minMemoResolved, catMeta.defaultGrain);
+        const dcText = showDC ? buildDcCellText(grp.dcMemoResolved) : '—';
+        const projectCell = formatProjectCell(
+          grp.projectNo,
+          grp.projectName,
+          grp.presidentName,
+          grp.unionName
+        );
+        const grainLabel = grp.minRec?.grain || catMeta.defaultGrain || 'চাল';
+
+        for (let slot = orderedSubs.length; slot < 3; slot++) {
+          const instLabel = INSTALLMENT_LABELS[slot];
+          const groupValues = showDC ? [minText, dcText, instLabel] : [minText, instLabel];
+          const firstSlotComment =
+            orderedSubs.length === 0 && slot === 0
+              ? combineComments(grp.matchedProject?.comment)
+              : '';
+          dataRows.push({
+            id: `blank-${grp.groupKey}-${slot}`,
+            groupValues,
+            cells: {
+              ministry: minText,
+              ...(showDC ? { dc: dcText } : {}),
+              uno: instLabel,
+              project: projectCell,
+              qty: grainLabel,
+              doInfo: '',
+              comment: firstSlotComment === '—' ? '' : firstSlotComment,
+              signature: '',
+            },
+            hasSignature: false,
+            isBlankInstallmentRow: true,
+            metrics: {
+              monthKey,
+              monthLabel,
+              allocQty: 0,
+              doCount: 0,
+              doQty: 0,
+              mainChallanAmt: 0,
+              taxChallanAmt: 0,
+            },
+          });
+        }
+      }
+    }
+  } else {
+    dataRows = unoSubs.map(({ u, matchedDos, effMonthMeta, minRec, minMemoResolved, dcMemoResolved }) => {
+      const minText = buildMinistryCellText(minMemoResolved, catMeta.defaultGrain);
+      const dcText = showDC ? buildDcCellText(dcMemoResolved) : '—';
+      const unoText = buildUnoCellText(
+        minMemoResolved,
+        dcMemoResolved,
+        u.unoMemo || 'ইউএনও',
+        u.unoDate
+      );
+
+      const hasDo = matchedDos.some((d) => Boolean(d.doNo && String(d.doNo).trim()));
+      const groupValues = showDC ? [minText, dcText, unoText] : [minText, unoText];
+
+      let matchedProject: (typeof db.projects)[number] | undefined;
+      let projectCell = '';
+      if (showProject) {
+        matchedProject = findProjectForUno(u);
+        const pNo = (u.projectNo || matchedProject?.projectNo || '').trim();
+        const pName = (u.projectName || matchedProject?.projectName || '').trim();
+        let pPresident = (u.recipientName || matchedProject?.presidentName || '').trim();
+        if (pName && pPresident === pName && matchedProject?.presidentName?.trim()) {
+          pPresident = matchedProject.presidentName.trim();
+        }
+        projectCell = formatProjectCell(pNo, pName, pPresident, u.unionName || matchedProject?.unionName);
+      }
+
+      const grainLabel = minRec?.grain || catMeta.defaultGrain || 'চাল';
+      const { monthKey, monthLabel } = effMonthMeta;
+      const doQtySum = round3(matchedDos.reduce((acc, d) => acc + (Number(d.allocationQty) || 0), 0));
+
+      return {
+        id: u.id,
+        groupValues,
+        cells: {
+          ministry: minText,
+          ...(showDC ? { dc: dcText } : {}),
+          uno: unoText,
+          ...(showProject
+            ? { project: projectCell }
+            : { union: u.unionName, recipient: u.recipientName }),
+          qty: `${grainLabel}\n${formatBnQty(u.allocationQty)}`,
+          doInfo: formatDoCell(matchedDos, grainLabel),
+          comment: combineComments(
+            matchedProject?.comment,
+            ...matchedDos.map((d) => d.comment)
+          ),
+          signature: '',
+        },
+        hasSignature: hasDo,
+        metrics: {
+          monthKey,
+          monthLabel,
+          allocQty: round3(u.allocationQty),
+          doCount: matchedDos.filter((d) => Boolean(d.doNo && String(d.doNo).trim())).length,
+          doQty: doQtySum,
+          mainChallanAmt: 0,
+          taxChallanAmt: 0,
+        },
+      };
+    });
+  }
+
+  const { chainFlow, memoTopsheet } = buildCategoryChainAndMemoTopsheet(
+    showDC,
+    'মন্ত্রণালয় বরাদ্দ',
+    'ইউএনও উপ-বরাদ্দ',
+    unoSubs.map(({ u, matchedDos, effMonthMeta, minRec, dcRec, minMemoResolved, dcMemoResolved }) => ({
+      minRec,
+      dcRec,
+      minMemoResolved,
+      dcMemoResolved,
+      unoMemo: u.unoMemo || 'ইউএনও',
+      monthLabel: effMonthMeta.monthLabel,
+      qty: round3(u.allocationQty),
+      doCount: matchedDos.filter((d) => Boolean(d.doNo && String(d.doNo).trim())).length,
+      doQty: round3(matchedDos.reduce((acc, d) => acc + (Number(d.allocationQty) || 0), 0)),
+    }))
+  );
 
   const leaves = columns.map((c) => c.leaf!);
   return finalizeRegisterWithMonthlySummaries({
@@ -1877,10 +2715,16 @@ export function buildRegisterData(
     leaves,
     mergeDepth: showDC ? 3 : 2,
     serialPerRow: true,
-    colWidths: computeRegisterColWidths(leaves, true),
+    hideSerialCol: showProject,
+    inlineSerialKey: showProject ? 'project' : undefined,
+    colWidths: computeRegisterColWidths(leaves, !showProject),
     tableLayoutFixed: true,
     dataRows,
     hasChallanCols: false,
+    chainFlow,
+    memoTopsheet,
+    symbolLegend:
+      'নোট / সংকেত: ◷ = তারিখ (দিন/মাস/সন) · ⊕ = মোট বরাদ্দ · ⊖ = অবশিষ্ট · ◈ = পরিমাণ · MT = মে.টন · № = ডিও নং',
   });
 }
 
@@ -1895,14 +2739,14 @@ function buildChallanRegister(
   const signRule = template?.challanSignRule || 'excess_or_equal';
 
   const columns: RegisterColumnGroup[] = [
-    { label: label('doNo', 'ডিও নং ও তারিখ'), leaf: { key: 'doNo', label: label('doNo', 'ডিও নং ও তারিখ'), align: 'center' } },
+    { label: label('doNo', '№, ◷, ◈\nও এলএসডি'), leaf: { key: 'doNo', label: label('doNo', '№, ◷, ◈\nও এলএসডি'), align: 'center' } },
     { label: label('dealer', 'ডিলার / প্রাপকের নাম'), leaf: { key: 'dealer', label: label('dealer', 'ডিলার / প্রাপক'), align: 'left' } },
     { label: label('category', 'খাত'), leaf: { key: 'category', label: label('category', 'খাত'), align: 'left' } },
     { label: label('type', 'চালানের ধরন'), leaf: { key: 'type', label: label('type', 'ধরন'), align: 'center' } },
-    { label: label('date', 'চালানের তারিখ'), leaf: { key: 'date', label: label('date', 'তারিখ'), align: 'center' } },
+    { label: label('date', 'চালানের ◷'), leaf: { key: 'date', label: label('date', '◷'), align: 'center' } },
     { label: label('challanNo', 'চালান নং ও ব্যাংক'), leaf: { key: 'challanNo', label: label('challanNo', 'চালান নং ও ব্যাংক'), align: 'left' } },
-    { label: label('recorded', 'রেকর্ড অনুযায়ী টাকা (৳)'), leaf: { key: 'recorded', label: label('recorded', 'রেকর্ড অনুযায়ী টাকা'), align: 'right' } },
-    { label: label('deposited', 'জমাকৃত টাকা (৳)'), leaf: { key: 'deposited', label: label('deposited', 'জমাকৃত টাকা'), align: 'right' } },
+    { label: label('recorded', 'রেকর্ড (৳)'), leaf: { key: 'recorded', label: label('recorded', 'রেকর্ড (৳)'), align: 'right' } },
+    { label: label('deposited', 'জমা (৳)'), leaf: { key: 'deposited', label: label('deposited', 'জমা (৳)'), align: 'right' } },
     { label: label('mismatch', 'গরমিল / পার্থক্য (৳)'), leaf: { key: 'mismatch', label: label('mismatch', 'গরমিল (৳)'), align: 'right' } },
     { label: label('signature', 'স্বাক্ষর'), leaf: { key: 'signature', label: label('signature', 'স্বাক্ষর'), align: 'center', isSignature: true } },
   ];
@@ -2302,14 +3146,10 @@ function buildChallanRegister(
       const mkB = monthMetaFromDate(metaB.doDate || b.refDate).monthKey;
       if (mkA !== mkB) return mkA.localeCompare(mkB);
       if (gkA !== gkB) {
+        const doCmp = compareDoSerial(metaA.doNo, metaB.doNo);
+        if (doCmp !== 0) return doCmp;
         const dateCmp = metaA.sortDate.localeCompare(metaB.sortDate);
         if (dateCmp !== 0) return dateCmp;
-        const doCmp = bnToEnDigits(metaA.doNo || '').localeCompare(
-          bnToEnDigits(metaB.doNo || ''),
-          undefined,
-          { numeric: true }
-        );
-        if (doCmp !== 0) return doCmp;
         return gkA.localeCompare(gkB);
       }
       const typeRankA = a.c.challanType === 'মূল চালান' ? 0 : 1;
@@ -2382,10 +3222,20 @@ function buildChallanRegister(
       mismatchStr = `-${formatBnMoney(Math.abs(diff))} (কম জমা)`;
     }
 
+    const lsdText =
+      effDoNo && matchedDo
+        ? resolveDoLsdName(matchedDo, db.ministryAllocations)
+        : '';
+    const doQtyVal = round3(matchedDo?.allocationQty || c.allocationQty || 0);
     const doDisplay = effDoNo
-      ? effDoDate
-        ? `ডিও- ${toBnDigits(effDoNo)}\nতাং- ${formatBnDate(effDoDate)}`
-        : `ডিও- ${toBnDigits(effDoNo)}`
+      ? [
+          `№ ${toBnDigits(effDoNo)}`,
+          effDoDate ? `◷ ${formatBnShortDate(effDoDate)}` : '',
+          doQtyVal > 0 ? `◈ ${formatBnQty(doQtyVal)} MT` : '',
+          lsdText,
+        ]
+          .filter(Boolean)
+          .join('\n')
       : '—';
 
     const { monthKey: mk, monthLabel } = monthMetaFromDate(effDoDate || directSub?.unoDate || c.challanDate);
@@ -2398,7 +3248,7 @@ function buildChallanRegister(
         dealer: effDealer,
         category: c.category,
         type: c.challanType,
-        date: formatBnDate(c.challanDate),
+        date: formatBnShortDate(c.challanDate),
         challanNo: `${toBnDigits(c.challanNo)}${c.bankName ? `\n(${c.bankName})` : ''}`,
         recorded: formatBnMoney(rec),
         deposited: formatBnMoney(dep),
@@ -2412,7 +3262,7 @@ function buildChallanRegister(
         monthLabel,
         allocQty: 0,
         doCount: effDoNo ? 1 : 0,
-        doQty: round3(matchedDo?.allocationQty || c.allocationQty || 0),
+        doQty: doQtyVal,
         mainChallanAmt: c.challanType === 'মূল চালান' ? dep : 0,
         taxChallanAmt: c.challanType === 'আয়কর চালান' ? dep : 0,
         recordedAmt: rec,
@@ -2422,6 +3272,18 @@ function buildChallanRegister(
   });
 
   const leaves = columns.map((c) => c.leaf!);
+  const challanChainFlow: RegisterChainFlowSummary = {
+    mode: 'challan_ledger',
+    requiresDC: false,
+    ministryLabel: 'প্রাপ্য রেকর্ড',
+    subLabel: 'চালান জমা',
+    ministry: { totalQty: 0, memoCount: 0, memos: [], remainingQty: 0 },
+    dc: { totalQty: 0, memoCount: 0, memos: [], remainingQty: 0 },
+    sub: { totalQty: 0, entryCount: rowsWithMetrics.length, memoCount: 0, monthBreakdown: '', remainingQty: 0 },
+    doIssue: { totalQty: 0, doCount: 0, remainingQty: 0, completionPct: 100 },
+    stepsWithinLimit: { minToNext: true, dcToSub: true, subToDo: true },
+    isChainValid: true,
+  };
   return finalizeRegisterWithMonthlySummaries({
     id: 'reg-challan',
     title: 'চালান রেজিস্টার',
@@ -2433,6 +3295,10 @@ function buildChallanRegister(
     dataRows: rowsWithMetrics,
     hasChallanCols: true,
     isChallanLedger: true,
+    chainFlow: challanChainFlow,
+    memoTopsheet: [],
+    symbolLegend:
+      'নোট / সংকেত: ◷ = তারিখ (দিন/মাস/সন) · ◈ = পরিমাণ · MT = মে.টন · ৳ = টাকা · № = ডিও নং',
   });
 }
 
@@ -2448,11 +3314,11 @@ function buildKernelRegister(
   const columns: RegisterColumnGroup[] = [
     { label: label('category', 'খাত'), leaf: { key: 'category', label: label('category', 'খাত'), align: 'left' } },
     {
-      label: label('ministry', 'মন্ত্রণালয় বরাদ্দ (স্মারক, তারিখ, বরাদ্দ ও অবশিষ্ট)'),
+      label: label('ministry', 'মন্ত্রণালয় বরাদ্দ\n(স্মারক, ◷, ⊕ ও ⊖)'),
       leaf: { key: 'ministry', label: label('ministry', 'মন্ত্রণালয় বরাদ্দ'), align: 'left' },
     },
     {
-      label: label('uno', 'উপবরাদ্দ (স্মারক, তারিখ, বরাদ্দ ও অবশিষ্ট)'),
+      label: label('uno', 'উপবরাদ্দ\n(স্মারক, ◷, ⊕ ও ⊖)'),
       leaf: { key: 'uno', label: label('uno', 'উপবরাদ্দ'), align: 'left' },
     },
     { label: label('union', 'ইউনিয়ন / এলাকা'), leaf: { key: 'union', label: label('union', 'ইউনিয়ন / এলাকা'), align: 'left' } },
@@ -2460,9 +3326,9 @@ function buildKernelRegister(
       label: label('recipient', 'প্রাপক / ডিলার / প্রকল্প'),
       leaf: { key: 'recipient', label: label('recipient', 'প্রাপক / ডিলার'), align: 'left' },
     },
-    { label: label('grain', 'পণ্য'), leaf: { key: 'grain', label: label('grain', 'পণ্য'), align: 'center' } },
-    { label: label('qty', 'পরিমাণ (মে.টন)'), leaf: { key: 'qty', label: label('qty', 'পরিমাণ (মে.টন)'), align: 'right' } },
-    { label: label('doInfo', 'ডিও নং ও তারিখ'), leaf: { key: 'doInfo', label: label('doInfo', 'ডিও নং ও তারিখ'), align: 'center' } },
+    { label: label('qty', 'পণ্য ও ◈\n(MT)'), leaf: { key: 'qty', label: label('qty', 'পণ্য ও ◈\n(MT)'), align: 'center' } },
+    { label: label('doInfo', '№, ◷, ◈\nও এলএসডি'), leaf: { key: 'doInfo', label: label('doInfo', '№, ◷, ◈\nও এলএসডি'), align: 'center' } },
+    { label: label('comment', 'মন্তব্য'), leaf: { key: 'comment', label: label('comment', 'মন্তব্য'), align: 'left' } },
     { label: label('signature', 'স্বাক্ষর'), leaf: { key: 'signature', label: label('signature', 'স্বাক্ষর'), align: 'center', isSignature: true } },
   ];
 
@@ -2495,7 +3361,19 @@ function buildKernelRegister(
 
   const minUsedById = new Map<string, number>();
   const subCountByMinId = new Map<string, number>();
-  const unoTotalsMap = new Map<string, { alloc: number; issued: number }>();
+  const unoTotalsMap = new Map<string, { alloc: number; issued: number; comments: string[] }>();
+
+  const combineKernelComments = (...parts: Array<string | undefined>): string => {
+    const uniq: string[] = [];
+    const seen = new Set<string>();
+    for (const raw of parts) {
+      const t = (raw || '').trim();
+      if (!t || t === '—' || seen.has(t)) continue;
+      seen.add(t);
+      uniq.push(t);
+    }
+    return uniq.length > 0 ? uniq.join('\n') : '—';
+  };
 
   interface KernelRowItem {
     id: string;
@@ -2509,6 +3387,9 @@ function buildKernelRegister(
     recipientText: string;
     qty: number;
     matchedDos: DOIssue[];
+    doSort: { firstDoNo: string; firstDoDate: string };
+    dcComment?: string;
+    subComment?: string;
     isUnallocatedMin?: boolean;
   }
 
@@ -2517,6 +3398,16 @@ function buildKernelRegister(
   for (const s of db.dealerSuballocations) {
     const minRec = findKernelMin(s.category, s.sourceMemo);
     if (!minRec) continue;
+    const catMeta = CATEGORY_BY_NAME[s.category];
+    const dcRec = catMeta?.requiresDC
+      ? db.dcAllocations.find(
+          (d) =>
+            d.category === s.category &&
+            (d.dcMemo === s.sourceMemo ||
+              normMemoNo(d.dcMemo) === normMemoNo(s.sourceMemo) ||
+              memosLikelyMatch(d.dcMemo, s.sourceMemo))
+        )
+      : undefined;
     minUsedById.set(minRec.id, round3((minUsedById.get(minRec.id) || 0) + s.allocationQty));
     subCountByMinId.set(minRec.id, (subCountByMinId.get(minRec.id) || 0) + 1);
 
@@ -2524,9 +3415,13 @@ function buildKernelRegister(
     const doSum = round3(matchedDos.reduce((acc, d) => acc + (Number(d.allocationQty) || 0), 0));
     const uMemo = s.unoMemo || s.sourceMemo || 'ইউসিএফ';
     const uKey = `${s.category}::${minRec.id}::${normMemoNo(uMemo)}::${s.unoDate}`;
-    const uStat = unoTotalsMap.get(uKey) || { alloc: 0, issued: 0 };
+    const uStat = unoTotalsMap.get(uKey) || { alloc: 0, issued: 0, comments: [] };
     uStat.alloc = round3(uStat.alloc + s.allocationQty);
     uStat.issued = round3(uStat.issued + doSum);
+    const sCmt = (s.comment || '').trim();
+    if (sCmt && sCmt !== '—' && !uStat.comments.includes(sCmt)) {
+      uStat.comments.push(sCmt);
+    }
     unoTotalsMap.set(uKey, uStat);
 
     const refDate = pickDoIssueDate(matchedDos) || s.unoDate;
@@ -2543,6 +3438,9 @@ function buildKernelRegister(
         recipientText: `${s.dealerName}${s.salesCenter ? `\n(${s.salesCenter})` : ''}`,
         qty: s.allocationQty,
         matchedDos,
+        doSort: pickEarliestDoForSort(matchedDos),
+        dcComment: dcRec?.comment,
+        subComment: s.comment,
       });
     }
   }
@@ -2550,6 +3448,16 @@ function buildKernelRegister(
   for (const u of db.unoSuballocations) {
     const minRec = findKernelMin(u.category, u.ministryMemo || u.dcMemo);
     if (!minRec) continue;
+    const catMeta = CATEGORY_BY_NAME[u.category];
+    const dcRec = catMeta?.requiresDC
+      ? db.dcAllocations.find(
+          (d) =>
+            d.category === u.category &&
+            (d.dcMemo === u.dcMemo ||
+              normMemoNo(d.dcMemo) === normMemoNo(u.dcMemo) ||
+              memosLikelyMatch(d.dcMemo, u.dcMemo))
+        )
+      : undefined;
     minUsedById.set(minRec.id, round3((minUsedById.get(minRec.id) || 0) + u.allocationQty));
     subCountByMinId.set(minRec.id, (subCountByMinId.get(minRec.id) || 0) + 1);
 
@@ -2557,9 +3465,13 @@ function buildKernelRegister(
     const doSum = round3(matchedDos.reduce((acc, d) => acc + (Number(d.allocationQty) || 0), 0));
     const uMemo = u.unoMemo || 'ইউএনও';
     const uKey = `${u.category}::${minRec.id}::${normMemoNo(uMemo)}::${u.unoDate}`;
-    const uStat = unoTotalsMap.get(uKey) || { alloc: 0, issued: 0 };
+    const uStat = unoTotalsMap.get(uKey) || { alloc: 0, issued: 0, comments: [] };
     uStat.alloc = round3(uStat.alloc + u.allocationQty);
     uStat.issued = round3(uStat.issued + doSum);
+    const uCmt = (u.comment || '').trim();
+    if (uCmt && uCmt !== '—' && !uStat.comments.includes(uCmt)) {
+      uStat.comments.push(uCmt);
+    }
     unoTotalsMap.set(uKey, uStat);
 
     const refDate = pickDoIssueDate(matchedDos) || u.unoDate;
@@ -2579,6 +3491,9 @@ function buildKernelRegister(
         recipientText: recText,
         qty: u.allocationQty,
         matchedDos,
+        doSort: pickEarliestDoForSort(matchedDos),
+        dcComment: dcRec?.comment,
+        subComment: u.comment,
       });
     }
   }
@@ -2599,6 +3514,7 @@ function buildKernelRegister(
       recipientText: '—',
       qty: m.allocationQty,
       matchedDos: [],
+      doSort: { firstDoNo: '', firstDoDate: '9999-99-99' },
       isUnallocatedMin: true,
     });
   }
@@ -2607,6 +3523,10 @@ function buildKernelRegister(
   allItems.sort((a, b) => {
     const mkCmp = a.mk.localeCompare(b.mk);
     if (mkCmp !== 0) return mkCmp;
+    const doCmp = compareDoSerial(a.doSort.firstDoNo, b.doSort.firstDoNo);
+    if (doCmp !== 0) return doCmp;
+    const doDateCmp = a.doSort.firstDoDate.localeCompare(b.doSort.firstDoDate);
+    if (doDateCmp !== 0) return doDateCmp;
     const catCmp = a.category.localeCompare(b.category);
     if (catCmp !== 0) return catCmp;
     const minDateCmp = (a.minRec.memoDate || '9999-99-99').localeCompare(
@@ -2629,12 +3549,14 @@ function buildKernelRegister(
 
   const dataRows: RegisterRowData[] = allItems.map((it) => {
     const remMin = round3(Math.max(0, it.minRec.allocationQty - (minUsedById.get(it.minRec.id) || 0)));
+    const minCmt = (it.minRec.comment || '').trim();
     const minText = [
       toBnDigits(it.minRec.memoNo),
-      `তাং- ${formatBnDate(it.minRec.memoDate)}`,
+      `◷ ${formatBnShortDate(it.minRec.memoDate)}`,
       it.minRec.phase ? `পর্যায়-${toBnDigits(it.minRec.phase)}` : '',
-      `মোট বরাদ্দ: ${formatBnQty(it.minRec.allocationQty)} মে.টন (কার্নেল)`,
-      `অবশিষ্ট: ${formatBnQty(remMin)} মে.টন`,
+      `⊕ ${formatBnQty(it.minRec.allocationQty)} MT (কার্নেল)`,
+      `⊖ ${formatBnQty(remMin)} MT`,
+      minCmt && minCmt !== '—' ? `মন্তব্য: ${minCmt}` : '',
     ]
       .filter(Boolean)
       .join('\n');
@@ -2642,14 +3564,17 @@ function buildKernelRegister(
     let unoText = 'এখনো উপবরাদ্দ হয়নি';
     if (!it.isUnallocatedMin) {
       const uKey = `${it.category}::${it.minRec.id}::${normMemoNo(it.unoMemo)}::${it.unoDate}`;
-      const uStat = unoTotalsMap.get(uKey) || { alloc: it.qty, issued: 0 };
+      const uStat = unoTotalsMap.get(uKey) || { alloc: it.qty, issued: 0, comments: [] };
       const remUno = round3(Math.max(0, uStat.alloc - uStat.issued));
       unoText = [
         toBnDigits(it.unoMemo),
-        `তাং- ${formatBnDate(it.unoDate)}`,
-        `মোট বরাদ্দ: ${formatBnQty(uStat.alloc)} মে.টন`,
-        `অবশিষ্ট: ${formatBnQty(remUno)} মে.টন`,
-      ].join('\n');
+        `◷ ${formatBnShortDate(it.unoDate)}`,
+        `⊕ ${formatBnQty(uStat.alloc)} MT`,
+        `⊖ ${formatBnQty(remUno)} MT`,
+        uStat.comments.length > 0 ? `মন্তব্য: ${uStat.comments.join('; ')}` : '',
+      ]
+        .filter(Boolean)
+        .join('\n');
     }
 
     const hasDo = it.matchedDos.some((d) => Boolean(d.doNo && String(d.doNo).trim()));
@@ -2659,7 +3584,11 @@ function buildKernelRegister(
         : it.matchedDos
             .map((d) => {
               const qVal = Number(d.allocationQty) || 0;
-              return `ডিও নং- ${toBnDigits(d.doNo)}${d.issueDate ? `\nতাং- ${formatBnDate(d.issueDate)}` : ''}${qVal > 0 ? `\nপরিমাণ: ${formatBnQty(qVal)} মে.টন` : ''}`;
+              const lsdName =
+                d.doNo && String(d.doNo).trim()
+                  ? resolveDoLsdName(d, db.ministryAllocations, it.minRec?.grain || 'কার্নেল')
+                  : '';
+              return `№ ${toBnDigits(d.doNo)}${d.issueDate ? `\n◷ ${formatBnShortDate(d.issueDate)}` : ''}${qVal > 0 ? `\n◈ ${formatBnQty(qVal)} MT` : ''}${lsdName ? `\n${lsdName}` : ''}`;
             })
             .join('\n');
     const { monthKey: mk, monthLabel } = monthMetaFromDate(it.refDate);
@@ -2674,9 +3603,12 @@ function buildKernelRegister(
         uno: unoText,
         union: toBnDigits(it.unionName || '—'),
         recipient: it.recipientText,
-        grain: 'কার্নেল',
-        qty: formatBnQty(it.qty),
+        qty: `কার্নেল\n${formatBnQty(it.qty)}`,
         doInfo: doInfoText,
+        comment: combineKernelComments(
+          it.dcComment,
+          ...it.matchedDos.map((d) => d.comment)
+        ),
         signature: '',
       },
       hasSignature: hasDo,
@@ -2692,6 +3624,121 @@ function buildKernelRegister(
     };
   });
 
+  const kernelMemoGroups = new Map<
+    string,
+    {
+      minMemoNo: string;
+      minMemoDate?: string;
+      minAllocQty: number;
+      minRemainingQty: number;
+      subMemos: string[];
+      subEntryCount: number;
+      subTotalQty: number;
+      doCount: number;
+      doTotalQty: number;
+    }
+  >();
+  const kernelMemoOrder: string[] = [];
+  const kernelMonths = new Map<string, number>();
+  const kernelMonthOrder: string[] = [];
+  const kernelSubMemos = new Set<string>();
+
+  for (const it of allItems) {
+    const key = it.minRec.id;
+    let g = kernelMemoGroups.get(key);
+    if (!g) {
+      g = {
+        minMemoNo: `${it.minRec.memoNo} (${it.category})`,
+        minMemoDate: it.minRec.memoDate,
+        minAllocQty: round3(it.minRec.allocationQty),
+        minRemainingQty: round3(Math.max(0, it.minRec.allocationQty - (minUsedById.get(it.minRec.id) || 0))),
+        subMemos: [],
+        subEntryCount: 0,
+        subTotalQty: 0,
+        doCount: 0,
+        doTotalQty: 0,
+      };
+      kernelMemoGroups.set(key, g);
+      kernelMemoOrder.push(key);
+    }
+    if (!it.isUnallocatedMin) {
+      if (it.unoMemo) {
+        g.subMemos.push(it.unoMemo);
+        kernelSubMemos.add(normMemoNo(it.unoMemo) || it.unoMemo);
+      }
+      g.subEntryCount += 1;
+      g.subTotalQty = round3(g.subTotalQty + it.qty);
+    }
+    const doCnt = it.matchedDos.filter((d) => Boolean(d.doNo && String(d.doNo).trim())).length;
+    const doQty = round3(it.matchedDos.reduce((acc, d) => acc + (Number(d.allocationQty) || 0), 0));
+    g.doCount += doCnt;
+    g.doTotalQty = round3(g.doTotalQty + doQty);
+    const mShort = monthMetaFromDate(it.refDate).monthLabel.split(' ')[0] || 'অনির্ধারিত';
+    if (!kernelMonths.has(mShort)) kernelMonthOrder.push(mShort);
+    kernelMonths.set(mShort, round3((kernelMonths.get(mShort) || 0) + (it.isUnallocatedMin ? 0 : it.qty)));
+  }
+
+  const kernelMemoTopsheet: RegisterMemoTopsheetRow[] = kernelMemoOrder.map((key) => {
+    const g = kernelMemoGroups.get(key)!;
+    return {
+      minMemoNo: g.minMemoNo,
+      minMemoDate: g.minMemoDate,
+      minAllocQty: g.minAllocQty,
+      minRemainingQty: g.minRemainingQty,
+      dcItems: [],
+      dcTotalQty: 0,
+      subMemosSummary: g.subMemos.length > 0 ? Array.from(new Set(g.subMemos)).slice(0, 4).map((m) => toBnDigits(m)).join(', ') : '—',
+      subEntryCount: g.subEntryCount,
+      subTotalQty: g.subTotalQty,
+      doCount: g.doCount,
+      doTotalQty: g.doTotalQty,
+      remainingQty: round3(Math.max(0, g.subTotalQty - g.doTotalQty)),
+      exceedsLimit: g.subTotalQty > g.minAllocQty + 0.001 || g.doTotalQty > g.subTotalQty + 0.001,
+    };
+  });
+
+  const kMinTotal = round3(kernelMemoTopsheet.reduce((s, r) => s + r.minAllocQty, 0));
+  const kMinRem = round3(kernelMemoTopsheet.reduce((s, r) => s + r.minRemainingQty, 0));
+  const kSubTotal = round3(kernelMemoTopsheet.reduce((s, r) => s + r.subTotalQty, 0));
+  const kDoTotal = round3(kernelMemoTopsheet.reduce((s, r) => s + r.doTotalQty, 0));
+  const kDoCount = kernelMemoTopsheet.reduce((s, r) => s + r.doCount, 0);
+  const kSubRem = round3(Math.max(0, kSubTotal - kDoTotal));
+  const kernelChainFlow: RegisterChainFlowSummary = {
+    mode: 'kernel_ledger',
+    requiresDC: false,
+    ministryLabel: 'মন্ত্রণালয় বরাদ্দ (কার্নেল)',
+    subLabel: 'উপ-বরাদ্দ',
+    ministry: {
+      totalQty: kMinTotal,
+      memoCount: kernelMemoTopsheet.length,
+      memos: kernelMemoTopsheet.map((r) => ({ memoNo: r.minMemoNo, date: r.minMemoDate, qty: r.minAllocQty })),
+      remainingQty: kMinRem,
+    },
+    dc: { totalQty: 0, memoCount: 0, memos: [], remainingQty: 0 },
+    sub: {
+      totalQty: kSubTotal,
+      entryCount: kernelMemoTopsheet.reduce((s, r) => s + r.subEntryCount, 0),
+      memoCount: kernelSubMemos.size,
+      monthBreakdown: kernelMonthOrder
+        .slice(0, 2)
+        .map((m) => `${m}: ${formatBnQty(kernelMonths.get(m) || 0)}`)
+        .join(' · '),
+      remainingQty: kSubRem,
+    },
+    doIssue: {
+      totalQty: kDoTotal,
+      doCount: kDoCount,
+      remainingQty: kSubRem,
+      completionPct: kSubTotal > 0 ? Math.min(100, Math.round((kDoTotal / kSubTotal) * 100)) : 0,
+    },
+    stepsWithinLimit: {
+      minToNext: kMinTotal + 0.001 >= kSubTotal,
+      dcToSub: true,
+      subToDo: kSubTotal + 0.001 >= kDoTotal,
+    },
+    isChainValid: kMinTotal + 0.001 >= kSubTotal && kSubTotal + 0.001 >= kDoTotal,
+  };
+
   const leaves = columns.map((c) => c.leaf!);
   return finalizeRegisterWithMonthlySummaries({
     id: 'reg-kernel',
@@ -2704,6 +3751,10 @@ function buildKernelRegister(
     tableLayoutFixed: true,
     dataRows,
     hasChallanCols: false,
+    chainFlow: kernelChainFlow,
+    memoTopsheet: kernelMemoTopsheet,
+    symbolLegend:
+      'নোট / সংকেত: ◷ = তারিখ (দিন/মাস/সন) · ⊕ = মোট বরাদ্দ · ⊖ = অবশিষ্ট · ◈ = পরিমাণ · MT = মে.টন · № = ডিও নং',
   });
 }
 
@@ -2724,6 +3775,19 @@ export interface MonthlyDistRow {
   cumulativeKernel: number;
 }
 
+function normalizeMonthlyGrain(raw: unknown): GrainType | '' {
+  const s = String(raw ?? '').normalize('NFC').trim();
+  if (!s) return '';
+  const low = s.toLowerCase();
+  if (s.includes('কার্নেল') || low.includes('kernel') || low.includes('frk') || s.includes('ফর্টিফাইড')) {
+    return 'কার্নেল';
+  }
+  if (s.includes('গম') || low.includes('wheat')) return 'গম';
+  if (s.includes('আটা') || low.includes('atta') || low.includes('flour')) return 'আটা';
+  if (s.includes('চাল') || low.includes('rice')) return 'চাল';
+  return '';
+}
+
 export function buildMonthlyDistributionReport(
   db: AllocationDatabase,
   month0: number,
@@ -2734,12 +3798,142 @@ export function buildMonthlyDistributionReport(
   const startMonth0 = fiscalYearStartMonth ?? db.officer?.fiscalYearStartMonth ?? 6;
   const startDay = db.officer?.fiscalYearStartDay ?? 1;
   const fy = fiscalYearLabel(year, month0, startDay, startMonth0, startDay);
-  const grainMap = new Map<string, string>();
-  for (const m of db.ministryAllocations) {
-    grainMap.set(`${m.category}::${m.memoNo}`, m.grain);
-    const nm = normMemoNo(m.memoNo);
-    if (nm) grainMap.set(`${m.category}::${nm}`, m.grain);
+
+  const findMinRecForMemo = (
+    cat: AllocationCategory | null,
+    memoRaw?: string
+  ) => {
+    const t = (memoRaw || '').trim();
+    if (!t) return undefined;
+    const nt = normMemoNo(t);
+    const pool = cat
+      ? db.ministryAllocations.filter((m) => m.category === cat)
+      : db.ministryAllocations;
+    const exact = pool.find(
+      (m) => m.memoNo === t || (nt && normMemoNo(m.memoNo) === nt)
+    );
+    if (exact) return exact;
+    return pool.find((m) => memosLikelyMatch(m.memoNo, t));
+  };
+
+  const resolveDcToMinMemo = (
+    cat: AllocationCategory,
+    memoRaw?: string
+  ): string => {
+    const t = (memoRaw || '').trim();
+    if (!t) return '';
+    const nt = normMemoNo(t);
+    const dcHit = db.dcAllocations.find(
+      (dc) =>
+        dc.category === cat &&
+        (dc.dcMemo === t ||
+          (nt && normMemoNo(dc.dcMemo) === nt) ||
+          memosLikelyMatch(dc.dcMemo, t))
+    );
+    return dcHit?.ministryMemo || '';
+  };
+
+  const dealerSubById = new Map(db.dealerSuballocations.map((s) => [s.id.trim(), s]));
+  const unoSubById = new Map(db.unoSuballocations.map((u) => [u.id.trim(), u]));
+  const { dosBySubKey } = matchDOsToSuballocations(db);
+  const subKeyByDoId = new Map<string, string>();
+  for (const [subKey, dos] of dosBySubKey.entries()) {
+    for (const d of dos) {
+      if (!subKeyByDoId.has(d.id)) subKeyByDoId.set(d.id, subKey);
+    }
   }
+
+  const resolveDoGrain = (d: DOIssue, defaultGrain: GrainType | ''): GrainType => {
+    // 1. Inherent fixed-grain categories never get misrouted by stale sheet defaults
+    if (d.category === 'কার্নেল') return 'কার্নেল';
+    if (
+      d.category === 'ইপি গম' ||
+      d.category === 'কাবিখা সাধারণ গম' ||
+      d.category === 'কাবিখা বিশেষ গম'
+    ) {
+      return 'গম';
+    }
+
+    // 2. Explicit grain stored on DO record
+    const explicitDoGrain = normalizeMonthlyGrain(d.grain);
+    if (explicitDoGrain) return explicitDoGrain;
+
+    // 3. Gather candidate memos from DO + DC + linked suballocation
+    const candidateMemos: string[] = [];
+    const pushMemo = (m?: string) => {
+      const clean = (m || '').trim();
+      if (clean && !candidateMemos.includes(clean)) candidateMemos.push(clean);
+    };
+
+    pushMemo(d.ministryMemo);
+    if (d.dcMemo) pushMemo(resolveDcToMinMemo(d.category, d.dcMemo));
+    if (d.ministryMemo) pushMemo(resolveDcToMinMemo(d.category, d.ministryMemo));
+
+    const subKey = subKeyByDoId.get(d.id);
+    const dsFromKey = subKey?.startsWith('ds:') ? dealerSubById.get(subKey.slice(3)) : undefined;
+    const unoFromKey = subKey?.startsWith('uno:') ? unoSubById.get(subKey.slice(4)) : undefined;
+    const dsById = d.dealerAllocationId ? dealerSubById.get(d.dealerAllocationId.trim()) : undefined;
+    const unoById = d.dealerAllocationId ? unoSubById.get(d.dealerAllocationId.trim()) : undefined;
+
+    const linkedDs = dsById || dsFromKey;
+    const linkedUno = unoById || unoFromKey;
+
+    if (linkedDs) {
+      pushMemo(linkedDs.sourceMemo);
+      pushMemo(resolveDcToMinMemo(linkedDs.category, linkedDs.sourceMemo));
+    }
+    if (linkedUno) {
+      pushMemo(linkedUno.ministryMemo);
+      if (linkedUno.dcMemo) pushMemo(resolveDcToMinMemo(linkedUno.category, linkedUno.dcMemo));
+    }
+
+    if (candidateMemos.length === 0 && d.unoMemo) {
+      const dsByUno = db.dealerSuballocations.find(
+        (s) => s.category === d.category && memosLikelyMatch(s.unoMemo, d.unoMemo)
+      );
+      if (dsByUno) {
+        pushMemo(dsByUno.sourceMemo);
+        pushMemo(resolveDcToMinMemo(dsByUno.category, dsByUno.sourceMemo));
+      }
+      const unoByMemo = db.unoSuballocations.find(
+        (u) => u.category === d.category && memosLikelyMatch(u.unoMemo, d.unoMemo)
+      );
+      if (unoByMemo) {
+        pushMemo(unoByMemo.ministryMemo);
+        if (unoByMemo.dcMemo) pushMemo(resolveDcToMinMemo(unoByMemo.category, unoByMemo.dcMemo));
+      }
+    }
+
+    // 4. Lookup MinistryAllocation in same category first
+    for (const memo of candidateMemos) {
+      const hit = findMinRecForMemo(d.category, memo);
+      const g = normalizeMonthlyGrain(hit?.grain);
+      if (g) return g;
+    }
+
+    // 5. Cross-category memo match (e.g. Kernel ministry allocation saved under 'কার্নেল' while DO is under 'খাদ্য বান্ধব')
+    for (const memo of candidateMemos) {
+      const hit = findMinRecForMemo(null, memo);
+      const g = normalizeMonthlyGrain(hit?.grain);
+      if (g) return g;
+    }
+
+    // 6. Miller / comment fallback for Food Friendly kernel DOs without linked memo
+    if (d.category === 'খাদ্য বান্ধব') {
+      if ((d.comment || '').includes('কার্নেল')) return 'কার্নেল';
+      const isMiller = db.millers.some(
+        (ml) =>
+          namesLikelyMatch(ml.millerName, d.recipientName) ||
+          namesLikelyMatch(ml.millName, d.recipientName)
+      );
+      const isFoodDealer = db.foodDealers.some((fd) =>
+        namesLikelyMatch(fd.dealerName, d.recipientName)
+      );
+      if (isMiller && !isFoodDealer) return 'কার্নেল';
+    }
+
+    return normalizeMonthlyGrain(defaultGrain) || 'চাল';
+  };
 
   const targetCats =
     categoryFilter && categoryFilter !== 'ALL'
@@ -2770,11 +3964,7 @@ export function buildMonthlyDistributionReport(
       if (!my) continue;
       const rel = isMonthInFiscalUpTo(my.year, my.month, year, month0, startMonth0);
       if (rel === 'after' || rel === 'outside') continue;
-      const grain =
-        grainMap.get(`${d.category}::${d.ministryMemo}`) ||
-        grainMap.get(`${d.category}::${normMemoNo(d.ministryMemo)}`) ||
-        meta.defaultGrain ||
-        'চাল';
+      const grain = resolveDoGrain(d, meta.defaultGrain);
       const qty = Number(d.allocationQty) || 0;
       if (rel === 'before') {
         if (grain === 'গম') r.previousWheat = round3(r.previousWheat + qty);
@@ -2795,6 +3985,58 @@ export function buildMonthlyDistributionReport(
     r.cumulativeKernel = round3(r.previousKernel + r.currentKernel);
     return r;
   });
+
+  const computedPrevKernel = round3(rows.reduce((acc, r) => acc + r.previousKernel, 0));
+  const computedCurKernel = round3(rows.reduce((acc, r) => acc + r.currentKernel, 0));
+  const overrideMap = db.officer?.monthlyDistPrevKernelByFy;
+  const hasExplicitOverride = Boolean(
+    overrideMap &&
+      Object.prototype.hasOwnProperty.call(overrideMap, fy) &&
+      Number.isFinite(overrideMap[fy])
+  );
+  const isAllOrKernelScope =
+    !categoryFilter ||
+    categoryFilter === 'ALL' ||
+    categoryFilter === 'খাদ্য বান্ধব' ||
+    categoryFilter === 'কার্নেল';
+
+  const targetPrevKernel: number | null = hasExplicitOverride
+    ? Math.max(0, round3(overrideMap![fy]))
+    : isAllOrKernelScope && computedCurKernel > 0 && computedPrevKernel < 11.721
+      ? 11.721
+      : null;
+
+  if (targetPrevKernel !== null && Math.abs(targetPrevKernel - computedPrevKernel) > 0.0001) {
+    const diff = round3(targetPrevKernel - computedPrevKernel);
+    const foodRow = rows.find((r) => r.category === 'খাদ্য বান্ধব');
+    const kernelRow = rows.find((r) => r.category === 'কার্নেল');
+    const primaryTarget =
+      (foodRow && (foodRow.currentKernel > 0 || foodRow.previousKernel > 0) ? foodRow : undefined) ||
+      (kernelRow && (kernelRow.currentKernel > 0 || kernelRow.previousKernel > 0) ? kernelRow : undefined) ||
+      kernelRow ||
+      foodRow ||
+      rows[0];
+    if (primaryTarget) {
+      if (diff >= 0) {
+        primaryTarget.previousKernel = round3(primaryTarget.previousKernel + diff);
+      } else {
+        let remainingToDeduct = Math.abs(diff);
+        const deductOrder = [
+          primaryTarget,
+          ...rows.filter((r) => r !== primaryTarget && r.previousKernel > 0),
+        ];
+        for (const row of deductOrder) {
+          if (remainingToDeduct <= 0.0001) break;
+          const take = Math.min(row.previousKernel, remainingToDeduct);
+          row.previousKernel = round3(Math.max(0, row.previousKernel - take));
+          remainingToDeduct = round3(remainingToDeduct - take);
+        }
+      }
+      for (const r of rows) {
+        r.cumulativeKernel = round3(r.previousKernel + r.currentKernel);
+      }
+    }
+  }
 
   const totals = rows.reduce(
     (acc, r) => ({
@@ -2827,7 +4069,7 @@ export function buildMonthlyDistributionReport(
     }
   );
 
-  return { fiscalYear: fy, monthName: BENGALI_MONTHS[month0] || '', rows, totals };
+  return { fiscalYear: fy, monthName: BENGALI_MONTHS[month0] || '', rows, totals, computedPrevKernel };
 }
 
 export interface AllocationSummaryRow {

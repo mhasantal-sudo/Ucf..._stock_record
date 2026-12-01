@@ -22,6 +22,7 @@ import {
 import type {
   AllocOrderFormFields,
   AllocationDatabase,
+  OfficerProfileSettings,
   ReportTemplateId,
   SavedOfficialArchiveDoc,
 } from '../types/allocation';
@@ -34,6 +35,7 @@ import {
 import {
   REPORT_TEMPLATE_CATALOG,
   createDefaultTemplate,
+  resolveDoLsdName,
 } from '../types/allocation';
 import {
   buildAllocationSummaryReport,
@@ -51,6 +53,7 @@ import {
   BENGALI_MONTHS,
   autoDeadlineIsoDate,
   bnToEnDigits,
+  compareDoSerial,
   formatBangabdaDate,
   formatBnDate,
   formatBnInt,
@@ -66,6 +69,7 @@ import {
   normDoNo,
   normMemoNo,
   parseMonthYear,
+  parseNum,
   round2,
   round3,
   toBnDigits,
@@ -120,6 +124,7 @@ interface ReportsViewProps {
   onSelectReport: (id: ReportSectionId) => void;
   onSaveReportMemo: (key: string, no: string, date: string) => void;
   onSaveAllocOrderForm?: (key: string, form: AllocOrderFormFields) => void;
+  onUpdateOfficer?: (patch: Partial<OfficerProfileSettings>) => void;
   onEditTemplate: (tplId: ReportTemplateId) => void;
   onChangeOrientation: (tplId: ReportTemplateId, orientation: 'portrait' | 'landscape') => void;
   onSaveArchive?: (input: SaveArchiveInput) => SaveArchiveResult;
@@ -188,6 +193,7 @@ const REPORT_PARENT_GROUPS: Array<{
 const DO_ISSUE_COLUMN_DEFS = [
   { key: 'doNo', label: 'ডিও নং' },
   { key: 'issueDate', label: 'ইস্যু তারিখ' },
+  { key: 'lsd', label: 'এলএসডি' },
   { key: 'category', label: 'খাত' },
   { key: 'union', label: 'ইউনিয়ন' },
   { key: 'recipient', label: 'প্রাপক / ডিলার' },
@@ -246,6 +252,7 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
   activeReportId,
   onSelectReport,
   onSaveReportMemo,
+  onUpdateOfficer,
   onEditTemplate,
   onChangeOrientation,
   onSaveArchive,
@@ -267,6 +274,7 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
   const [selectedFoodMemo, setSelectedFoodMemo] = useState('');
   const [selectedOmsMemo, setSelectedOmsMemo] = useState('');
   const [foodKernelMode, setFoodKernelMode] = useState<'without_kernel' | 'with_kernel'>('without_kernel');
+  const [prevKernelDraft, setPrevKernelDraft] = useState<string | null>(null);
 
   useEffect(() => {
     setSelectedFy(defaultFy);
@@ -326,6 +334,7 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
     () => [
       'doNo',
       'issueDate',
+      'lsd',
       'category',
       'union',
       'recipient',
@@ -554,7 +563,24 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
     showRecipientBlock: boolean;
     showIntroBlock: boolean;
     showCopyBlock: boolean;
+    tableTopHeading?: string;
+    zeroAllocationTitle?: string;
+    zeroAllocationCategories?: string[];
   }
+
+  const monthlyDistPreview = useMemo(
+    () =>
+      activeReportId === 'monthly-dist'
+        ? buildMonthlyDistributionReport(
+            db,
+            month0,
+            year,
+            'ALL',
+            db.officer?.fiscalYearStartMonth
+          )
+        : null,
+    [activeReportId, db, month0, year]
+  );
 
   const reportPayload = useMemo<ReportPayload>((): ReportPayload => {
     const monthName = BENGALI_MONTHS[month0] || '';
@@ -591,13 +617,15 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
     };
 
     if (activeReportId === 'monthly-dist') {
-      const rep = buildMonthlyDistributionReport(
-        db,
-        month0,
-        year,
-        'ALL',
-        db.officer?.fiscalYearStartMonth
-      );
+      const rep =
+        monthlyDistPreview ||
+        buildMonthlyDistributionReport(
+          db,
+          month0,
+          year,
+          'ALL',
+          db.officer?.fiscalYearStartMonth
+        );
       const cPrevR: DocColumnLeaf = { key: 'pr', label: colLabel('pr', 'চাল'), align: 'right' };
       const cPrevW: DocColumnLeaf = { key: 'pw', label: colLabel('pw', 'গম'), align: 'right' };
       const cPrevA: DocColumnLeaf = { key: 'pa', label: colLabel('pa', 'আটা'), align: 'right' };
@@ -610,7 +638,12 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
       const cTotW: DocColumnLeaf = { key: 'tw', label: colLabel('tw', 'গম'), align: 'right' };
       const cTotA: DocColumnLeaf = { key: 'ta', label: colLabel('ta', 'আটা'), align: 'right' };
       const cTotK: DocColumnLeaf = { key: 'tk', label: colLabel('tk', 'কার্নেল'), align: 'right' };
-      const cCat: DocColumnLeaf = { key: 'cat', label: colLabel('cat', 'খাতের নাম'), align: 'left' };
+      const cCat: DocColumnLeaf = {
+        key: 'cat',
+        label: colLabel('cat', 'খাতের নাম'),
+        align: 'left',
+        wrapText: true,
+      };
 
       const columns: DocColumnGroup[] = [
         { label: colLabel('cat', 'খাতের নাম'), leaf: cCat },
@@ -633,7 +666,63 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
         cTotA,
         cTotK,
       ];
-      const rows: DocRowData[] = rep.rows.map((r) => ({
+      const repFyEn = bnToEnDigits(rep.fiscalYear || '').trim();
+      const repFyBounds = getFiscalYearRange(repFyEn, db.officer);
+      const repFyDb: AllocationDatabase = repFyBounds
+        ? {
+            ...db,
+            ministryAllocations: db.ministryAllocations.filter((m) =>
+              isDateInFiscalYear(m.memoDate, repFyEn, db.officer)
+            ),
+            dcAllocations: db.dcAllocations.filter((d) =>
+              isDateInFiscalYear(d.dcMemoDate, repFyEn, db.officer)
+            ),
+            dealerSuballocations: db.dealerSuballocations.filter((s) =>
+              isDateInFiscalYear(s.unoDate, repFyEn, db.officer)
+            ),
+            unoSuballocations: db.unoSuballocations.filter((u) =>
+              isDateInFiscalYear(u.unoDate, repFyEn, db.officer)
+            ),
+            projects: db.projects.filter((p) =>
+              isDateInFiscalYear(p.createdAt, repFyEn, db.officer)
+            ),
+            doIssues: db.doIssues.filter((d) =>
+              isDateInFiscalYear(d.issueDate, repFyEn, db.officer)
+            ),
+            challans: db.challans.filter((c) =>
+              isDateInFiscalYear(c.challanDate, repFyEn, db.officer)
+            ),
+          }
+        : db;
+      const repAllocSummary = buildAllocationSummaryReport(repFyDb, 'ALL');
+      const allocAmountByCat = new Map<string, number>();
+      for (const sr of repAllocSummary.rows) {
+        const hasAlloc = Math.max(
+          sr.ministryQty,
+          sr.dcQty ?? 0,
+          sr.subQty,
+          sr.projectQty,
+          sr.doQty
+        );
+        allocAmountByCat.set(sr.category, hasAlloc);
+      }
+
+      const activeRepRows = rep.rows.filter((r) => {
+        const distSum =
+          r.cumulativeRice + r.cumulativeWheat + r.cumulativeAtta + r.cumulativeKernel;
+        const allocSum = allocAmountByCat.get(r.category) ?? 0;
+        return distSum > 0.0001 || allocSum > 0.0001;
+      });
+      const zeroAllocCategories = rep.rows
+        .filter((r) => {
+          const distSum =
+            r.cumulativeRice + r.cumulativeWheat + r.cumulativeAtta + r.cumulativeKernel;
+          const allocSum = allocAmountByCat.get(r.category) ?? 0;
+          return distSum <= 0.0001 && allocSum <= 0.0001;
+        })
+        .map((r) => r.categoryBn);
+
+      const rows: DocRowData[] = activeRepRows.map((r) => ({
         id: r.category,
         cells: {
           cat: r.categoryBn,
@@ -670,33 +759,66 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
           tk: formatBnQty(rep.totals.cumulativeKernel),
         },
       };
+      const isPortraitDist = template.orientation === 'portrait';
+      const portraitColWidths = (() => {
+        const qtyKeys = ['pr', 'pw', 'pa', 'pk', 'cr', 'cw', 'ca', 'ck', 'tr', 'tw', 'ta', 'tk'];
+        const leafLabelMap = new Map(leaves.map((l) => [l.key, l.label]));
+        const weights = qtyKeys.map((k) => {
+          let maxLen = (leafLabelMap.get(k) || '').length;
+          for (const r of rows) {
+            const len = String(r.cells[k] ?? '').length;
+            if (len > maxLen) maxLen = len;
+          }
+          const totLen = String(totalRow.values[k] ?? '').length;
+          if (totLen > maxLen) maxLen = totLen;
+          return Math.max(5, maxLen);
+        });
+        const serialPct = 3.8;
+        const catPct = 9.6;
+        const remainingPct = 100 - serialPct - catPct;
+        const minQtyPct = 6.4;
+        const extraBudget = Math.max(0, remainingPct - minQtyPct * qtyKeys.length);
+        const minW = Math.min(...weights);
+        const extraWeights = weights.map((w) => Math.max(0, w - minW) + 0.5);
+        const extraSum = extraWeights.reduce((acc, v) => acc + v, 0) || 1;
+        const qtyPcts = extraWeights.map((ew) => minQtyPct + (ew / extraSum) * extraBudget);
+        const rounded = qtyPcts.map((p) => Number(p.toFixed(2)));
+        const diff = Number((remainingPct - rounded.reduce((a, b) => a + b, 0)).toFixed(2));
+        rounded[0] = Number((rounded[0] + diff).toFixed(2));
+        return [`${serialPct}%`, `${catPct}%`, ...rounded.map((p) => `${p}%`)];
+      })();
       return {
-        subjectResolved: `${resolvePlaceholders(template.subject)} (মাস: ${monthName} ${yrBn}, অর্থবছর: ${rep.fiscalYear})`,
+        subjectResolved: resolvePlaceholders(template.subject),
         introResolved: resolvePlaceholders(template.introText),
+        tableTopHeading: `অর্থবছর ${toBnDigits(rep.fiscalYear)} হিসেবে মাস ${monthName} ${yrBn}`,
+        zeroAllocationTitle: 'বরাদ্দ শূন্য',
+        zeroAllocationCategories: zeroAllocCategories,
         columns,
         leaves,
         mergeDepth: 0,
         showSerialCol: true,
         serialColLabel: 'ক্রম',
-        colWidths: [
-          '3.6%',
-          '14.8%',
-          '6.8%',
-          '6.8%',
-          '6.8%',
-          '6.8%',
-          '6.8%',
-          '6.8%',
-          '6.8%',
-          '6.8%',
-          '6.8%',
-          '6.8%',
-          '6.8%',
-          '6.8%',
-        ],
-        tableLayoutFixed: false,
+        colWidths: isPortraitDist
+          ? portraitColWidths
+          : [
+              '3.6%',
+              '14.8%',
+              '6.8%',
+              '6.8%',
+              '6.8%',
+              '6.8%',
+              '6.8%',
+              '6.8%',
+              '6.8%',
+              '6.8%',
+              '6.8%',
+              '6.8%',
+              '6.8%',
+              '6.8%',
+            ],
+        tableLayoutFixed: true,
         rows,
-        totalRow,
+        totalRow: rows.length > 0 ? totalRow : null,
         showRecipientBlock: true,
         showIntroBlock: Boolean(template.introText.trim()),
         showCopyBlock: template.showCopyBlock,
@@ -714,9 +836,29 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
         { key: 'doQty', label: colLabel('doQty', 'ডিও ইস্যু (বিতরণ)'), align: 'right' },
         { key: 'remaining', label: colLabel('remaining', 'অবশিষ্ট / বাকি'), align: 'right' },
       ];
+      const activeSumRows = sum.rows.filter(
+        (r) =>
+          r.ministryQty > 0.0001 ||
+          (r.dcQty ?? 0) > 0.0001 ||
+          r.subQty > 0.0001 ||
+          r.projectQty > 0.0001 ||
+          r.doQty > 0.0001
+      );
+      const zeroSumCategories = sum.rows
+        .filter(
+          (r) =>
+            r.ministryQty <= 0.0001 &&
+            (r.dcQty ?? 0) <= 0.0001 &&
+            r.subQty <= 0.0001 &&
+            r.projectQty <= 0.0001 &&
+            r.doQty <= 0.0001
+        )
+        .map((r) => r.categoryBn);
       return {
         subjectResolved: `${resolvePlaceholders(template.subject)}${selectedFy !== 'ALL' ? ` (অর্থবছর: ${toBnDigits(selectedFy)})` : ' (সকল অর্থবছর)'}`,
         introResolved: resolvePlaceholders(template.introText),
+        zeroAllocationTitle: 'বরাদ্দ শূন্য',
+        zeroAllocationCategories: zeroSumCategories,
         columns: leaves.map((l) => ({ label: l.label, leaf: l })),
         leaves,
         mergeDepth: 0,
@@ -724,7 +866,7 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
         serialColLabel: 'ক্রম',
         colWidths: ['5%', '23%', '8%', '13%', '13%', '13%', '13%', '12%'],
         tableLayoutFixed: true,
-        rows: sum.rows.map((r) => ({
+        rows: activeSumRows.map((r) => ({
           id: r.category,
           cells: {
             cat: r.categoryBn,
@@ -737,17 +879,20 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
           },
           hasSignature: false,
         })),
-        totalRow: {
-          label: template.totalLabel || 'সর্বমোট',
-          labelColSpan: 2,
-          values: {
-            ministry: formatBnQty(sum.totals.ministryQty),
-            dc: formatBnQty(sum.totals.dcQty),
-            sub: formatBnQty(sum.totals.subQty),
-            doQty: formatBnQty(sum.totals.doQty),
-            remaining: formatBnQty(sum.totals.unissuedQty),
-          },
-        },
+        totalRow:
+          activeSumRows.length > 0
+            ? {
+                label: template.totalLabel || 'সর্বমোট',
+                labelColSpan: 2,
+                values: {
+                  ministry: formatBnQty(sum.totals.ministryQty),
+                  dc: formatBnQty(sum.totals.dcQty),
+                  sub: formatBnQty(sum.totals.subQty),
+                  doQty: formatBnQty(sum.totals.doQty),
+                  remaining: formatBnQty(sum.totals.unissuedQty),
+                },
+              }
+            : null,
         kpiBoxes: [
           {
             label: 'মোট মন্ত্রণালয় বরাদ্দ',
@@ -969,8 +1114,8 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
         showSerialCol: false,
         serialColLabel: 'ক্রমিক',
         colWidths: includeKernel
-          ? ['8%', '4%', '10%', '16%', '6%', '8%', '8%', '8%', '8%', '9%', '8%', '7%']
-          : ['10%', '5%', '12%', '19%', '7%', '9%', '9%', '10%', '10%', '9%'],
+          ? ['8%', '4.5%', '9%', '15%', '6.5%', '8%', '8%', '8%', '8%', '8.5%', '9%', '7.5%']
+          : ['10%', '5%', '11%', '18%', '7%', '9.5%', '9.5%', '10%', '11%', '9%'],
         tableLayoutFixed: true,
         footerLayout: 'sign_above_copy',
         rows: rowComputed.map(
@@ -1097,7 +1242,7 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
           mergeDepth: 0,
           showSerialCol: false,
           serialColLabel: 'ক্রমিক',
-          colWidths: ['5%', '12%', '17%', '9%', '10%', '9%', '10%', '11%', '9%', '8%'],
+          colWidths: ['5%', '11%', '17%', '8.5%', '10%', '9.5%', '10%', '11.5%', '9.5%', '8%'],
           tableLayoutFixed: true,
           footerLayout: 'sign_above_copy',
           rows: rowComputed.map(({ r, openingStock, grossRice, effQty, effAmount, effTax, comment }, i) => ({
@@ -1274,7 +1419,11 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
           const my = parseMonthYear(d.issueDate);
           return Boolean(my && my.year === year && my.month === month0);
         })
-        .sort((a, b) => a.issueDate.localeCompare(b.issueDate));
+        .sort((a, b) => {
+          const doCmp = compareDoSerial(a.doNo, b.doNo);
+          if (doCmp !== 0) return doCmp;
+          return (a.issueDate || '').localeCompare(b.issueDate || '');
+        });
 
       const selectedSet = new Set(doIssueCols);
       const allIssueLeaves: DocColumnLeaf[] = DO_ISSUE_COLUMN_DEFS.filter((def) =>
@@ -1285,7 +1434,7 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
         align:
           def.key === 'qty'
             ? 'right'
-            : def.key === 'doNo' || def.key === 'issueDate' || def.key === 'signature'
+            : def.key === 'doNo' || def.key === 'issueDate' || def.key === 'lsd' || def.key === 'signature'
               ? 'center'
               : 'left',
         isSignature: def.key === 'signature',
@@ -1355,6 +1504,7 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
             cells: {
               doNo: toBnDigits(d.doNo),
               issueDate: formatBnDate(d.issueDate),
+              lsd: resolveDoLsdName(d, db.ministryAllocations),
               category: d.category,
               union: d.unionName || '—',
               recipient: d.recipientName,
@@ -1645,7 +1795,10 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
           showIntroBlock: reportPayload.showIntroBlock,
           showCopyBlock: reportPayload.showCopyBlock,
           showOfficerSignatureBlock: true,
-          compactSinglePage: activeReportId === 'monthly-dist' && currentOrientation === 'portrait',
+          compactSinglePage: activeReportId === 'monthly-dist',
+          tableTopHeading: reportPayload.tableTopHeading,
+          zeroAllocationTitle: reportPayload.zeroAllocationTitle,
+          zeroAllocationCategories: reportPayload.zeroAllocationCategories,
         },
       });
       const res = onSaveArchive(archiveInput);
@@ -1795,35 +1948,107 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
             )}
 
             {showMonthYearRow && (
-              <div className="grid grid-cols-2 gap-2.5">
-                <div>
-                  <label className="block text-[11px] font-bold text-slate-600 mb-1">মাস</label>
-                  <select
-                    value={month0}
-                    onChange={(e) => setMonth0(Number(e.target.value))}
-                    className="w-full min-h-[42px] rounded-xl border border-slate-300 px-3 py-1.5 bg-white font-bold"
-                  >
-                    {BENGALI_MONTHS.map((m, idx) => (
-                      <option key={m} value={idx}>
-                        {m}
-                      </option>
-                    ))}
-                  </select>
+              <div className="space-y-2.5">
+                <div className="grid grid-cols-2 gap-2.5">
+                  <div>
+                    <label className="block text-[11px] font-bold text-slate-600 mb-1">মাস</label>
+                    <select
+                      value={month0}
+                      onChange={(e) => setMonth0(Number(e.target.value))}
+                      className="w-full min-h-[42px] rounded-xl border border-slate-300 px-3 py-1.5 bg-white font-bold"
+                    >
+                      {BENGALI_MONTHS.map((m, idx) => (
+                        <option key={m} value={idx}>
+                          {m}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-bold text-slate-600 mb-1">বছর</label>
+                    <select
+                      value={year}
+                      onChange={(e) => setYear(Number(e.target.value))}
+                      className="w-full min-h-[42px] rounded-xl border border-slate-300 px-3 py-1.5 bg-white font-bold"
+                    >
+                      {yearOptions.map((y) => (
+                        <option key={y} value={y}>
+                          {toBnDigits(y)}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
                 </div>
-                <div>
-                  <label className="block text-[11px] font-bold text-slate-600 mb-1">বছর</label>
-                  <select
-                    value={year}
-                    onChange={(e) => setYear(Number(e.target.value))}
-                    className="w-full min-h-[42px] rounded-xl border border-slate-300 px-3 py-1.5 bg-white font-bold"
-                  >
-                    {yearOptions.map((y) => (
-                      <option key={y} value={y}>
-                        {toBnDigits(y)}
-                      </option>
-                    ))}
-                  </select>
-                </div>
+                {activeReportId === 'monthly-dist' && monthlyDistPreview && onUpdateOfficer && (
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200 bg-slate-50/70 px-3 py-2">
+                    <div className="text-[11px] text-slate-700 font-semibold">
+                      <span>পূর্ববর্তী ক্রমপুঞ্জিত কার্নেল সমন্বয় ({monthlyDistPreview.fiscalYear})</span>
+                      <span className="ml-2 text-slate-500">
+                        · বর্তমান মাস: {formatBnQty(monthlyDistPreview.totals.currentKernel)} · মোট ক্রমপুঞ্জিত: {formatBnQty(monthlyDistPreview.totals.cumulativeKernel)} মে.টন
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      <input
+                        type="text"
+                        inputMode="decimal"
+                        value={
+                          prevKernelDraft !== null
+                            ? prevKernelDraft
+                            : db.officer?.monthlyDistPrevKernelByFy &&
+                                Object.prototype.hasOwnProperty.call(
+                                  db.officer.monthlyDistPrevKernelByFy,
+                                  monthlyDistPreview.fiscalYear
+                                )
+                              ? String(db.officer.monthlyDistPrevKernelByFy[monthlyDistPreview.fiscalYear])
+                              : String(monthlyDistPreview.totals.previousKernel)
+                        }
+                        onFocus={(e) => setPrevKernelDraft(e.target.value)}
+                        onChange={(e) => {
+                          const raw = e.target.value;
+                          setPrevKernelDraft(raw);
+                          const trimmed = raw.trim();
+                          if (trimmed === '' || /[.\u0964]$/.test(trimmed)) return;
+                          const nextMap = { ...(db.officer?.monthlyDistPrevKernelByFy || {}) };
+                          nextMap[monthlyDistPreview.fiscalYear] = Math.max(0, round3(parseNum(trimmed)));
+                          onUpdateOfficer({ monthlyDistPrevKernelByFy: nextMap });
+                        }}
+                        onBlur={() => {
+                          if (prevKernelDraft !== null) {
+                            const trimmed = prevKernelDraft.trim();
+                            const nextMap = { ...(db.officer?.monthlyDistPrevKernelByFy || {}) };
+                            if (trimmed === '') {
+                              delete nextMap[monthlyDistPreview.fiscalYear];
+                            } else {
+                              nextMap[monthlyDistPreview.fiscalYear] = Math.max(0, round3(parseNum(trimmed)));
+                            }
+                            onUpdateOfficer({ monthlyDistPrevKernelByFy: nextMap });
+                            setPrevKernelDraft(null);
+                          }
+                        }}
+                        className="w-28 min-h-[34px] rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-right text-xs font-bold text-slate-900"
+                        aria-label="পূর্ববর্তী ক্রমপুঞ্জিত কার্নেল"
+                      />
+                      {db.officer?.monthlyDistPrevKernelByFy &&
+                        Object.prototype.hasOwnProperty.call(
+                          db.officer.monthlyDistPrevKernelByFy,
+                          monthlyDistPreview.fiscalYear
+                        ) && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setPrevKernelDraft(null);
+                              const nextMap = { ...(db.officer?.monthlyDistPrevKernelByFy || {}) };
+                              delete nextMap[monthlyDistPreview.fiscalYear];
+                              onUpdateOfficer({ monthlyDistPrevKernelByFy: nextMap });
+                            }}
+                            className="min-h-[34px] rounded-lg border border-slate-300 bg-white hover:bg-slate-100 px-2.5 py-1 text-[11px] font-bold text-slate-700 cursor-pointer"
+                          >
+                            রিসেট
+                          </button>
+                        )}
+                    </div>
+                  </div>
+                )}
               </div>
             )}
 
@@ -2033,7 +2258,10 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
           showIntroBlock={reportPayload.showIntroBlock}
           showCopyBlock={reportPayload.showCopyBlock}
           showOfficerSignatureBlock={true}
-          compactSinglePage={activeReportId === 'monthly-dist' && currentOrientation === 'portrait'}
+          compactSinglePage={activeReportId === 'monthly-dist'}
+          tableTopHeading={reportPayload.tableTopHeading}
+          zeroAllocationTitle={reportPayload.zeroAllocationTitle}
+          zeroAllocationCategories={reportPayload.zeroAllocationCategories}
           pdfFileName={`${activeReportId}-${new Date().toISOString().slice(0, 10)}.pdf`}
           onEditTemplate={() => onEditTemplate(activeReportId)}
         />

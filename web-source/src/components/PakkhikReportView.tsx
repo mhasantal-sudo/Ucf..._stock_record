@@ -1,7 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import html2canvas from 'html2canvas-pro';
 import { jsPDF } from 'jspdf';
-import { Download, Edit3, FileText, Lock, Printer, ZoomIn, ZoomOut } from 'lucide-react';
+import { Download, Edit3, FileText, Lock, Printer } from 'lucide-react';
 import {
   DEFAULT_LSD_SETTINGS,
   REPORT_TEMPLATE_CATALOG,
@@ -16,6 +16,7 @@ import {
   type SaveArchiveResult,
 } from '../shared/officialArchiveUtils';
 import { PakkhikA4Pages } from './PakkhikA4Pages';
+import { FIXED_REPORT_ZOOM_PCT } from './ReportZoomFrame';
 
 interface PakkhikReportViewProps {
   db: AllocationDatabase;
@@ -67,21 +68,6 @@ export const PakkhikReportView: React.FC<PakkhikReportViewProps> = ({
   const isLandscape = template.orientation === 'landscape';
   const pageWidthPx = isLandscape ? 1123 : 794;
   const pageHeightPx = isLandscape ? 794 : 1123;
-
-  const [zoomPct, setZoomPct] = useState<number>(() => {
-    if (typeof window !== 'undefined' && window.innerWidth < 640) {
-      return isLandscape ? 52 : 54;
-    }
-    return isLandscape ? 88 : 96;
-  });
-
-  useEffect(() => {
-    if (typeof window !== 'undefined' && window.innerWidth < 640) {
-      setZoomPct(isLandscape ? 52 : 54);
-    } else {
-      setZoomPct(isLandscape ? 88 : 96);
-    }
-  }, [isLandscape]);
 
   const pagesContainerRef = useRef<HTMLDivElement>(null);
   const [pageCount, setPageCount] = useState(1);
@@ -226,28 +212,6 @@ export const PakkhikReportView: React.FC<PakkhikReportViewProps> = ({
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
-            <div className="flex items-center border border-slate-200 rounded-lg bg-slate-50 px-1.5 py-1 gap-1">
-              <button
-                type="button"
-                onClick={() => setZoomPct((z) => Math.max(40, z - 10))}
-                className="p-1 rounded hover:bg-white text-slate-700 cursor-pointer"
-                title="ছোট করুন"
-              >
-                <ZoomOut className="h-3.5 w-3.5" />
-              </button>
-              <span className="text-[11px] font-bold text-slate-700 w-10 text-center tabular-nums">
-                {toBnDigits(zoomPct)}%
-              </span>
-              <button
-                type="button"
-                onClick={() => setZoomPct((z) => Math.min(115, z + 10))}
-                className="p-1 rounded hover:bg-white text-slate-700 cursor-pointer"
-                title="বড় করুন"
-              >
-                <ZoomIn className="h-3.5 w-3.5" />
-              </button>
-            </div>
-
             <button
               type="button"
               onClick={onEditTemplate}
@@ -344,7 +308,7 @@ export const PakkhikReportView: React.FC<PakkhikReportViewProps> = ({
           inspectionBookNo,
           reportData,
         }}
-        zoomPct={zoomPct}
+        zoomPct={FIXED_REPORT_ZOOM_PCT}
         pagesContainerRef={pagesContainerRef}
         onPageCountChange={setPageCount}
       />

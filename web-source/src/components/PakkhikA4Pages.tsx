@@ -3,6 +3,7 @@ import type { LsdCommodity } from '../types/allocation';
 import { formatBnDate, formatBnQty, toBnDigits } from '../shared/bnUtils';
 import type { FrozenPakkhikPayload } from '../shared/officialArchiveUtils';
 import { OfficialDualLogoHeader } from './OfficialDualLogoHeader';
+import { FIXED_REPORT_ZOOM_PCT, ReportZoomFrame } from './ReportZoomFrame';
 
 const MM_TO_PX = 96 / 25.4;
 
@@ -70,7 +71,8 @@ type PageBlock =
     }
   | { kind: 'combined-table' }
   | { kind: 'bag-table' }
-  | { kind: 'footer-block' };
+  | { kind: 'footer-sig' }
+  | { kind: 'footer-copy' };
 
 interface PaginatedPage {
   pageNumber: number;
@@ -87,7 +89,7 @@ export interface PakkhikA4PagesProps {
 
 export const PakkhikA4Pages: React.FC<PakkhikA4PagesProps> = ({
   data,
-  zoomPct = 92,
+  zoomPct = FIXED_REPORT_ZOOM_PCT,
   pagesContainerRef,
   onPageCountChange,
 }) => {
@@ -117,7 +119,14 @@ export const PakkhikA4Pages: React.FC<PakkhikA4PagesProps> = ({
   const padLeftPx = Math.round(clampMm(template.marginLeftMm, 10) * MM_TO_PX);
   const contentWidthPx = pageWidthPx - padLeftPx - padRightPx;
 
-  const fontPt = Math.max(8, Math.min(13, Number(template.fontSizePt) || 10));
+  const baseFontPt = Math.max(7, Math.min(15, Number(template.fontSizePt) || 10));
+  const reportScale = Math.max(70, Math.min(150, officer.reportFontScale ?? 100)) / 100;
+  const tableScale = Math.max(70, Math.min(150, officer.tableFontScale ?? 100)) / 100;
+  const fontPt = Math.max(6, Math.min(18, Math.round(baseFontPt * reportScale * 10) / 10));
+  const tableFontPt = Math.max(
+    6,
+    Math.min(18, Math.round(Math.max(6.5, baseFontPt - 0.5) * tableScale * 10) / 10)
+  );
   const sigHeight = Math.max(20, Math.min(90, Number(template.signatureHeightPx) || 38));
   const sigSrc = (officer.signatureImageUrl || '').trim();
 
@@ -193,7 +202,27 @@ export const PakkhikA4Pages: React.FC<PakkhikA4PagesProps> = ({
     return out;
   }, [reportData]);
 
+  const copyLines = useMemo(
+    () =>
+      (template.copyList || '')
+        .split('\n')
+        .map((l) => l.trim())
+        .filter(Boolean),
+    [template.copyList]
+  );
+  const hasCopyBlock = Boolean(template.showCopyBlock && copyLines.length > 0);
+
   const measureRootRef = useRef<HTMLDivElement>(null);
+  const localPagesHostRef = useRef<HTMLDivElement>(null);
+  const overflowFixCountRef = useRef<number>(0);
+
+  const setPagesHostRef = (node: HTMLDivElement | null) => {
+    localPagesHostRef.current = node;
+    if (pagesContainerRef) {
+      (pagesContainerRef as React.MutableRefObject<HTMLDivElement | null>).current = node;
+    }
+  };
+
   const [pages, setPages] = useState<PaginatedPage[]>([
     {
       pageNumber: 1,
@@ -211,7 +240,8 @@ export const PakkhikA4Pages: React.FC<PakkhikA4PagesProps> = ({
           : []),
         { kind: 'combined-table' },
         { kind: 'bag-table' },
-        { kind: 'footer-block' },
+        { kind: 'footer-sig' },
+        ...(hasCopyBlock ? [{ kind: 'footer-copy' as const }] : []),
       ],
     },
   ]);
@@ -220,20 +250,29 @@ export const PakkhikA4Pages: React.FC<PakkhikA4PagesProps> = ({
     const root = measureRootRef.current;
     if (!root) return;
 
-    const getH = (sel: string, fallback = 0) => {
+    const outerH = (sel: string, fallback = 0) => {
       const el = root.querySelector(sel) as HTMLElement | null;
-      return el ? Math.ceil(el.getBoundingClientRect().height) : fallback;
+      if (!el) return fallback;
+      const rect = el.getBoundingClientRect();
+      const cs = window.getComputedStyle(el);
+      const mt = parseFloat(cs.marginTop || '0') || 0;
+      const mb = parseFloat(cs.marginBottom || '0') || 0;
+      return Math.ceil(rect.height + mt + mb);
     };
 
-    const docHeaderH = getH('[data-m="doc-header"]', 230);
-    const theadH = getH('[data-m="commodity-thead"]', 62) + 28;
-    const contLabelH = 26;
-    const combinedH = getH('[data-m="combined-table"]', 120) + 14;
-    const bagH = getH('[data-m="bag-table"]', 110) + 14;
-    const footerH = getH('[data-m="footer-block"]', 240) + 12;
-    const pageFooterH = getH('[data-m="page-footer"]', 24) + 10;
+    overflowFixCountRef.current = 0;
 
-    const totalAvailH = pageHeightPx - padTopPx - padBottomPx - pageFooterH - 8;
+    const docHeaderH = outerH('[data-m="doc-header"]', 230);
+    const contTableTitleH = outerH('[data-m="cont-table-title"]', 22);
+    const theadH = outerH('[data-m="commodity-thead"]', 62) + contTableTitleH;
+    const contLabelH = 26;
+    const combinedH = outerH('[data-m="combined-table"]', 120) + 6;
+    const bagH = outerH('[data-m="bag-table"]', 110) + 6;
+    const footerSigH = outerH('[data-m="footer-sig"]', 90) + 4;
+    const footerCopyH = hasCopyBlock ? outerH('[data-m="footer-copy"]', 150) + 4 : 0;
+    const pageFooterH = outerH('[data-m="page-footer"]', 26) + 8;
+
+    const totalAvailH = Math.max(200, pageHeightPx - padTopPx - padBottomPx - pageFooterH - 22);
 
     const rowHeights = new Map<string, number>();
     root.querySelectorAll('[data-m-row]').forEach((el) => {
@@ -326,10 +365,19 @@ export const PakkhikA4Pages: React.FC<PakkhikA4PagesProps> = ({
       curUsed += bagH;
     }
 
-    if (curUsed + footerH > curLimit && curBlocks.length > 0) {
+    if (curUsed + footerSigH > curLimit && curBlocks.length > 0) {
       flushPage();
     }
-    curBlocks.push({ kind: 'footer-block' });
+    curBlocks.push({ kind: 'footer-sig' });
+    curUsed += footerSigH;
+
+    if (hasCopyBlock) {
+      if (curUsed + footerCopyH > curLimit && curBlocks.length > 0) {
+        flushPage();
+      }
+      curBlocks.push({ kind: 'footer-copy' });
+      curUsed += footerCopyH;
+    }
 
     if (curBlocks.length > 0) {
       builtPages.push({
@@ -340,22 +388,105 @@ export const PakkhikA4Pages: React.FC<PakkhikA4PagesProps> = ({
     }
 
     setPages(builtPages);
-    onPageCountChange?.(builtPages.length);
   }, [
     reportData,
     flatCommodityRows,
+    hasCopyBlock,
     pageHeightPx,
     padTopPx,
     padBottomPx,
     contentWidthPx,
     fontPt,
+    tableFontPt,
     sigHeight,
     memoNo,
     inspectionBookNo,
     template,
     fontReadyTick,
-    onPageCountChange,
   ]);
+
+  useLayoutEffect(() => {
+    const host = localPagesHostRef.current;
+    if (!host || pages.length === 0) return;
+    if (overflowFixCountRef.current >= 24) return;
+
+    for (let pIdx = 0; pIdx < pages.length; pIdx++) {
+      const page = pages[pIdx];
+      const bodyEl = host.querySelector(`[data-pakkhik-body="${page.pageNumber}"]`) as HTMLElement | null;
+      const contentEl = host.querySelector(`[data-pakkhik-content="${page.pageNumber}"]`) as HTMLElement | null;
+      if (!bodyEl || !contentEl) continue;
+
+      const bodyPadBottom = parseFloat(window.getComputedStyle(bodyEl).paddingBottom || '0') || 0;
+      const maxAllowedH = bodyEl.clientHeight - bodyPadBottom - 6;
+      if (maxAllowedH <= 40 || contentEl.offsetHeight <= maxAllowedH) continue;
+
+      const nextPages = pages.map((p) => ({
+        ...p,
+        blocks: p.blocks.map((b) =>
+          b.kind === 'commodity-table' ? { ...b, rows: [...b.rows] } : { ...b }
+        ),
+      }));
+
+      const curBlocks = nextPages[pIdx].blocks;
+      if (curBlocks.length > 1) {
+        const movedBlock = curBlocks.pop()!;
+        if (pIdx + 1 < nextPages.length) {
+          nextPages[pIdx + 1].blocks.unshift(movedBlock);
+        } else {
+          nextPages.push({
+            pageNumber: nextPages.length + 1,
+            hasDocHeader: false,
+            blocks: [movedBlock],
+          });
+        }
+      } else if (
+        curBlocks.length === 1 &&
+        curBlocks[0].kind === 'commodity-table' &&
+        curBlocks[0].rows.length > 1
+      ) {
+        const tblBlk = curBlocks[0];
+        const movedRow = tblBlk.rows.pop()!;
+        const nextFirst = pIdx + 1 < nextPages.length ? nextPages[pIdx + 1].blocks[0] : null;
+        if (nextFirst && nextFirst.kind === 'commodity-table' && nextFirst.commodity === tblBlk.commodity) {
+          nextFirst.rows.unshift(movedRow);
+          if (movedRow.kind === 'sector-header') {
+            nextFirst.continuedSectorLabel = undefined;
+          }
+        } else {
+          const contSec =
+            movedRow.kind === 'item' || movedRow.kind === 'subtotal'
+              ? movedRow.sectorLabel
+              : undefined;
+          const newBlk: PageBlock = {
+            kind: 'commodity-table',
+            commodity: tblBlk.commodity,
+            continued: true,
+            continuedSectorLabel: contSec,
+            rows: [movedRow],
+          };
+          if (pIdx + 1 < nextPages.length) {
+            nextPages[pIdx + 1].blocks.unshift(newBlk);
+          } else {
+            nextPages.push({
+              pageNumber: nextPages.length + 1,
+              hasDocHeader: false,
+              blocks: [newBlk],
+            });
+          }
+        }
+      } else {
+        continue;
+      }
+
+      overflowFixCountRef.current += 1;
+      setPages(nextPages.map((p, idx) => ({ ...p, pageNumber: idx + 1 })));
+      return;
+    }
+  }, [pages]);
+
+  useEffect(() => {
+    onPageCountChange?.(pages.length);
+  }, [pages.length, onPageCountChange]);
 
   const renderDocHeader = (isMeasure = false) => (
     <div {...(isMeasure ? { 'data-m': 'doc-header' } : {})} className="text-slate-950 font-nikosh">
@@ -445,22 +576,22 @@ export const PakkhikA4Pages: React.FC<PakkhikA4PagesProps> = ({
   const renderCommodityTableHeader = (isMeasure = false) => (
     <thead {...(isMeasure ? { 'data-m': 'commodity-thead' } : {})}>
       <tr>
-        <th rowSpan={2} style={{ width: '5%' }}>ক্রঃ</th>
-        <th rowSpan={2} style={{ width: '7%' }}>গোডাউন</th>
-        <th rowSpan={2} style={{ width: '21%' }}>খামাল নং</th>
-        <th rowSpan={2} style={{ width: '6%' }}>পণ্য</th>
+        <th rowSpan={2} style={{ width: '4.5%' }}>ক্রঃ</th>
+        <th rowSpan={2} style={{ width: '6%' }}>গোডাউন</th>
+        <th rowSpan={2} style={{ width: '18%' }}>খামাল নং</th>
+        <th rowSpan={2} style={{ width: '5.5%' }}>পণ্য</th>
         <th colSpan={2}>রেকর্ড সূত্রে মজুদ</th>
         <th colSpan={2}>যাচাই অন্তে প্রাপ্ত মজুদ</th>
-        <th colSpan={2}>গুদাম ঘাটতি</th>
-        <th rowSpan={2} style={{ width: '11%' }}>মন্তব্য</th>
+        <th colSpan={2}>গরমিল</th>
+        <th rowSpan={2} style={{ width: '12.5%' }}>মন্তব্য</th>
       </tr>
       <tr>
-        <th style={{ width: '7.5%' }}>বস্তা</th>
-        <th style={{ width: '9%' }}>পরিমাণ</th>
-        <th style={{ width: '7.5%' }}>বস্তা</th>
-        <th style={{ width: '9%' }}>পরিমাণ</th>
-        <th style={{ width: '6%' }}>বস্তা</th>
-        <th style={{ width: '8%' }}>পরিমাণ</th>
+        <th style={{ width: '6.5%' }}>বস্তা</th>
+        <th style={{ width: '12%' }}>পরিমাণ</th>
+        <th style={{ width: '6.5%' }}>বস্তা</th>
+        <th style={{ width: '12%' }}>পরিমাণ</th>
+        <th style={{ width: '5.5%' }}>বস্তা</th>
+        <th style={{ width: '11%' }}>পরিমাণ</th>
       </tr>
     </thead>
   );
@@ -479,18 +610,18 @@ export const PakkhikA4Pages: React.FC<PakkhikA4PagesProps> = ({
     if (row.kind === 'item') {
       return (
         <tr key={row.id} {...mAttr}>
-          <td className="text-center tabular-nums">{pad2Bn(row.serial)}</td>
-          <td className="text-center tabular-nums">{toBnDigits(row.godownNo)}</td>
+          <td className="text-center tabular-nums whitespace-nowrap">{pad2Bn(row.serial)}</td>
+          <td className="text-center tabular-nums whitespace-nowrap">{toBnDigits(row.godownNo)}</td>
           <td className="text-center whitespace-pre-line leading-tight">
             {toBnDigits(row.khamarNo)}
           </td>
-          <td className="text-center">{row.commodity}</td>
-          <td className="text-center tabular-nums">{toBnDigits(row.recordBags)}</td>
-          <td className="text-center tabular-nums">{formatBnQty(row.recordQty)}</td>
-          <td className="text-center tabular-nums">{toBnDigits(row.verifiedBags)}</td>
-          <td className="text-center tabular-nums">{formatBnQty(row.verifiedQty)}</td>
-          <td className="text-center tabular-nums">-</td>
-          <td className="text-center tabular-nums">{formatBnQty(row.shortfallQty)}</td>
+          <td className="text-center whitespace-nowrap">{row.commodity}</td>
+          <td className="text-center tabular-nums whitespace-nowrap px-1">{toBnDigits(row.recordBags)}</td>
+          <td className="text-center tabular-nums whitespace-nowrap px-1">{formatBnQty(row.recordQty)}</td>
+          <td className="text-center tabular-nums whitespace-nowrap px-1">{toBnDigits(row.verifiedBags)}</td>
+          <td className="text-center tabular-nums whitespace-nowrap px-1">{formatBnQty(row.verifiedQty)}</td>
+          <td className="text-center tabular-nums whitespace-nowrap px-1">-</td>
+          <td className="text-center tabular-nums whitespace-nowrap px-1">{formatBnQty(row.shortfallQty)}</td>
           <td className="text-center">{toBnDigits(row.comment)}</td>
         </tr>
       );
@@ -501,12 +632,12 @@ export const PakkhikA4Pages: React.FC<PakkhikA4PagesProps> = ({
           <td colSpan={4} className="text-right pr-2">
             উপ-মোট ({toBnDigits(row.sectorLabel)}) =
           </td>
-          <td className="text-center tabular-nums">{toBnDigits(row.recordBags)}</td>
-          <td className="text-center tabular-nums">{formatBnQty(row.recordQty)}</td>
-          <td className="text-center tabular-nums">{toBnDigits(row.verifiedBags)}</td>
-          <td className="text-center tabular-nums">{formatBnQty(row.verifiedQty)}</td>
-          <td className="text-center tabular-nums">-</td>
-          <td className="text-center tabular-nums">{formatBnQty(row.shortfallQty)}</td>
+          <td className="text-center tabular-nums whitespace-nowrap px-1">{toBnDigits(row.recordBags)}</td>
+          <td className="text-center tabular-nums whitespace-nowrap px-1">{formatBnQty(row.recordQty)}</td>
+          <td className="text-center tabular-nums whitespace-nowrap px-1">{toBnDigits(row.verifiedBags)}</td>
+          <td className="text-center tabular-nums whitespace-nowrap px-1">{formatBnQty(row.verifiedQty)}</td>
+          <td className="text-center tabular-nums whitespace-nowrap px-1">-</td>
+          <td className="text-center tabular-nums whitespace-nowrap px-1">{formatBnQty(row.shortfallQty)}</td>
           <td className="text-center" />
         </tr>
       );
@@ -516,72 +647,72 @@ export const PakkhikA4Pages: React.FC<PakkhikA4PagesProps> = ({
         <td colSpan={4} className="text-right pr-2">
           মোট ({row.commodity}) =
         </td>
-        <td className="text-center tabular-nums">{toBnDigits(row.recordBags)}</td>
-        <td className="text-center tabular-nums">{formatBnQty(row.recordQty)}</td>
-        <td className="text-center tabular-nums">{toBnDigits(row.verifiedBags)}</td>
-        <td className="text-center tabular-nums">{formatBnQty(row.verifiedQty)}</td>
-        <td className="text-center tabular-nums">-</td>
-        <td className="text-center tabular-nums">{formatBnQty(row.shortfallQty)}</td>
+        <td className="text-center tabular-nums whitespace-nowrap px-1">{toBnDigits(row.recordBags)}</td>
+        <td className="text-center tabular-nums whitespace-nowrap px-1">{formatBnQty(row.recordQty)}</td>
+        <td className="text-center tabular-nums whitespace-nowrap px-1">{toBnDigits(row.verifiedBags)}</td>
+        <td className="text-center tabular-nums whitespace-nowrap px-1">{formatBnQty(row.verifiedQty)}</td>
+        <td className="text-center tabular-nums whitespace-nowrap px-1">-</td>
+        <td className="text-center tabular-nums whitespace-nowrap px-1">{formatBnQty(row.shortfallQty)}</td>
         <td className="text-center" />
       </tr>
     );
   };
 
   const renderCombinedTable = (isMeasure = false) => (
-    <div {...(isMeasure ? { 'data-m': 'combined-table' } : {})} className="mt-3">
+    <div {...(isMeasure ? { 'data-m': 'combined-table' } : {})} className="mt-2.5">
       <div style={{ fontSize: `${fontPt}pt` }} className="font-bold mb-1">
         (সকল শস্যের সমন্বিত যোগফল)
       </div>
       <table
         className="official-table"
-        style={{ fontSize: `${Math.max(8, fontPt - 0.5)}pt`, tableLayout: 'fixed' }}
+        style={{ fontSize: `${tableFontPt}pt`, tableLayout: 'fixed' }}
       >
         <thead>
           <tr>
-            <th rowSpan={2} style={{ width: '28%' }}>শস্যের বিবরণ</th>
+            <th rowSpan={2} style={{ width: '23%' }}>শস্যের বিবরণ</th>
             <th colSpan={2}>রেকর্ড সূত্রে মজুদ</th>
             <th colSpan={2}>যাচাই অন্তে প্রাপ্ত মজুদ</th>
-            <th colSpan={2}>গুদাম ঘাটতি</th>
+            <th colSpan={2}>গরমিল</th>
             <th rowSpan={2} style={{ width: '10%' }}>মন্তব্য</th>
           </tr>
           <tr>
-            <th>বস্তা</th>
-            <th>পরিমাণ (মে.টন)</th>
-            <th>বস্তা</th>
-            <th>পরিমাণ (মে.টন)</th>
-            <th>বস্তা</th>
-            <th>পরিমাণ (মে.টন)</th>
+            <th style={{ width: '8%' }}>বস্তা</th>
+            <th style={{ width: '15%' }}>পরিমাণ (মে.টন)</th>
+            <th style={{ width: '8%' }}>বস্তা</th>
+            <th style={{ width: '15%' }}>পরিমাণ (মে.টন)</th>
+            <th style={{ width: '7%' }}>বস্তা</th>
+            <th style={{ width: '14%' }}>পরিমাণ (মে.টন)</th>
           </tr>
         </thead>
         <tbody>
           {reportData.commoditySections.map((sec) => (
             <tr key={`comb-${sec.commodity}`}>
               <td className="text-left font-semibold pl-2">মোট {sec.commodity}</td>
-              <td className="text-center tabular-nums">{toBnDigits(sec.totalRecordBags)}</td>
-              <td className="text-center tabular-nums">{formatBnQty(sec.totalRecordQty)}</td>
-              <td className="text-center tabular-nums">{toBnDigits(sec.totalVerifiedBags)}</td>
-              <td className="text-center tabular-nums">{formatBnQty(sec.totalVerifiedQty)}</td>
-              <td className="text-center tabular-nums">-</td>
-              <td className="text-center tabular-nums">{formatBnQty(sec.totalShortfallQty)}</td>
+              <td className="text-center tabular-nums whitespace-nowrap px-1">{toBnDigits(sec.totalRecordBags)}</td>
+              <td className="text-center tabular-nums whitespace-nowrap px-1">{formatBnQty(sec.totalRecordQty)}</td>
+              <td className="text-center tabular-nums whitespace-nowrap px-1">{toBnDigits(sec.totalVerifiedBags)}</td>
+              <td className="text-center tabular-nums whitespace-nowrap px-1">{formatBnQty(sec.totalVerifiedQty)}</td>
+              <td className="text-center tabular-nums whitespace-nowrap px-1">-</td>
+              <td className="text-center tabular-nums whitespace-nowrap px-1">{formatBnQty(sec.totalShortfallQty)}</td>
               <td className="text-center">-</td>
             </tr>
           ))}
           <tr className="bg-slate-100 font-bold">
             <td className="text-right pr-2">সকল শস্যের সমন্বিত সর্বমোট =</td>
-            <td className="text-center tabular-nums">
+            <td className="text-center tabular-nums whitespace-nowrap px-1">
               {toBnDigits(reportData.grandTotals.recordBags)}
             </td>
-            <td className="text-center tabular-nums">
+            <td className="text-center tabular-nums whitespace-nowrap px-1">
               {formatBnQty(reportData.grandTotals.recordQty)}
             </td>
-            <td className="text-center tabular-nums">
+            <td className="text-center tabular-nums whitespace-nowrap px-1">
               {toBnDigits(reportData.grandTotals.verifiedBags)}
             </td>
-            <td className="text-center tabular-nums">
+            <td className="text-center tabular-nums whitespace-nowrap px-1">
               {formatBnQty(reportData.grandTotals.verifiedQty)}
             </td>
-            <td className="text-center tabular-nums">-</td>
-            <td className="text-center tabular-nums">
+            <td className="text-center tabular-nums whitespace-nowrap px-1">-</td>
+            <td className="text-center tabular-nums whitespace-nowrap px-1">
               {formatBnQty(reportData.grandTotals.shortfallQty)}
             </td>
             <td className="text-center" />
@@ -598,7 +729,7 @@ export const PakkhikA4Pages: React.FC<PakkhikA4PagesProps> = ({
       </div>
       <table
         className="official-table"
-        style={{ fontSize: `${Math.max(8, fontPt - 0.5)}pt`, tableLayout: 'fixed' }}
+        style={{ fontSize: `${tableFontPt}pt`, tableLayout: 'fixed' }}
       >
         <thead>
           <tr>
@@ -653,63 +784,63 @@ export const PakkhikA4Pages: React.FC<PakkhikA4PagesProps> = ({
     </div>
   );
 
-  const renderFooterBlock = (isMeasure = false) => {
-    const defaultOfficer = [
-      officer.officerName,
-      officer.officerDesignation,
-      officer.officerPlace,
-    ]
-      .filter(Boolean)
-      .join('\n');
-    const mainSign = template.signLines.trim() || defaultOfficer;
-    const copySign =
-      template.copySignLines.trim() ||
-      [officer.officerDesignation, officer.officerPlace].filter(Boolean).join('\n');
+  const defaultOfficer = [
+    officer.officerName,
+    officer.officerDesignation,
+    officer.officerPlace,
+  ]
+    .filter(Boolean)
+    .join('\n');
+  const mainSignText = template.signLines.trim() || defaultOfficer;
+  const copySignText =
+    template.copySignLines.trim() ||
+    [officer.officerDesignation, officer.officerPlace].filter(Boolean).join('\n');
 
-    const copyLines = (template.copyList || '')
-      .split('\n')
-      .map((l) => l.trim())
-      .filter(Boolean);
+  const activeMemo = memoNo || template.memoPrefix;
+  const copyMemoStr = (template.copyMemoText || '').trim()
+    ? resolveTokens(template.copyMemoText)
+    : `${template.memoLabel}${toBnDigits(activeMemo)}`;
 
-    const activeMemo = memoNo || template.memoPrefix;
-    const copyMemoStr = (template.copyMemoText || '').trim()
-      ? resolveTokens(template.copyMemoText)
-      : `${template.memoLabel}${toBnDigits(activeMemo)}`;
+  const renderFooterSigBlock = (isMeasure = false) => (
+    <div
+      {...(isMeasure ? { 'data-m': 'footer-sig' } : {})}
+      style={{ fontSize: `${fontPt}pt` }}
+      className="mt-4 font-nikosh text-slate-950"
+    >
+      <div className="flex justify-end">{renderSigBox(mainSignText)}</div>
+    </div>
+  );
 
+  const renderFooterCopyBlock = (isMeasure = false) => {
+    if (!hasCopyBlock) return null;
     return (
       <div
-        {...(isMeasure ? { 'data-m': 'footer-block' } : {})}
+        {...(isMeasure ? { 'data-m': 'footer-copy' } : {})}
         style={{ fontSize: `${fontPt}pt` }}
-        className="mt-6 space-y-5 font-nikosh text-slate-950"
+        className="mt-3.5 space-y-2.5 pt-1.5 font-nikosh text-slate-950"
       >
-        <div className="flex justify-end">{renderSigBox(mainSign)}</div>
-
-        {template.showCopyBlock && copyLines.length > 0 && (
-          <div className="space-y-3 pt-2">
-            {template.showCopyMemo !== false && (
-              <div className="flex justify-between items-baseline">
-                <div>{toBnDigits(copyMemoStr)}</div>
-                <div>
-                  {template.dateLabel} {formatBnDate(reportData.reportDate)} {template.dateSuffix}
-                </div>
-              </div>
-            )}
-
+        {template.showCopyMemo !== false && (
+          <div className="flex justify-between items-baseline border-t border-slate-300 pt-1.5">
+            <div>{toBnDigits(copyMemoStr)}</div>
             <div>
-              <div className="font-bold mb-1">{toBnDigits(template.copyTitle || 'অনুলিপিঃ')}</div>
-              <ol className="list-none space-y-0.5 pl-1">
-                {copyLines.map((line, i) => (
-                  <li key={i}>
-                    {toBnDigits(i + 1)}। {toBnDigits(resolveTokens(line))}
-                  </li>
-                ))}
-              </ol>
+              {template.dateLabel} {formatBnDate(reportData.reportDate)} {template.dateSuffix}
             </div>
-
-            {template.showCopySignature !== false && (
-              <div className="flex justify-end pt-2">{renderSigBox(copySign)}</div>
-            )}
           </div>
+        )}
+
+        <div>
+          <div className="font-bold mb-1">{toBnDigits(template.copyTitle || 'অনুলিপিঃ')}</div>
+          <ol className="list-none space-y-0.5 pl-1">
+            {copyLines.map((line, i) => (
+              <li key={i}>
+                {toBnDigits(i + 1)}। {toBnDigits(resolveTokens(line))}
+              </li>
+            ))}
+          </ol>
+        </div>
+
+        {template.showCopySignature !== false && (
+          <div className="flex justify-end pt-1.5">{renderSigBox(copySignText)}</div>
         )}
       </div>
     );
@@ -732,20 +863,24 @@ export const PakkhikA4Pages: React.FC<PakkhikA4PagesProps> = ({
         className="font-nikosh"
       >
         {renderDocHeader(true)}
+        <div data-m="cont-table-title" style={{ fontSize: `${fontPt}pt` }} className="font-bold mb-1">
+          (চাল) — পূর্বপৃষ্ঠার পর
+        </div>
         <table
           className="official-table"
-          style={{ width: `${contentWidthPx}px`, fontSize: `${Math.max(8, fontPt - 0.5)}pt`, tableLayout: 'fixed' }}
+          style={{ width: `${contentWidthPx}px`, fontSize: `${tableFontPt}pt`, tableLayout: 'fixed' }}
         >
           {renderCommodityTableHeader(true)}
           <tbody>{flatCommodityRows.map((r) => renderFlatRow(r, true))}</tbody>
         </table>
         {renderCombinedTable(true)}
         {renderBagSummaryTable(true)}
-        {renderFooterBlock(true)}
+        {renderFooterSigBlock(true)}
+        {renderFooterCopyBlock(true)}
         <div
           data-m="page-footer"
           style={{ fontSize: `${Math.max(7.5, fontPt - 1.5)}pt` }}
-          className="pt-1.5 border-t border-slate-200 flex justify-between items-center text-slate-500"
+          className="pt-1 border-t border-slate-200 flex justify-between items-center text-slate-500"
         >
           <span>{lsdSettings.lsdName}</span>
           <span>পৃষ্ঠা ১ / ১</span>
@@ -753,19 +888,11 @@ export const PakkhikA4Pages: React.FC<PakkhikA4PagesProps> = ({
       </div>
 
       {/* Visible A4 Pages */}
-      <div className="official-print-scroll-wrap overflow-x-auto pb-2">
+      <ReportZoomFrame naturalWidthPx={pageWidthPx} zoomPct={zoomPct}>
         <div
-          ref={pagesContainerRef}
-          className="official-print-pages-host flex flex-col items-center gap-6 mx-auto"
-          style={{
-            transform: `scale(${zoomPct / 100})`,
-            transformOrigin: 'top center',
-            minWidth: `${Math.round(pageWidthPx * (zoomPct / 100))}px`,
-            marginBottom: `${Math.round(
-              (pages.length * pageHeightPx + Math.max(0, pages.length - 1) * 24) *
-                (zoomPct / 100 - 1)
-            )}px`,
-          }}
+          ref={setPagesHostRef}
+          className="official-print-pages-host flex flex-col items-center gap-6"
+          style={{ width: `${pageWidthPx}px` }}
         >
           {pages.map((page) => (
             <div
@@ -783,55 +910,63 @@ export const PakkhikA4Pages: React.FC<PakkhikA4PagesProps> = ({
                 boxSizing: 'border-box',
               }}
             >
-              <div className="min-h-0 flex-1 overflow-hidden pb-1">
-                {page.hasDocHeader && renderDocHeader(false)}
+              <div
+                data-pakkhik-body={page.pageNumber}
+                className="min-h-0 flex-1 overflow-hidden pb-2.5"
+              >
+                <div data-pakkhik-content={page.pageNumber}>
+                  {page.hasDocHeader && renderDocHeader(false)}
 
-                {reportData.commoditySections.length === 0 && page.hasDocHeader && (
-                  <div className="border border-dashed border-slate-300 rounded-lg py-10 text-center text-xs text-slate-500 my-3">
-                    নির্বাচিত তারিখ ({formatBnDate(reportData.reportDate)}) অনুযায়ী কোনো এলএসডি মজুদ পাওয়া যায়নি।
-                  </div>
-                )}
+                  {reportData.commoditySections.length === 0 && page.hasDocHeader && (
+                    <div className="border border-dashed border-slate-300 rounded-lg py-10 text-center text-xs text-slate-500 my-3">
+                      নির্বাচিত তারিখ ({formatBnDate(reportData.reportDate)}) অনুযায়ী কোনো এলএসডি মজুদ পাওয়া যায়নি।
+                    </div>
+                  )}
 
-                {page.blocks.map((blk, bIdx) => {
-                  if (blk.kind === 'commodity-table') {
-                    return (
-                      <div key={`blk-c-${bIdx}`} className="mb-2.5">
-                        <div style={{ fontSize: `${fontPt}pt` }} className="font-bold mb-1">
-                          ({blk.commodity}){blk.continued ? ' — পূর্বপৃষ্ঠার পর' : ''}
+                  {page.blocks.map((blk, bIdx) => {
+                    if (blk.kind === 'commodity-table') {
+                      return (
+                        <div key={`blk-c-${bIdx}`} className="mb-2">
+                          <div style={{ fontSize: `${fontPt}pt` }} className="font-bold mb-1">
+                            ({blk.commodity}){blk.continued ? ' — পূর্বপৃষ্ঠার পর' : ''}
+                          </div>
+                          <table
+                            className="official-table"
+                            style={{
+                              fontSize: `${tableFontPt}pt`,
+                              tableLayout: 'fixed',
+                            }}
+                          >
+                            {renderCommodityTableHeader(false)}
+                            <tbody>
+                              {blk.continuedSectorLabel && (
+                                <tr className="bg-slate-50/70">
+                                  <td colSpan={11} className="text-left font-bold px-2">
+                                    খাতঃ {toBnDigits(blk.continuedSectorLabel)} (পূর্বপৃষ্ঠার চলমান)
+                                  </td>
+                                </tr>
+                              )}
+                              {blk.rows.map((r) => renderFlatRow(r, false))}
+                            </tbody>
+                          </table>
                         </div>
-                        <table
-                          className="official-table"
-                          style={{
-                            fontSize: `${Math.max(8, fontPt - 0.5)}pt`,
-                            tableLayout: 'fixed',
-                          }}
-                        >
-                          {renderCommodityTableHeader(false)}
-                          <tbody>
-                            {blk.continuedSectorLabel && (
-                              <tr className="bg-slate-50/70">
-                                <td colSpan={11} className="text-left font-bold px-2">
-                                  খাতঃ {toBnDigits(blk.continuedSectorLabel)} (পূর্বপৃষ্ঠার চলমান)
-                                </td>
-                              </tr>
-                            )}
-                            {blk.rows.map((r) => renderFlatRow(r, false))}
-                          </tbody>
-                        </table>
-                      </div>
-                    );
-                  }
-                  if (blk.kind === 'combined-table' && reportData.commoditySections.length > 0) {
-                    return <React.Fragment key={`blk-comb-${bIdx}`}>{renderCombinedTable(false)}</React.Fragment>;
-                  }
-                  if (blk.kind === 'bag-table' && reportData.bagSummaryRows.length > 0) {
-                    return <React.Fragment key={`blk-bag-${bIdx}`}>{renderBagSummaryTable(false)}</React.Fragment>;
-                  }
-                  if (blk.kind === 'footer-block') {
-                    return <React.Fragment key={`blk-foot-${bIdx}`}>{renderFooterBlock(false)}</React.Fragment>;
-                  }
-                  return null;
-                })}
+                      );
+                    }
+                    if (blk.kind === 'combined-table' && reportData.commoditySections.length > 0) {
+                      return <React.Fragment key={`blk-comb-${bIdx}`}>{renderCombinedTable(false)}</React.Fragment>;
+                    }
+                    if (blk.kind === 'bag-table' && reportData.bagSummaryRows.length > 0) {
+                      return <React.Fragment key={`blk-bag-${bIdx}`}>{renderBagSummaryTable(false)}</React.Fragment>;
+                    }
+                    if (blk.kind === 'footer-sig') {
+                      return <React.Fragment key={`blk-fsig-${bIdx}`}>{renderFooterSigBlock(false)}</React.Fragment>;
+                    }
+                    if (blk.kind === 'footer-copy') {
+                      return <React.Fragment key={`blk-fcpy-${bIdx}`}>{renderFooterCopyBlock(false)}</React.Fragment>;
+                    }
+                    return null;
+                  })}
+                </div>
               </div>
 
               <div
@@ -848,7 +983,7 @@ export const PakkhikA4Pages: React.FC<PakkhikA4PagesProps> = ({
             </div>
           ))}
         </div>
-      </div>
+      </ReportZoomFrame>
     </>
   );
 };

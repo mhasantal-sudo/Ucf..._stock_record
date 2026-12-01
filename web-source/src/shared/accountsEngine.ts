@@ -10,6 +10,8 @@ import {
   type AccountsMexpRow,
   type AccountsNoteEntry,
   type AccountsOfficeSettings,
+  type AccountsPayMasterEntry,
+  type AccountsPayMasterItem,
   type AccountsProcurementRates,
   type AccountsReg1Row,
   type AccountsSalaryRow,
@@ -19,8 +21,12 @@ import {
   type LsdReceiptSector,
   type OfficerProfileSettings,
 } from '../types/allocation';
-import { bnToEnDigits, toBnDigits, toIsoDateStr } from './bnUtils';
-import { isProcurementLsdKhamar } from './lsdEngine';
+import { bnToEnDigits, normalizeAccountsDateStr, toBnDigits, toIsoDateStr } from './bnUtils';
+import {
+  findLsdSectorForKhamar,
+  isProcurementLsdKhamar,
+  normLsdCommodity,
+} from './lsdEngine';
 
 export const ACCOUNTS_MONTHS = [
   'জুলাই',
@@ -80,6 +86,7 @@ export const MXL_GROUPS: ReadonlyArray<MxlGroupDef> = [
       ['3111325', 'উৎসব ভাতা'],
       ['3111328', 'শ্রান্তি ও বিনোদন ভাতা'],
       ['3111335', 'বাংলা নববর্ষ ভাতা'],
+      ['3111352', 'বিশেষ সুবিধা ভাতা'],
     ],
   },
   {
@@ -219,7 +226,7 @@ export function ensureAccountsData(
   const mexpApprovedByBillKey = new Map<string, { month: string; date: string }>();
   for (const mEntry of rawMexp) {
     const cleanFy = bnToEnDigits(mEntry.fy || '').trim();
-    const monthName = String(mEntry.month || '').trim();
+    const monthName = normalizeAccountsMonthName(mEntry.month) || String(mEntry.month || '').trim();
     if (!monthName) continue;
     const metaDate = String(mEntry.meta?.date || '').trim();
     for (const app of mEntry.approved || []) {
@@ -232,28 +239,212 @@ export function ensureAccountsData(
     }
   }
 
+  // Import `sectors` early so salary breakdown inference can resolve names cleanly.
+  const resolvedSectors: AccountsSector[] =
+    Array.isArray(accounts.sectors) && accounts.sectors.length > 0
+      ? accounts.sectors
+      : base.sectors;
+  const sectorNameLookup = new Map<string, string>();
+  for (const [c, n] of SAL_CODES) sectorNameLookup.set(c, n);
+  for (const s of resolvedSectors) {
+    const clean = bnToEnDigits(s.code).trim();
+    if (clean && !sectorNameLookup.has(clean)) sectorNameLookup.set(clean, s.name);
+  }
+
   const normalizedBills: AccountsBill[] = rawBills.map((b) => {
+    const normTokenDate = normalizeAccountsDateStr(b.tokenDate);
+    const normVoucherDate = normalizeAccountsDateStr(b.voucherDate);
+    const normWithdrawDate = normalizeAccountsDateStr(b.withdrawDate);
+
+    // Reconstruct salary metadata whenever billKind/salaryBreakdown were stripped (e.g. legacy sheet sync)
+    const salaryFlag = isSalaryBillRecord(b);
+    const inferredBreakdown = salaryFlag ? resolveBillSalaryBreakdown(b, resolvedSectors) : [];
+    const effectiveKind: AccountsBill['billKind'] = salaryFlag ? 'salary' : b.billKind;
+    const effectiveBreakdown =
+      salaryFlag && inferredBreakdown.length > 0 ? inferredBreakdown : b.salaryBreakdown;
+    const inferredSubType: AccountsBill['salarySubType'] = salaryFlag
+      ? b.salarySubType ||
+        (() => {
+          const t = String(b.title || '').normalize('NFC');
+          if (t.includes('উৎসব')) return 'festival';
+          if (t.includes('নববর্ষ')) return 'nababarsha';
+          if (t.includes('বকেয়া') || t.includes('বকেয়া')) return 'arrear';
+          return 'regular';
+        })()
+      : b.salarySubType;
+    const inferredSalaryMonth = salaryFlag
+      ? b.salaryMonth || normalizeAccountsMonthName(b.title) || undefined
+      : b.salaryMonth;
+    const cleanedBillCode =
+      salaryFlag &&
+      effectiveBreakdown &&
+      effectiveBreakdown.length > 1 &&
+      bnToEnDigits(b.code || '').trim() === '3111101'
+        ? ''
+        : salaryFlag && effectiveBreakdown && effectiveBreakdown.length === 1 && !b.code
+          ? effectiveBreakdown[0].code
+          : b.code;
+
     const cleanFy = bnToEnDigits(b.fy || '').trim();
     const match = mexpApprovedByBillKey.get(`${cleanFy}::${b.id}`);
-    // Pre-cutover bills, undefined withdrawn flags, or bills matched in mexp become withdrawn.
-    // Newly created bills after cutover (when cutoverApplied === true) keep explicit `withdrawn: false`.
-    const shouldBeWithdrawn =
-      Boolean(match) || !cutoverApplied || b.withdrawn === undefined || b.withdrawn === true;
-    if (!shouldBeWithdrawn) return b;
-    const fallbackDate = b.withdrawDate || b.tokenDate || match?.date || b.voucherDate || '';
-    const fallbackMonth =
-      b.withdrawMonth ||
-      match?.month ||
-      detectAccountsMonthFromDate(fallbackDate) ||
-      '';
-    if (b.withdrawn === true && b.withdrawDate === fallbackDate && b.withdrawMonth === fallbackMonth) {
+    const hasWithdrawalEvidence =
+      Boolean(String(b.token || '').trim()) || Boolean(normWithdrawDate);
+
+    let finalWithdrawn = Boolean(b.withdrawn);
+    let finalWithdrawDate = normWithdrawDate;
+    let finalWithdrawMonth = b.withdrawMonth || '';
+
+    if (cutoverApplied && b.withdrawn === false) {
+      finalWithdrawn = false;
+    } else {
+      const shouldBeWithdrawn =
+        Boolean(match) ||
+        hasWithdrawalEvidence ||
+        !cutoverApplied ||
+        b.withdrawn === undefined ||
+        b.withdrawn === true;
+      if (shouldBeWithdrawn) {
+        finalWithdrawn = true;
+        finalWithdrawDate =
+          normWithdrawDate ||
+          normTokenDate ||
+          normalizeAccountsDateStr(match?.date) ||
+          normVoucherDate ||
+          '';
+        finalWithdrawMonth =
+          normalizeAccountsMonthName(b.withdrawMonth) ||
+          b.withdrawMonth ||
+          match?.month ||
+          detectAccountsMonthFromDate(finalWithdrawDate) ||
+          normalizeAccountsMonthName(inferredSalaryMonth) ||
+          '';
+      }
+    }
+
+    const sameBreakdown =
+      effectiveBreakdown === b.salaryBreakdown ||
+      (Array.isArray(effectiveBreakdown) &&
+        Array.isArray(b.salaryBreakdown) &&
+        effectiveBreakdown.length === b.salaryBreakdown.length &&
+        effectiveBreakdown.every(
+          (x, idx) =>
+            x.code === b.salaryBreakdown![idx]?.code &&
+            Math.abs(accNum(x.amt) - accNum(b.salaryBreakdown![idx]?.amt)) < 0.001
+        ));
+
+    if (
+      normTokenDate === (b.tokenDate || '') &&
+      normVoucherDate === (b.voucherDate || '') &&
+      finalWithdrawDate === (b.withdrawDate || '') &&
+      finalWithdrawMonth === (b.withdrawMonth || '') &&
+      finalWithdrawn === b.withdrawn &&
+      effectiveKind === b.billKind &&
+      inferredSubType === b.salarySubType &&
+      inferredSalaryMonth === b.salaryMonth &&
+      cleanedBillCode === b.code &&
+      sameBreakdown
+    ) {
       return b;
     }
+
     return {
       ...b,
-      withdrawn: true,
-      withdrawDate: fallbackDate,
-      withdrawMonth: fallbackMonth,
+      code: cleanedBillCode,
+      tokenDate: normTokenDate,
+      voucherDate: normVoucherDate,
+      withdrawn: finalWithdrawn,
+      withdrawDate: finalWithdrawDate,
+      withdrawMonth: finalWithdrawMonth,
+      ...(effectiveKind ? { billKind: effectiveKind } : {}),
+      ...(inferredSubType ? { salarySubType: inferredSubType } : {}),
+      ...(inferredSalaryMonth ? { salaryMonth: inferredSalaryMonth } : {}),
+      ...(effectiveBreakdown && effectiveBreakdown.length > 0
+        ? { salaryBreakdown: effectiveBreakdown }
+        : {}),
+    };
+  });
+
+  // If any multi-code salary bill still has only a single monolithic Reg-1 row under 3111101
+  // equal to its entire bill gross, split it cleanly into per-sector Reg-1 rows.
+  const multiSalaryBillMap = new Map<string, AccountsBill>();
+  for (const nb of normalizedBills) {
+    if (nb.billKind === 'salary' && Array.isArray(nb.salaryBreakdown) && nb.salaryBreakdown.length > 1) {
+      multiSalaryBillMap.set(nb.id, nb);
+    }
+  }
+
+  const rawReg1: AccountsReg1Row[] = Array.isArray(accounts.reg1) ? accounts.reg1 : [];
+  const reg1ByBillId = new Map<string, AccountsReg1Row[]>();
+  for (const r of rawReg1) {
+    if (r.billId) {
+      const arr = reg1ByBillId.get(r.billId) || [];
+      arr.push(r);
+      reg1ByBillId.set(r.billId, arr);
+    }
+  }
+  const expandedRawReg1: AccountsReg1Row[] = [];
+  const handledSplitBillIds = new Set<string>();
+  for (const r of rawReg1) {
+    const sbBill = r.billId ? multiSalaryBillMap.get(r.billId) : undefined;
+    const siblings = r.billId ? reg1ByBillId.get(r.billId) : undefined;
+    if (
+      sbBill &&
+      siblings &&
+      siblings.length === 1 &&
+      bnToEnDigits(r.code).trim() === '3111101' &&
+      sbBill.salaryBreakdown &&
+      sbBill.salaryBreakdown.length > 1
+    ) {
+      const totalGross = k2((sbBill.items || []).reduce((s, it) => s + accNum(it.amt), 0));
+      const officerAmt = accNum(
+        sbBill.salaryBreakdown.find((x) => bnToEnDigits(x.code).trim() === '3111101')?.amt
+      );
+      if (totalGross > 0 && Math.abs(accNum(r.billAmt) - totalGross) < 1 && totalGross > officerAmt + 1) {
+        if (!handledSplitBillIds.has(sbBill.id)) {
+          handledSplitBillIds.add(sbBill.id);
+          sbBill.salaryBreakdown.forEach((sb, sIdx) => {
+            const c = bnToEnDigits(sb.code).trim();
+            const amt = k2(accNum(sb.amt));
+            if (!c || amt <= 0) return;
+            expandedRawReg1.push({
+              ...r,
+              id: sIdx === 0 ? r.id : `${r.id}-${c}`,
+              code: c,
+              billAmt: amt,
+            });
+          });
+        }
+        continue;
+      }
+    }
+    expandedRawReg1.push(r);
+  }
+
+  const reg1Grouped = new Map<string, AccountsReg1Row[]>();
+  for (const r of expandedRawReg1) {
+    const normDate = normalizeAccountsDateStr(r.date);
+    const normRow = normDate === (r.date || '') ? r : { ...r, date: normDate };
+    const key = `${bnToEnDigits(r.fy).trim()}::${bnToEnDigits(r.code).trim()}`;
+    const list = reg1Grouped.get(key);
+    if (list) list.push(normRow);
+    else reg1Grouped.set(key, [normRow]);
+  }
+  const normalizedReg1: AccountsReg1Row[] = [];
+  reg1Grouped.forEach((groupRows) => {
+    normalizedReg1.push(...sortReg1RowsFifo(groupRows));
+  });
+
+  const normalizedMexp: AccountsMexpMonth[] = rawMexp.map((mEntry) => {
+    const rawMetaDate = mEntry.meta?.date;
+    if (!rawMetaDate) return mEntry;
+    const normMetaDate = normalizeAccountsDateStr(rawMetaDate);
+    if (normMetaDate === rawMetaDate) return mEntry;
+    return {
+      ...mEntry,
+      meta: {
+        ...(mEntry.meta || {}),
+        date: normMetaDate,
+      },
     };
   });
 
@@ -281,12 +472,12 @@ export function ensureAccountsData(
       accounts.taxRates && typeof accounts.taxRates === 'object'
         ? accounts.taxRates
         : {},
-    reg1: Array.isArray(accounts.reg1) ? accounts.reg1 : [],
+    reg1: normalizedReg1,
     bills: normalizedBills,
     salary: Array.isArray(accounts.salary) ? accounts.salary : [],
     payMaster: Array.isArray(accounts.payMaster) ? accounts.payMaster : [],
     kha: Array.isArray(accounts.kha) ? accounts.kha : [],
-    mexp: rawMexp,
+    mexp: normalizedMexp,
     notes: Array.isArray(accounts.notes) ? accounts.notes : [],
   };
 }
@@ -432,10 +623,54 @@ export interface ComputedReg1Row extends AccountsReg1Row {
   rem: number;
 }
 
-export function computeReg1Running(rows: AccountsReg1Row[]): ComputedReg1Row[] {
+export function sortReg1RowsFifo(rows: AccountsReg1Row[]): AccountsReg1Row[] {
+  const isBlankRow = (r: AccountsReg1Row) =>
+    !String(r.date || '').trim() &&
+    !String(r.allotNo || '').trim() &&
+    accNum(r.allot) === 0 &&
+    !String(r.billNo || '').trim() &&
+    accNum(r.billAmt) === 0 &&
+    !String(r.sig || '').trim() &&
+    !r.billId;
+
+  const isPositiveAllotment = (r: AccountsReg1Row) =>
+    accNum(r.allot) > 0 && accNum(r.billAmt) === 0 && !r.billId;
+
+  return rows
+    .map((r, idx) => {
+      const blank = isBlankRow(r);
+      const iso = toIsoDateStr(normalizeAccountsDateStr(r.date));
+      const posAllot = isPositiveAllotment(r);
+      const isExpenseOrBill = accNum(r.billAmt) > 0 || Boolean(r.billId);
+      const isSurrender = accNum(r.allot) < 0;
+      // Rank: 0 = undated opening positive allotment, 1 = dated entry (strictly chronological ascending), 2 = undated pending bill/surrender, 3 = blank
+      const rank = blank ? 3 : iso ? 1 : posAllot ? 0 : 2;
+      // On same date: allotments (+) credited first, then bills/expenditures, then surrenders (-)
+      const typeOrder = posAllot ? 0 : isExpenseOrBill ? 1 : isSurrender ? 2 : 3;
+      const refOrder = bnToEnDigits(String(r.billNo || r.allotNo || '')).trim();
+      return { r, idx, rank, iso, typeOrder, refOrder };
+    })
+    .sort((a, b) => {
+      if (a.rank !== b.rank) return a.rank - b.rank;
+      if (a.rank === 1 && a.iso !== b.iso) return a.iso.localeCompare(b.iso);
+      if (a.typeOrder !== b.typeOrder) return a.typeOrder - b.typeOrder;
+      if (a.refOrder && b.refOrder && a.refOrder !== b.refOrder) {
+        const numCmp = a.refOrder.localeCompare(b.refOrder, undefined, { numeric: true });
+        if (numCmp !== 0) return numCmp;
+      }
+      return a.idx - b.idx;
+    })
+    .map((x) => x.r);
+}
+
+export function computeReg1Running(
+  rows: AccountsReg1Row[],
+  sortChronological = true
+): ComputedReg1Row[] {
+  const ordered = sortChronological ? sortReg1RowsFifo(rows) : rows;
   let ta = 0;
   let tb = 0;
-  return rows.map((r) => {
+  return ordered.map((r) => {
     ta = k2(ta + accNum(r.allot));
     tb = k2(tb + accNum(r.billAmt));
     return { ...r, ta, tb, rem: k2(ta - tb) };
@@ -481,6 +716,46 @@ export function detectAccountsMonthFromDate(dateStr: string): string {
   return ACCOUNTS_MONTHS[(monthNum + 5) % 12] || '';
 }
 
+const MONTH_ALIASES: ReadonlyArray<readonly [string, string[]]> = [
+  ['জুলাই', ['জুলাই', 'july']],
+  ['আগস্ট', ['আগস্ট', 'আগষ্ট', 'august']],
+  ['সেপ্টেম্বর', ['সেপ্টেম্বর', 'september']],
+  ['অক্টোবর', ['অক্টোবর', 'october']],
+  ['নভেম্বর', ['নভেম্বর', 'november']],
+  ['ডিসেম্বর', ['ডিসেম্বর', 'december']],
+  ['জানুয়ারি', ['জানুয়ারি', 'জানুয়ারি', 'জানুয়ারী', 'জানুয়ারী', 'january']],
+  ['ফেব্রুয়ারি', ['ফেব্রুয়ারি', 'ফেব্রুয়ারি', 'ফেব্রুয়ারী', 'ফেব্রুয়ারী', 'february']],
+  ['মার্চ', ['মার্চ', 'march']],
+  ['এপ্রিল', ['এপ্রিল', 'april']],
+  ['মে', ['মে', 'may']],
+  ['জুন', ['জুন', 'june']],
+];
+
+export function normalizeAccountsMonthName(raw: string | undefined | null): string {
+  const s = String(raw || '').normalize('NFC').trim();
+  if (!s) return '';
+  if ((ACCOUNTS_MONTHS as readonly string[]).includes(s)) return s;
+  const lower = s.toLowerCase();
+  for (const [canon, variants] of MONTH_ALIASES) {
+    if (variants.some((v) => lower === v || lower.includes(v))) return canon;
+  }
+  return '';
+}
+
+export function resolveAccountsBillMonth(
+  bill: Pick<AccountsBill, 'withdrawMonth' | 'salaryMonth' | 'withdrawDate' | 'tokenDate' | 'voucherDate' | 'title'>
+): string {
+  const wm = normalizeAccountsMonthName(bill.withdrawMonth);
+  if (wm) return wm;
+  const fromDate = detectAccountsMonthFromDate(
+    bill.withdrawDate || bill.tokenDate || bill.voucherDate || ''
+  );
+  if (fromDate) return fromDate;
+  const sm = normalizeAccountsMonthName(bill.salaryMonth);
+  if (sm) return sm;
+  return normalizeAccountsMonthName(bill.title);
+}
+
 export interface Tr21Page2ChainInfo {
   prevBillNet: number;
   autoExtra: number;
@@ -515,10 +790,12 @@ export function computeTr21Page2Chain(
   const normFy = bnToEnDigits(fy).trim();
   const normCode = bnToEnDigits(code).trim();
 
-  const sectorReg1 = reg1Rows.filter(
-    (r) =>
-      bnToEnDigits(r.fy).trim() === normFy &&
-      bnToEnDigits(r.code).trim() === normCode
+  const sectorReg1 = sortReg1RowsFifo(
+    reg1Rows.filter(
+      (r) =>
+        bnToEnDigits(r.fy).trim() === normFy &&
+        bnToEnDigits(r.code).trim() === normCode
+    )
   );
   const regIndexByBillId = new Map<string, number>();
   sectorReg1.forEach((r, idx) => {
@@ -533,7 +810,7 @@ export function computeTr21Page2Chain(
       ({ b }) =>
         bnToEnDigits(b.fy).trim() === normFy &&
         bnToEnDigits(b.code).trim() === normCode &&
-        b.billKind !== 'salary'
+        !isSalaryBillRecord(b)
     )
     .sort((x, y) => {
       const rx = regIndexByBillId.get(x.b.id);
@@ -541,6 +818,11 @@ export function computeTr21Page2Chain(
       if (rx !== undefined && ry !== undefined) return rx - ry;
       if (rx !== undefined) return -1;
       if (ry !== undefined) return 1;
+      const dx = toIsoDateStr(x.b.withdrawDate || x.b.tokenDate || x.b.voucherDate);
+      const dy = toIsoDateStr(y.b.withdrawDate || y.b.tokenDate || y.b.voucherDate);
+      if (dx && dy && dx !== dy) return dx.localeCompare(dy);
+      if (dx && !dy) return -1;
+      if (!dx && dy) return 1;
       const cx = String(x.b.createdAt || '');
       const cy = String(y.b.createdAt || '');
       if (cx && cy && cx !== cy) return cx < cy ? -1 : 1;
@@ -709,10 +991,10 @@ export function getProcurementRatesForFy(
   const byFy = settings.procRatesByFy?.[normFy];
   const def = settings.procRatesDefault || { bd: 0, ad: 0, bc: 0, ac: 0 };
   return {
-    bd: byFy?.bd ?? def.bd ?? 0,
-    ad: byFy?.ad ?? def.ad ?? 0,
-    bc: byFy?.bc ?? def.bc ?? 0,
-    ac: byFy?.ac ?? def.ac ?? 0,
+    bd: (byFy?.bd && byFy.bd > 0 ? byFy.bd : def.bd) || 0,
+    ad: (byFy?.ad && byFy.ad > 0 ? byFy.ad : def.ad) || 0,
+    bc: (byFy?.bc && byFy.bc > 0 ? byFy.bc : def.bc) || 0,
+    ac: (byFy?.ac && byFy.ac > 0 ? byFy.ac : def.ac) || 0,
   };
 }
 
@@ -722,6 +1004,15 @@ export interface LsdProcurementSummaryForFy {
   boroChalMt: number;
   amonChalMt: number;
   usedKhamars: LsdKhamar[];
+}
+
+export interface LsdOtherFyProcurementSummary {
+  fy: string;
+  boroDhanMt: number;
+  amonDhanMt: number;
+  boroChalMt: number;
+  amonChalMt: number;
+  count: number;
 }
 
 function monthEndIsoForFy(fy: string, monthName: string): { startIso: string; endIso: string } {
@@ -739,29 +1030,19 @@ function monthEndIsoForFy(fy: string, monthName: string): { startIso: string; en
 }
 
 function isExcludedFromProcurementReport(k: LsdKhamar, sectors: LsdReceiptSector[]): boolean {
-  if (k.commodity === 'গম') return true;
-  if (k.commodity !== 'ধান' && k.commodity !== 'চাল') return true;
-  const sec = sectors.find((s) => s.id === k.sectorId);
-  const combined = `${k.sectorName || ''} ${k.reportGroupLabel || ''} ${k.khamalCode || ''} ${sec?.name || ''} ${sec?.reportGroupLabel || ''} ${sec?.khamalCode || ''}`.toLowerCase();
-  // Explicitly exclude V-Invoice (ভি ইনভয়েস) & Falit (ফলিত) & Wheat (গম)
-  if (
-    combined.includes('ভি ইনভ') ||
-    combined.includes('ভিনইনভ') ||
-    combined.includes('v-invoice') ||
-    combined.includes('vinvoice') ||
-    combined.includes('ফলিত') ||
-    combined.includes('falit') ||
-    combined.includes('গম') ||
-    combined.includes('wheat')
-  ) {
-    return true;
-  }
   return !isProcurementLsdKhamar(k, sectors);
 }
 
-function detectSeasonFromKhamar(k: LsdKhamar, sectors: LsdReceiptSector[]): 'boro' | 'aman' | null {
-  const sec = sectors.find((s) => s.id === k.sectorId);
-  const txt = `${k.sectorName || ''} ${k.reportGroupLabel || ''} ${k.khamalCode || ''} ${sec?.name || ''} ${sec?.reportGroupLabel || ''} ${sec?.khamalCode || ''}`.toLowerCase();
+export function detectSeasonFromKhamar(
+  k: LsdKhamar,
+  sectors: LsdReceiptSector[] = DEFAULT_LSD_RECEIPT_SECTORS,
+  isoDate?: string
+): 'boro' | 'aman' {
+  const sec = findLsdSectorForKhamar(k, sectors);
+  const txt = `${k.sectorName || ''} ${k.reportGroupLabel || ''} ${k.khamalCode || ''} ${k.khamarNo || ''} ${k.comment || ''} ${sec?.name || ''} ${sec?.reportGroupLabel || ''} ${sec?.khamalCode || ''}`
+    .normalize('NFC')
+    .replace(/\u09AF\u09BC/g, '\u09DF')
+    .toLowerCase();
   if (
     txt.includes('বোরো') ||
     txt.includes('boro') ||
@@ -778,13 +1059,19 @@ function detectSeasonFromKhamar(k: LsdKhamar, sectors: LsdReceiptSector[]): 'bor
   ) {
     return 'aman';
   }
-  return null;
+  // Fallback: infer Bangladesh procurement season from receipt month (Nov-Mar => Aman, Apr-Oct => Boro)
+  const iso = isoDate || toIsoDateStr(k.receiptDate) || toIsoDateStr((k.createdAt || '').slice(0, 10));
+  const monthNum = Number((iso || '').slice(5, 7)) || 0;
+  if (monthNum >= 11 || (monthNum >= 1 && monthNum <= 3)) {
+    return 'aman';
+  }
+  return 'boro';
 }
 
 /**
  * Pulls ONLY farmer/internal paddy & rice procurement khamals (বোরো/আমন ধান ও চাল সংগ্রহ)
- * within [fyStart .. upToMonth end] from LSD Khamars.
- * Strictly excludes ভি ইনভয়েস, ফলিত, and গম.
+ * within [fyStart .. upToMonth end] from LSD Khamars using total receipt qty (initialQty).
+ * Strictly excludes ভি ইনভয়েস, ফলিত, বদলি, and গম.
  */
 export function getLsdProcurementByFyAndMonth(
   khamars: LsdKhamar[],
@@ -792,6 +1079,7 @@ export function getLsdProcurementByFyAndMonth(
   fy: string,
   upToMonth = 'জুন'
 ): LsdProcurementSummaryForFy {
+  const effSectors = sectors && sectors.length > 0 ? sectors : DEFAULT_LSD_RECEIPT_SECTORS;
   const { startIso, endIso } = monthEndIsoForFy(fy, upToMonth);
   let boroDhanMt = 0;
   let amonDhanMt = 0;
@@ -800,19 +1088,19 @@ export function getLsdProcurementByFyAndMonth(
   const usedKhamars: LsdKhamar[] = [];
 
   for (const k of khamars) {
-    if (isExcludedFromProcurementReport(k, sectors)) continue;
-    const iso = toIsoDateStr(k.receiptDate);
+    if (isExcludedFromProcurementReport(k, effSectors)) continue;
+    const iso = toIsoDateStr(k.receiptDate) || toIsoDateStr((k.createdAt || '').slice(0, 10));
     if (!iso || iso < startIso || iso > endIso) continue;
-    const season = detectSeasonFromKhamar(k, sectors);
-    if (!season) continue;
     const qty = Number(k.initialQty) || 0;
     if (qty <= 0) continue;
 
+    const comm = normLsdCommodity(k.commodity);
+    const season = detectSeasonFromKhamar(k, effSectors, iso);
     usedKhamars.push(k);
-    if (k.commodity === 'ধান') {
+    if (comm === 'ধান') {
       if (season === 'boro') boroDhanMt = k3(boroDhanMt + qty);
       else amonDhanMt = k3(amonDhanMt + qty);
-    } else if (k.commodity === 'চাল') {
+    } else if (comm === 'চাল') {
       if (season === 'boro') boroChalMt = k3(boroChalMt + qty);
       else amonChalMt = k3(amonChalMt + qty);
     }
@@ -825,6 +1113,52 @@ export function getLsdProcurementByFyAndMonth(
     amonChalMt,
     usedKhamars,
   };
+}
+
+export function listLsdProcurementByOtherFys(
+  khamars: LsdKhamar[],
+  sectors: LsdReceiptSector[] = DEFAULT_LSD_RECEIPT_SECTORS,
+  currentFy: string
+): LsdOtherFyProcurementSummary[] {
+  const effSectors = sectors && sectors.length > 0 ? sectors : DEFAULT_LSD_RECEIPT_SECTORS;
+  const cleanCurrent = bnToEnDigits(currentFy).trim();
+  const map = new Map<string, LsdOtherFyProcurementSummary>();
+
+  for (const k of khamars) {
+    if (isExcludedFromProcurementReport(k, effSectors)) continue;
+    const iso = toIsoDateStr(k.receiptDate) || toIsoDateStr((k.createdAt || '').slice(0, 10));
+    if (!iso) continue;
+    const qty = Number(k.initialQty) || 0;
+    if (qty <= 0) continue;
+    const yr = Number(iso.slice(0, 4));
+    const mon = Number(iso.slice(5, 7));
+    if (!yr || !mon) continue;
+    const fyStart = mon >= 7 ? yr : yr - 1;
+    const fyKey = `${fyStart}-${fyStart + 1}`;
+    if (fyKey === cleanCurrent) continue;
+
+    const entry = map.get(fyKey) || {
+      fy: fyKey,
+      boroDhanMt: 0,
+      amonDhanMt: 0,
+      boroChalMt: 0,
+      amonChalMt: 0,
+      count: 0,
+    };
+    const comm = normLsdCommodity(k.commodity);
+    const season = detectSeasonFromKhamar(k, effSectors, iso);
+    entry.count += 1;
+    if (comm === 'ধান') {
+      if (season === 'boro') entry.boroDhanMt = k3(entry.boroDhanMt + qty);
+      else entry.amonDhanMt = k3(entry.amonDhanMt + qty);
+    } else if (comm === 'চাল') {
+      if (season === 'boro') entry.boroChalMt = k3(entry.boroChalMt + qty);
+      else entry.amonChalMt = k3(entry.amonChalMt + qty);
+    }
+    map.set(fyKey, entry);
+  }
+
+  return Array.from(map.values()).sort((a, b) => b.fy.localeCompare(a.fy));
 }
 
 export interface ReimbursementCalculation {
@@ -919,54 +1253,287 @@ export function computeDemandSchedule(
   };
 }
 
+export function extractSalaryBreakdownFromItems(
+  items?: AccountsBillItem[],
+  sectors?: AccountsSector[]
+): AccountsPayMasterItem[] {
+  if (!Array.isArray(items) || items.length === 0) return [];
+  const nameMap = new Map<string, string>();
+  for (const [c, n] of SAL_CODES) nameMap.set(c, n);
+  for (const s of sectors || []) {
+    const clean = bnToEnDigits(s.code).trim();
+    if (clean && !nameMap.has(clean)) nameMap.set(clean, s.name);
+  }
+  const byCode = new Map<string, AccountsPayMasterItem>();
+  for (const it of items) {
+    const desc = String(it?.desc || '').trim();
+    const amt = k2(accNum(it?.amt));
+    if (!desc || amt <= 0) continue;
+    const m = desc.match(/^\s*([0-9০-৯]{7})\s*(?:[—\-–:()]|\s|$)/);
+    if (!m) continue;
+    const code = bnToEnDigits(m[1]).trim();
+    if (!code) continue;
+    const tailName = desc
+      .slice(m[0].length)
+      .replace(/^[\s—\-–:]+/, '')
+      .trim();
+    const name = nameMap.get(code) || tailName || code;
+    const prev = byCode.get(code);
+    byCode.set(code, {
+      code,
+      name: prev?.name || name,
+      amt: k2((prev?.amt || 0) + amt),
+    });
+  }
+  return Array.from(byCode.values()).filter((x) => x.amt > 0);
+}
+
+export function isSalaryBillRecord(b: Partial<AccountsBill> | null | undefined): boolean {
+  if (!b) return false;
+  if (b.billKind === 'salary') return true;
+  if (Array.isArray(b.salaryBreakdown) && b.salaryBreakdown.some((x) => accNum(x?.amt) > 0)) {
+    return true;
+  }
+  if (
+    b.salarySubType ||
+    b.salaryMonth ||
+    (Array.isArray(b.salaryEmployeeEntries) && b.salaryEmployeeEntries.length > 0)
+  ) {
+    return true;
+  }
+  const parsed = extractSalaryBreakdownFromItems(b.items);
+  if (parsed.length === 0) return false;
+  const hasAnySalCode = parsed.some((x) => SAL_CODE_SET.has(x.code));
+  if (!hasAnySalCode) return false;
+  if (parsed.length >= 2) return true;
+  const titleNorm = String(b.title || '').normalize('NFC');
+  return (
+    titleNorm.includes('বেতন') ||
+    titleNorm.includes('উৎসব ভাতা') ||
+    titleNorm.includes('নববর্ষ ভাতা') ||
+    titleNorm.includes('বকেয়া') ||
+    titleNorm.includes('বকেয়া')
+  );
+}
+
+export function resolveBillSalaryBreakdown(
+  bill: Pick<
+    AccountsBill,
+    'code' | 'title' | 'items' | 'salaryBreakdown' | 'salarySubType' | 'billKind'
+  >,
+  sectors?: AccountsSector[]
+): AccountsPayMasterItem[] {
+  const nameMap = new Map<string, string>();
+  for (const [c, n] of SAL_CODES) nameMap.set(c, n);
+  for (const s of sectors || []) {
+    const clean = bnToEnDigits(s.code).trim();
+    if (clean && !nameMap.has(clean)) nameMap.set(clean, s.name);
+  }
+  if (Array.isArray(bill.salaryBreakdown) && bill.salaryBreakdown.length > 0) {
+    const positive = bill.salaryBreakdown
+      .map((sb) => {
+        const clean = bnToEnDigits(sb.code || '').trim();
+        return {
+          code: clean,
+          name: sb.name || nameMap.get(clean) || clean,
+          amt: k2(accNum(sb.amt)),
+        };
+      })
+      .filter((x) => x.code && x.amt > 0);
+    if (positive.length > 0) return positive;
+  }
+  const fromItems = extractSalaryBreakdownFromItems(bill.items, sectors);
+  if (fromItems.length > 0) return fromItems;
+  const gross = k2((bill.items || []).reduce((t, it) => t + accNum(it.amt), 0));
+  if (gross > 0) {
+    if (bill.salarySubType === 'festival') {
+      return [{ code: '3111325', name: nameMap.get('3111325') || 'উৎসব ভাতা', amt: gross }];
+    }
+    if (bill.salarySubType === 'nababarsha') {
+      return [{ code: '3111335', name: nameMap.get('3111335') || 'বাংলা নববর্ষ ভাতা', amt: gross }];
+    }
+    const cleanCode = bnToEnDigits(bill.code || '').trim();
+    if (cleanCode) {
+      return [{ code: cleanCode, name: nameMap.get(cleanCode) || bill.title || cleanCode, amt: gross }];
+    }
+  }
+  return [];
+}
+
+export function extractBillCodeAmounts(
+  bill: AccountsBill,
+  sectors?: AccountsSector[]
+): Array<{ code: string; name: string; amt: number }> {
+  if (isSalaryBillRecord(bill)) {
+    const resolved = resolveBillSalaryBreakdown(bill, sectors);
+    if (resolved.length > 0) return resolved;
+  }
+  const itemSplit = extractSalaryBreakdownFromItems(bill.items, sectors);
+  if (itemSplit.length > 1) return itemSplit;
+  const code = bnToEnDigits(bill.code || '').trim();
+  const gross = k2((bill.items || []).reduce((t, it) => t + accNum(it.amt), 0));
+  if (code && gross > 0) {
+    return [{ code, name: bill.title || '', amt: gross }];
+  }
+  return [];
+}
+
 export function computeMexpState(
   mexpList: AccountsMexpMonth[],
   fy: string,
   month: string,
-  sectors: AccountsSector[]
+  sectors: AccountsSector[],
+  bills: AccountsBill[] = []
 ): {
   currentEntry: AccountsMexpMonth;
   rows: AccountsMexpRow[];
   cumPrev: Record<string, number>;
   usedIds: Record<string, string>;
   missMonths: string[];
+  autoLinkedBillIds: string[];
 } {
   const normFy = bnToEnDigits(fy).trim();
-  const targetIdx = ACCOUNTS_MONTHS.indexOf(month as (typeof ACCOUNTS_MONTHS)[number]);
+  const targetMonth = normalizeAccountsMonthName(month) || month;
+  const targetIdx = ACCOUNTS_MONTHS.indexOf(targetMonth as (typeof ACCOUNTS_MONTHS)[number]);
   const fyMonths = mexpList.filter((m) => bnToEnDigits(m.fy).trim() === normFy);
+  const fyBills = bills.filter((b) => bnToEnDigits(b.fy).trim() === normFy);
+  const fyBillIds = new Set(fyBills.map((b) => b.id));
 
-  const savedSet = new Set<string>();
-  const cumPrev: Record<string, number> = {};
+  // Subtract any saved bill-linked `approved` entries belonging to bills in `fyBills`
+  // so moved/edited/reverted bills never leave stale amounts in old months,
+  // then add back strictly withdrawn bills (`Boolean(bill.withdrawn)`) in their exact withdrawal month.
+  const staleSubtractByMonth = new Map<string, Map<string, number>>();
   const usedIds: Record<string, string> = {};
-  let currentEntry: AccountsMexpMonth | undefined;
 
   for (const mEntry of fyMonths) {
-    const idx = ACCOUNTS_MONTHS.indexOf(mEntry.month as (typeof ACCOUNTS_MONTHS)[number]);
-    const hasData =
-      (mEntry.rows || []).some((r) => accNum(r.cur) > 0 || String(r.note || '').trim() !== '') ||
-      (mEntry.approved || []).length > 0 ||
-      Boolean(mEntry.meta?.memo || mEntry.meta?.date);
-    if (hasData) savedSet.add(mEntry.month);
-
-    if (mEntry.month === month) {
-      currentEntry = mEntry;
-    } else {
-      for (const a of mEntry.approved || []) {
-        if (a.id) {
-          const rawId = String(a.id);
-          usedIds[rawId] = mEntry.month;
-          const baseId = rawId.split('::')[0];
-          if (baseId) usedIds[baseId] = mEntry.month;
+    const mName = normalizeAccountsMonthName(mEntry.month) || mEntry.month;
+    let subMap = staleSubtractByMonth.get(mName);
+    if (!subMap) {
+      subMap = new Map<string, number>();
+      staleSubtractByMonth.set(mName, subMap);
+    }
+    for (const a of mEntry.approved || []) {
+      const rawId = String(a?.id || '').trim();
+      if (!rawId) continue;
+      const baseId = rawId.split('::')[0].trim();
+      if (baseId && fyBillIds.has(baseId)) {
+        const c = bnToEnDigits(a.code || '').trim();
+        const amt = k2(accNum(a.amt));
+        if (c && amt > 0) {
+          subMap.set(c, k2((subMap.get(c) || 0) + amt));
         }
-      }
-      if (idx >= 0 && targetIdx >= 0 && idx < targetIdx) {
-        for (const r of mEntry.rows || []) {
-          const code = bnToEnDigits(r.code).trim();
-          if (code) cumPrev[code] = k2((cumPrev[code] || 0) + accNum(r.cur));
-        }
+      } else if (baseId && mName !== targetMonth) {
+        usedIds[baseId] = mName;
+        usedIds[rawId] = mName;
       }
     }
   }
+
+  const liveAdditionsByMonth = new Map<string, Map<string, { name: string; amt: number }>>();
+  const liveBillIdsByMonth = new Map<string, string[]>();
+  const liveApprovedEntriesByMonth = new Map<string, Array<{ id: string; code: string; amt: number }>>();
+
+  for (const bill of fyBills) {
+    if (!bill.withdrawn) continue;
+    const resolvedM = resolveAccountsBillMonth(bill);
+    if (!resolvedM) continue;
+
+    const codeEntries = extractBillCodeAmounts(bill, sectors);
+    if (codeEntries.length === 0) continue;
+
+    if (resolvedM !== targetMonth) {
+      usedIds[bill.id] = resolvedM;
+    }
+
+    let codeMap = liveAdditionsByMonth.get(resolvedM);
+    if (!codeMap) {
+      codeMap = new Map<string, { name: string; amt: number }>();
+      liveAdditionsByMonth.set(resolvedM, codeMap);
+    }
+    const idList = liveBillIdsByMonth.get(resolvedM) || [];
+    idList.push(bill.id);
+    liveBillIdsByMonth.set(resolvedM, idList);
+
+    const appList = liveApprovedEntriesByMonth.get(resolvedM) || [];
+    for (const ce of codeEntries) {
+      const prev = codeMap.get(ce.code);
+      codeMap.set(ce.code, {
+        name: prev?.name || ce.name,
+        amt: k2((prev?.amt || 0) + ce.amt),
+      });
+      appList.push({
+        id: isSalaryBillRecord(bill) || codeEntries.length > 1 ? `${bill.id}::${ce.code}` : bill.id,
+        code: ce.code,
+        amt: ce.amt,
+      });
+    }
+    liveApprovedEntriesByMonth.set(resolvedM, appList);
+  }
+
+  const savedSet = new Set<string>();
+  const cumPrev: Record<string, number> = {};
+  let currentEntry: AccountsMexpMonth | undefined;
+
+  for (const mEntry of fyMonths) {
+    const mName = normalizeAccountsMonthName(mEntry.month) || mEntry.month;
+    const idx = ACCOUNTS_MONTHS.indexOf(mName as (typeof ACCOUNTS_MONTHS)[number]);
+    const subMap = staleSubtractByMonth.get(mName);
+    const liveMap = liveAdditionsByMonth.get(mName);
+
+    const effectiveMonthMap = new Map<string, number>();
+    let hasNote = false;
+    for (const r of mEntry.rows || []) {
+      const code = bnToEnDigits(r.code).trim();
+      if (!code) continue;
+      if (String(r.note || '').trim() !== '') hasNote = true;
+      const sub = subMap?.get(code) || 0;
+      const baseCur = Math.max(0, k2(accNum(r.cur) - sub));
+      if (baseCur > 0) effectiveMonthMap.set(code, k2((effectiveMonthMap.get(code) || 0) + baseCur));
+    }
+    if (liveMap) {
+      liveMap.forEach((v, code) => {
+        if (v.amt > 0) {
+          effectiveMonthMap.set(code, k2((effectiveMonthMap.get(code) || 0) + v.amt));
+        }
+      });
+    }
+
+    const hasPositiveCur = Array.from(effectiveMonthMap.values()).some((v) => v > 0);
+    const hasNonBillApproved = (mEntry.approved || []).some((a) => {
+      const baseId = String(a?.id || '').split('::')[0].trim();
+      return baseId && !fyBillIds.has(baseId);
+    });
+    const hasData =
+      hasPositiveCur ||
+      hasNote ||
+      hasNonBillApproved ||
+      Boolean(mEntry.meta?.memo || mEntry.meta?.date);
+    if (hasData) savedSet.add(mName);
+
+    if (mName === targetMonth) {
+      currentEntry = mEntry;
+    } else if (idx >= 0 && targetIdx >= 0 && idx < targetIdx) {
+      effectiveMonthMap.forEach((amt, code) => {
+        if (amt > 0) cumPrev[code] = k2((cumPrev[code] || 0) + amt);
+      });
+    }
+  }
+
+  // Add withdrawn bills for months that don't yet have a saved MEXP document
+  const existingMonthNames = new Set(
+    fyMonths.map((mEntry) => normalizeAccountsMonthName(mEntry.month) || mEntry.month)
+  );
+  liveAdditionsByMonth.forEach((codeMap, mName) => {
+    if (existingMonthNames.has(mName)) return;
+    if (codeMap.size > 0) savedSet.add(mName);
+    if (mName === targetMonth) return;
+    const idx = ACCOUNTS_MONTHS.indexOf(mName as (typeof ACCOUNTS_MONTHS)[number]);
+    if (idx >= 0 && targetIdx >= 0 && idx < targetIdx) {
+      codeMap.forEach((v, code) => {
+        cumPrev[code] = k2((cumPrev[code] || 0) + v.amt);
+      });
+    }
+  });
 
   const missMonths =
     targetIdx > 0
@@ -978,42 +1545,83 @@ export function computeMexpState(
   for (const r of savedRows) {
     byCode.set(bnToEnDigits(r.code).trim(), r);
   }
+  const targetSubMap = staleSubtractByMonth.get(targetMonth);
+  const currentLiveMap = liveAdditionsByMonth.get(targetMonth);
   const knownCodes = new Set(sectors.map((s) => bnToEnDigits(s.code).trim()));
+  const seenCodes = new Set<string>();
+
+  const calcNetCur = (code: string, savedVal: number) => {
+    const sub = targetSubMap?.get(code) || 0;
+    const liveAdd = currentLiveMap?.get(code)?.amt || 0;
+    return k2(Math.max(0, k2(savedVal - sub)) + liveAdd);
+  };
+
   const mergedRows: AccountsMexpRow[] = sectors.map((s) => {
     const code = bnToEnDigits(s.code).trim();
+    seenCodes.add(code);
     const hit = byCode.get(code);
     return {
       code,
       name: s.name,
-      cur: hit ? accNum(hit.cur) : 0,
+      cur: calcNetCur(code, hit ? accNum(hit.cur) : 0),
       note: hit?.note || '',
     };
   });
   for (const r of savedRows) {
     const code = bnToEnDigits(r.code).trim();
-    if (!knownCodes.has(code)) {
+    if (!knownCodes.has(code) && !seenCodes.has(code)) {
+      seenCodes.add(code);
       mergedRows.push({
         code,
         name: r.name || 'অন্যান্য খাত',
-        cur: accNum(r.cur),
+        cur: calcNetCur(code, accNum(r.cur)),
         note: r.note || '',
       });
     }
   }
+  if (currentLiveMap) {
+    currentLiveMap.forEach((v, code) => {
+      if (!seenCodes.has(code)) {
+        seenCodes.add(code);
+        mergedRows.push({
+          code,
+          name: v.name || 'অন্যান্য খাত',
+          cur: v.amt,
+          note: '',
+        });
+      }
+    });
+  }
+
+  const syncedNonBillApproved = (currentEntry?.approved || []).filter((a) => {
+    const baseId = String(a?.id || '').split('::')[0].trim();
+    return baseId && !fyBillIds.has(baseId);
+  });
+  const syncedApproved = [
+    ...syncedNonBillApproved,
+    ...(liveApprovedEntriesByMonth.get(targetMonth) || []),
+  ];
 
   return {
-    currentEntry: currentEntry || {
-      id: `${normFy}::${month}`,
-      fy: normFy,
-      month,
-      meta: {},
-      rows: mergedRows,
-      approved: [],
-    },
+    currentEntry: currentEntry
+      ? {
+          ...currentEntry,
+          rows: mergedRows,
+          approved: syncedApproved,
+        }
+      : {
+          id: `${normFy}::${targetMonth}`,
+          fy: normFy,
+          month: targetMonth,
+          meta: {},
+          rows: mergedRows,
+          approved: syncedApproved,
+        },
     rows: mergedRows,
     cumPrev,
     usedIds,
     missMonths,
+    autoLinkedBillIds: liveBillIdsByMonth.get(targetMonth) || [],
   };
 }
 

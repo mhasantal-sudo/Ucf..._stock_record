@@ -31,6 +31,7 @@ import {
 } from 'lucide-react';
 import {
   CATEGORIES,
+  DEFAULT_LSD_NAMES,
   REPORT_TEMPLATE_CATALOG,
   createDefaultTemplate,
   type AllocationCategory,
@@ -314,6 +315,7 @@ const REPORT_DEFAULT_COLUMNS: Record<string, Array<{ key: string; label: string 
   'do-reg-issue': [
     { key: 'doNo', label: 'ডিও নং' },
     { key: 'issueDate', label: 'ইস্যু তারিখ' },
+    { key: 'lsd', label: 'এলএসডি' },
     { key: 'category', label: 'খাত' },
     { key: 'union', label: 'ইউনিয়ন' },
     { key: 'recipient', label: 'প্রাপক / ডিলার' },
@@ -449,6 +451,7 @@ export const AllocationSettingsView: React.FC<AllocationSettingsViewProps> = ({
   const rightLogoInputRef = useRef<HTMLInputElement>(null);
   const [logoTransparentBg, setLogoTransparentBg] = useState(true);
   const [newCustomFy, setNewCustomFy] = useState('');
+  const [newLsdInput, setNewLsdInput] = useState('');
 
   // Signature Editor State
   const sigFileInputRef = useRef<HTMLInputElement>(null);
@@ -2527,6 +2530,154 @@ export const AllocationSettingsView: React.FC<AllocationSettingsViewProps> = ({
                   aria-label="অ্যাপের সাইজ স্লাইডার"
                 />
               </div>
+
+              <div className="sm:col-span-2 grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div className="rounded-xl border border-indigo-200/80 bg-indigo-50/35 p-3 space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <label className="font-bold text-slate-800">
+                      রিপোর্টের ফন্ট সাইজ
+                    </label>
+                    <span className="rounded-lg bg-white border border-indigo-200 px-2 py-0.5 font-extrabold text-indigo-700 tabular-nums">
+                      {toBnDigits(db.officer.reportFontScale ?? 100)}%
+                    </span>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {[80, 90, 100, 110, 125].map((val) => {
+                      const active = (db.officer.reportFontScale ?? 100) === val;
+                      return (
+                        <button
+                          key={val}
+                          type="button"
+                          onClick={() => onUpdateOfficer({ reportFontScale: val })}
+                          className={`rounded-lg px-2.5 py-1 text-[11px] font-bold border cursor-pointer ${
+                            active
+                              ? 'bg-indigo-600 text-white border-indigo-600'
+                              : 'bg-white text-slate-700 border-slate-300 hover:bg-indigo-50'
+                          }`}
+                        >
+                          {toBnDigits(val)}%
+                        </button>
+                      );
+                    })}
+                  </div>
+                  <input
+                    type="range"
+                    min={70}
+                    max={145}
+                    step={2}
+                    value={db.officer.reportFontScale ?? 100}
+                    onChange={(e) => onUpdateOfficer({ reportFontScale: Number(e.target.value) })}
+                    className="w-full accent-indigo-600 cursor-pointer"
+                    aria-label="রিপোর্টের ফন্ট সাইজ স্লাইডার"
+                  />
+                </div>
+
+                <div className="rounded-xl border border-emerald-200/80 bg-emerald-50/35 p-3 space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <label className="font-bold text-slate-800">
+                      টেবিলের ফন্ট সাইজ
+                    </label>
+                    <span className="rounded-lg bg-white border border-emerald-200 px-2 py-0.5 font-extrabold text-emerald-700 tabular-nums">
+                      {toBnDigits(db.officer.tableFontScale ?? 100)}%
+                    </span>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {[80, 90, 100, 110, 125].map((val) => {
+                      const active = (db.officer.tableFontScale ?? 100) === val;
+                      return (
+                        <button
+                          key={val}
+                          type="button"
+                          onClick={() => onUpdateOfficer({ tableFontScale: val })}
+                          className={`rounded-lg px-2.5 py-1 text-[11px] font-bold border cursor-pointer ${
+                            active
+                              ? 'bg-emerald-600 text-white border-emerald-600'
+                              : 'bg-white text-slate-700 border-slate-300 hover:bg-emerald-50'
+                          }`}
+                        >
+                          {toBnDigits(val)}%
+                        </button>
+                      );
+                    })}
+                  </div>
+                  <input
+                    type="range"
+                    min={70}
+                    max={145}
+                    step={2}
+                    value={db.officer.tableFontScale ?? 100}
+                    onChange={(e) => onUpdateOfficer({ tableFontScale: Number(e.target.value) })}
+                    className="w-full accent-emerald-600 cursor-pointer"
+                    aria-label="টেবিলের ফন্ট সাইজ স্লাইডার"
+                  />
+                </div>
+
+                <div className="sm:col-span-2 rounded-xl border border-rose-200/80 bg-rose-50/35 p-3 space-y-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <label className="font-bold text-slate-800">
+                      মাসিক প্রকৃত ব্যয়ের হিসাব বিবরণী — ফন্ট সাইজ (টেবিল ও বাইরের সব লেখা)
+                    </label>
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onUpdateOfficer({
+                            mexpFontSize: Math.max(8, Number((db.officer.mexpFontSize ?? 12) - 0.5)),
+                          })
+                        }
+                        className="h-7 w-7 rounded-lg border border-rose-200 bg-white hover:bg-rose-50 font-bold text-slate-800 cursor-pointer"
+                        aria-label="ফন্ট সাইজ কমান"
+                      >
+                        −
+                      </button>
+                      <span className="min-w-[36px] text-center rounded-lg bg-white border border-rose-200 px-2 py-0.5 font-extrabold text-[#E2136E] tabular-nums">
+                        {toBnDigits(db.officer.mexpFontSize ?? 12)}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onUpdateOfficer({
+                            mexpFontSize: Math.min(20, Number((db.officer.mexpFontSize ?? 12) + 0.5)),
+                          })
+                        }
+                        className="h-7 w-7 rounded-lg border border-rose-200 bg-white hover:bg-rose-50 font-bold text-slate-800 cursor-pointer"
+                        aria-label="ফন্ট সাইজ বাড়ান"
+                      >
+                        +
+                      </button>
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {[9, 10, 11, 12, 13, 14, 16, 18].map((sz) => {
+                      const active = (db.officer.mexpFontSize ?? 12) === sz;
+                      return (
+                        <button
+                          key={sz}
+                          type="button"
+                          onClick={() => onUpdateOfficer({ mexpFontSize: sz })}
+                          className={`rounded-lg px-2.5 py-1 text-[11px] font-bold border cursor-pointer ${
+                            active
+                              ? 'bg-[#E2136E] text-white border-[#E2136E]'
+                              : 'bg-white text-slate-700 border-slate-300 hover:bg-rose-50'
+                          }`}
+                        >
+                          {toBnDigits(sz)}
+                        </button>
+                      );
+                    })}
+                  </div>
+                  <input
+                    type="range"
+                    min={8}
+                    max={20}
+                    step={0.5}
+                    value={db.officer.mexpFontSize ?? 12}
+                    onChange={(e) => onUpdateOfficer({ mexpFontSize: Number(e.target.value) })}
+                    className="w-full accent-[#E2136E] cursor-pointer"
+                    aria-label="মাসিক প্রকৃত ব্যয়ের হিসাব বিবরণী ফন্ট সাইজ স্লাইডার"
+                  />
+                </div>
+              </div>
             </div>
 
             <div>
@@ -2546,6 +2697,79 @@ export const AllocationSettingsView: React.FC<AllocationSettingsViewProps> = ({
                 }
                 className="w-full rounded-lg border border-slate-300 px-3 py-2"
               />
+            </div>
+
+            {/* LSD List Settings (ডিও ইস্যু ও রেজিস্টারের জন্য) */}
+            <div className="rounded-xl border border-emerald-200/80 bg-emerald-50/40 p-3.5 space-y-2.5">
+              <div>
+                <div className="text-xs font-extrabold text-slate-900">
+                  এলএসডি (খাদ্য গুদাম) তালিকা সেটিংস
+                </div>
+                <div className="text-[11px] text-slate-600 mt-0.5">
+                  ডিও ইস্যুর সময় ডিও তারিখের পাশে ড্রপডাউনে এই এলএসডিগুলোর নাম দেখাবে (ডিফল্ট: চালের জন্য শিকারপুর এলএসডি, গমের জন্য বরিশাল সদর এলএসডি)।
+                </div>
+              </div>
+              <div className="flex flex-wrap gap-1.5">
+                {(db.officer.lsdNames && db.officer.lsdNames.length > 0
+                  ? db.officer.lsdNames
+                  : DEFAULT_LSD_NAMES
+                ).map((lsd) => {
+                  const currentList =
+                    db.officer.lsdNames && db.officer.lsdNames.length > 0
+                      ? db.officer.lsdNames
+                      : DEFAULT_LSD_NAMES;
+                  return (
+                    <span
+                      key={lsd}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-300 bg-white px-2.5 py-1 text-xs font-bold text-emerald-900"
+                    >
+                      <span>{lsd}</span>
+                      {currentList.length > 1 && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onUpdateOfficer({
+                              lsdNames: currentList.filter((x) => x !== lsd),
+                            })
+                          }
+                          className="text-rose-500 hover:text-rose-700 cursor-pointer"
+                          title="মুছুন"
+                        >
+                          <X className="h-3.5 w-3.5" />
+                        </button>
+                      )}
+                    </span>
+                  );
+                })}
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <input
+                  type="text"
+                  value={newLsdInput}
+                  onChange={(e) => setNewLsdInput(e.target.value)}
+                  placeholder="নতুন এলএসডির নাম লিখুন (যেমন: বরিশাল সদর এলএসডি)"
+                  className="flex-1 min-w-[200px] rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs"
+                />
+                <button
+                  type="button"
+                  onClick={() => {
+                    const clean = newLsdInput.trim();
+                    if (!clean) return;
+                    const currentList =
+                      db.officer.lsdNames && db.officer.lsdNames.length > 0
+                        ? db.officer.lsdNames
+                        : [...DEFAULT_LSD_NAMES];
+                    if (!currentList.includes(clean)) {
+                      onUpdateOfficer({ lsdNames: [...currentList, clean] });
+                    }
+                    setNewLsdInput('');
+                  }}
+                  className="inline-flex items-center gap-1 rounded-lg bg-[#E2136E] hover:bg-[#B80D58] px-3 py-1.5 text-xs font-bold text-white cursor-pointer"
+                >
+                  <Plus className="h-3.5 w-3.5" />
+                  <span>এলএসডি যুক্ত করুন</span>
+                </button>
+              </div>
             </div>
 
             {/* Fiscal Year Rules & Default FY Config */}

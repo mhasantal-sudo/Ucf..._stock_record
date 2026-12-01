@@ -131,6 +131,7 @@ interface CategoryEntryViewProps {
       dcMemo: string;
       dcMemoDate: string;
       allocationQty: number;
+      comment?: string;
       scannedLetterId?: string;
     },
     attachedProjects?: Array<{
@@ -139,6 +140,7 @@ interface CategoryEntryViewProps {
       presidentName: string;
       unionName: string;
       allocationQty: number;
+      comment?: string;
     }>
   ) => ActionResult;
   onUpdateDC?: (
@@ -148,6 +150,7 @@ interface CategoryEntryViewProps {
       dcMemo: string;
       dcMemoDate: string;
       allocationQty: number;
+      comment?: string;
       scannedLetterId?: string;
     }
   ) => ActionResult;
@@ -161,6 +164,7 @@ interface CategoryEntryViewProps {
       presidentName: string;
       unionName: string;
       allocationQty: number;
+      comment?: string;
     }>
   ) => ActionResult;
   onSaveDealerBatch: (payload: {
@@ -168,6 +172,7 @@ interface CategoryEntryViewProps {
     sourceMemo: string;
     unoMemo: string;
     unoDate: string;
+    comment?: string;
     scannedLetterId?: string;
     rows: Array<{
       dealerName: string;
@@ -179,6 +184,7 @@ interface CategoryEntryViewProps {
       allocationQty: number;
       totalAmount: number;
       taxAmount: number;
+      comment?: string;
     }>;
   }) => ActionResult;
   onUpdateDealerSub?: (
@@ -189,6 +195,7 @@ interface CategoryEntryViewProps {
       dealerName: string;
       unionName: string;
       allocationQty: number;
+      comment?: string;
       scannedLetterId?: string;
     }
   ) => ActionResult;
@@ -198,6 +205,7 @@ interface CategoryEntryViewProps {
     sourceMemo: string;
     unoMemo: string;
     unoDate: string;
+    comment?: string;
     scannedLetterId?: string;
     rows: Array<{
       unionName: string;
@@ -205,6 +213,7 @@ interface CategoryEntryViewProps {
       projectNo?: string;
       projectName?: string;
       allocationQty: number;
+      comment?: string;
     }>;
   }) => ActionResult;
   onUpdateUNOSub?: (
@@ -215,6 +224,7 @@ interface CategoryEntryViewProps {
       unionName: string;
       recipientName: string;
       allocationQty: number;
+      comment?: string;
       scannedLetterId?: string;
     }
   ) => ActionResult;
@@ -263,11 +273,13 @@ interface CategoryEntryViewProps {
       projectNo?: string;
       doNo: string;
       issueDate: string;
+      lsdName?: string;
+      comment?: string;
     }>
   ) => ActionResult;
   onUpdateDOIssue?: (
     id: string,
-    patch: { doNo: string; issueDate: string; allocationQty: number }
+    patch: { doNo: string; issueDate: string; lsdName?: string; allocationQty: number; comment?: string }
   ) => ActionResult;
   onDeleteDOIssue?: (id: string) => void;
   onRelinkChallan?: (
@@ -292,6 +304,7 @@ interface CategoryEntryViewProps {
       presidentName: string;
       unionName: string;
       allocationQty: number;
+      comment?: string;
     }
   ) => ActionResult;
   onDeleteProject?: (id: string) => void;
@@ -330,6 +343,7 @@ interface ProjectDraft {
   presidentName: string;
   unionName: string;
   allocationQty: string;
+  comment?: string;
 }
 
 interface NormalizedOmsDealer {
@@ -457,6 +471,7 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
       dcMemo: string;
       dcMemoDate: string;
       allocationQty: number;
+      comment?: string;
     };
     editSubRow?: {
       id: string;
@@ -466,6 +481,7 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
       recipient: string;
       unionName: string;
       qty: string;
+      comment?: string;
     };
   } | null>(null);
 
@@ -498,6 +514,7 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
   const [dcMemo, setDcMemo] = useState('');
   const [dcDate, setDcDate] = useState(todayIsoDate());
   const [dcQty, setDcQty] = useState('');
+  const [dcComment, setDcComment] = useState('');
   const [projectDrafts, setProjectDrafts] = useState<ProjectDraft[]>([]);
   const [csvText, setCsvText] = useState('');
   const [uploadedExcelName, setUploadedExcelName] = useState('');
@@ -526,6 +543,7 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
   const [inspectedSubSourceMemo, setInspectedSubSourceMemo] = useState('');
   const [subUnoMemo, setSubUnoMemo] = useState('');
   const [subUnoDate, setSubUnoDate] = useState(todayIsoDate());
+  const [subComment, setSubComment] = useState('');
   const [allocatedFilterCurrentMemo, setAllocatedFilterCurrentMemo] = useState(true);
   const [omsAreaFilter, setOmsAreaFilter] = useState<'ALL' | 'ইউনিয়ন' | 'পৌরসভা'>('ALL');
   const [omsDealerTypeFilter, setOmsDealerTypeFilter] = useState<'ALL' | 'ওএমএস' | 'খাদ্য বান্ধব'>('ALL');
@@ -548,6 +566,7 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
     presidentName: string;
     unionName: string;
     allocationQty: string;
+    comment: string;
   } | null>(null);
   const [editingPendingProj, setEditingPendingProj] = useState<{
     id: string;
@@ -556,6 +575,7 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
     presidentName: string;
     unionName: string;
     allocationQty: string;
+    comment: string;
   } | null>(null);
   const [projSwipeOffsets, setProjSwipeOffsets] = useState<Record<string, number>>({});
   const projSwipeStartRef = useRef<{ id: string; startX: number; startY: number } | null>(null);
@@ -609,6 +629,7 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
     recipient: string;
     unionName: string;
     qty: string;
+    comment?: string;
   } | null>(null);
 
   const syncedMasterCardsRef = useRef<Record<string, number>>({});
@@ -620,7 +641,7 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
   >({});
   const [millerRoles, setMillerRoles] = useState<Record<string, MillerRecipientRole>>({});
   const [unoBatchQty, setUnoBatchQty] = useState<
-    Record<string, { selected: boolean; qty: string; presidentName?: string }>
+    Record<string, { selected: boolean; qty: string; presidentName?: string; comment?: string }>
   >({});
 
   // Records strictly scoped to selectedCategory & selectedFy
@@ -818,8 +839,10 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
         setDcMemo(jump.editDcRecord.dcMemo);
         setDcDate(jump.editDcRecord.dcMemoDate);
         setDcQty(String(jump.editDcRecord.allocationQty));
+        setDcComment(jump.editDcRecord.comment || '');
       } else {
         setEditingDcId(null);
+        setDcComment('');
       }
       if (jump.editSubRow) {
         setEditingSubRow(jump.editSubRow);
@@ -2167,6 +2190,7 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
     setDcMemo('');
     setDcDate(todayIsoDate());
     setDcQty('');
+    setDcComment('');
     setProjectDrafts([]);
     setUploadedExcelName('');
     setDcOcrSummary(null);
@@ -2182,6 +2206,7 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
         dcMemo,
         dcMemoDate: dcDate,
         allocationQty: parseNum(dcQty),
+        comment: dcComment.trim() || undefined,
         ...(attachedLetterId ? { scannedLetterId: attachedLetterId } : {}),
       });
       showResult(res);
@@ -2200,6 +2225,7 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
         presidentName: p.presidentName.trim(),
         unionName: p.unionName.trim(),
         allocationQty: parseNum(p.allocationQty),
+        comment: p.comment?.trim() || undefined,
       }));
 
     const res = onAddDC(
@@ -2209,6 +2235,7 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
         dcMemo,
         dcMemoDate: dcDate,
         allocationQty: parseNum(dcQty),
+        comment: dcComment.trim() || undefined,
         ...(attachedLetterId ? { scannedLetterId: attachedLetterId } : {}),
       },
       attached
@@ -2222,6 +2249,7 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
       setExtraProjectDcMemo(savedDc);
       setDcMemo('');
       setDcQty('');
+      setDcComment('');
       setProjectDrafts([]);
       const remainAfter = getMinistryUsage(selectedCategory, dcMinMemo).remaining - parseNum(dcQty);
       if (remainAfter <= 0.0005) {
@@ -2649,12 +2677,14 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
         sourceMemo: subSourceMemo,
         unoMemo: subUnoMemo,
         unoDate: subUnoDate,
+        comment: subComment.trim() || undefined,
         ...(attachedLetterId ? { scannedLetterId: attachedLetterId } : {}),
         rows,
       });
       showResult(res);
       if (res.ok) {
         persistSlotLetter('ucf', 'ucf', selectedCategory, effectiveMemo, subUnoDate, attachedLetterId);
+        setSubComment('');
         advanceSubSourceIfExhausted(dealerRequestTotal);
       }
       return;
@@ -2683,12 +2713,14 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
         sourceMemo: subSourceMemo,
         unoMemo: subUnoMemo,
         unoDate: subUnoDate,
+        comment: subComment.trim() || undefined,
         ...(attachedLetterId ? { scannedLetterId: attachedLetterId } : {}),
         rows,
       });
       showResult(res);
       if (res.ok) {
         persistSlotLetter('ucf', 'ucf', selectedCategory, effectiveMemo, subUnoDate, attachedLetterId);
+        setSubComment('');
         advanceSubSourceIfExhausted(dealerRequestTotal);
       }
       return;
@@ -2723,12 +2755,14 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
         sourceMemo: subSourceMemo,
         unoMemo: subUnoMemo,
         unoDate: subUnoDate,
+        comment: subComment.trim() || undefined,
         ...(attachedLetterId ? { scannedLetterId: attachedLetterId } : {}),
         rows,
       });
       showResult(res);
       if (res.ok) {
         persistSlotLetter('ucf', 'ucf', selectedCategory, effectiveMemo, subUnoDate, attachedLetterId);
+        setSubComment('');
         advanceSubSourceIfExhausted(dealerRequestTotal);
       }
       return;
@@ -2759,12 +2793,14 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
         sourceMemo: subSourceMemo,
         unoMemo: subUnoMemo,
         unoDate: subUnoDate,
+        comment: subComment.trim() || undefined,
         ...(attachedLetterId ? { scannedLetterId: attachedLetterId } : {}),
         rows,
       });
       showResult(res);
       if (res.ok) {
         persistSlotLetter('ucf', 'ucf', selectedCategory, effectiveMemo, subUnoDate, attachedLetterId);
+        setSubComment('');
         advanceSubSourceIfExhausted(dealerRequestTotal);
       }
     }
@@ -2782,6 +2818,7 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
       sourceMemo: subSourceMemo,
       unoMemo: subUnoMemo,
       unoDate: subUnoDate,
+      comment: subComment.trim() || undefined,
       ...(attachedLetterId ? { scannedLetterId: attachedLetterId } : {}),
       rows: [
         {
@@ -2818,6 +2855,7 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
       sourceMemo: subSourceMemo,
       unoMemo: subUnoMemo,
       unoDate: subUnoDate,
+      comment: subComment.trim() || undefined,
       ...(attachedLetterId ? { scannedLetterId: attachedLetterId } : {}),
       rows,
     });
@@ -2825,6 +2863,7 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
     if (res.ok) {
       persistSlotLetter('uno', 'uno', selectedCategory, subUnoMemo, subUnoDate, attachedLetterId);
       const savedTotal = round3(rows.reduce((s, r) => s + r.allocationQty, 0));
+      setSubComment('');
       setUnoBatchQty((prev) => {
         const next = { ...prev };
         for (const ch of checkedWithQty) {
@@ -2859,6 +2898,7 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
       sourceMemo: subSourceMemo,
       unoMemo: subUnoMemo,
       unoDate: subUnoDate,
+      comment: subComment.trim() || undefined,
       ...(attachedLetterId ? { scannedLetterId: attachedLetterId } : {}),
       rows,
     });
@@ -2866,6 +2906,7 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
     if (res.ok) {
       persistSlotLetter('uno', 'uno', selectedCategory, subUnoMemo, subUnoDate, attachedLetterId);
       const savedTotal = round3(rows.reduce((s, r) => s + r.allocationQty, 0));
+      setSubComment('');
       setUnoManualRows([
         {
           id: `um-${Date.now()}`,
@@ -2889,6 +2930,7 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
     const st = unoBatchQty[p.id];
     const qty = parseNum(st?.qty || ep.pendingQty.toFixed(3));
     const assignedPresident = (st?.presidentName ?? p.presidentName ?? '').trim();
+    const rowComment = (st?.comment ?? subComment).trim() || undefined;
     if (qty <= 0) {
       setFeedback({ ok: false, text: 'বরাদ্দের পরিমাণ ০-এর বেশি হতে হবে।' });
       return;
@@ -2907,6 +2949,7 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
           projectNo: p.projectNo,
           projectName: p.projectName,
           allocationQty: qty,
+          comment: rowComment,
         },
       ],
     });
@@ -2916,7 +2959,7 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
       setExpandedPendingProjId(null);
       setUnoBatchQty((prev) => ({
         ...prev,
-        [p.id]: { selected: false, qty: '', presidentName: assignedPresident },
+        [p.id]: { selected: false, qty: '', presidentName: assignedPresident, comment: '' },
       }));
       if (p.category === selectedCategory && normMemoNo(p.dcMemo) === normMemoNo(subSourceMemo)) {
         advanceSubSourceIfExhausted(qty);
@@ -2954,13 +2997,16 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
       firstSavedCategory = first.category;
       const rows = groupItems.map((ep) => {
         const p = ep.project;
-        const assignedPresident = (unoBatchQty[p.id]?.presidentName ?? p.presidentName ?? '').trim();
+        const st = unoBatchQty[p.id];
+        const assignedPresident = (st?.presidentName ?? p.presidentName ?? '').trim();
+        const rowComment = (st?.comment ?? subComment).trim() || undefined;
         return {
           unionName: p.unionName,
           recipientName: assignedPresident || p.projectName,
           projectNo: p.projectNo,
           projectName: p.projectName,
-          allocationQty: parseNum(unoBatchQty[p.id].qty),
+          allocationQty: parseNum(st.qty),
+          comment: rowComment,
         };
       });
       const res = onSaveUNOBatch({
@@ -2968,6 +3014,7 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
         sourceMemo: first.dcMemo,
         unoMemo: subUnoMemo,
         unoDate: subUnoDate,
+        comment: subComment.trim() || undefined,
         ...(attachedLetterId ? { scannedLetterId: attachedLetterId } : {}),
         rows,
       });
@@ -2978,6 +3025,7 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
     showResult(lastRes);
     if (lastRes.ok) {
       persistSlotLetter('uno', 'uno', firstSavedCategory, subUnoMemo, subUnoDate, attachedLetterId);
+      setSubComment('');
       setExpandedPendingProjId(null);
       advanceSubSourceIfExhausted(savedTotal);
     }
@@ -3050,6 +3098,7 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
         dcMemo: string;
         dcMemoDate: string;
         allocationQty: number;
+        comment?: string;
       };
       editSubRow?: {
         id: string;
@@ -3059,6 +3108,7 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
         recipient: string;
         unionName: string;
         qty: string;
+        comment?: string;
       };
     }
   ) => {
@@ -3071,6 +3121,7 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
         setDcMemo(opts.editDcRecord.dcMemo);
         setDcDate(opts.editDcRecord.dcMemoDate);
         setDcQty(String(opts.editDcRecord.allocationQty));
+        setDcComment(opts.editDcRecord.comment || '');
       }
       if (opts.editSubRow) {
         if (opts.subSourceMemo) {
@@ -5191,6 +5242,7 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
                                 presidentName: p.presidentName.trim(),
                                 unionName: p.unionName.trim(),
                                 allocationQty: parseNum(p.allocationQty),
+                                comment: p.comment?.trim() || undefined,
                               }));
                             const res = onAddProjectsToDC(selectedCategory, extraProjectDcMemo, cleaned);
                             showResult(res);
@@ -5253,119 +5305,133 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
                                             className="col-span-2 rounded border border-slate-300 bg-white px-2 py-1 text-[11px]"
                                           />
                                         </div>
-                                        <div className="grid grid-cols-2 gap-1">
-                                          <select
-                                            value={editingStep2Proj.unionName}
-                                            onChange={(e) =>
-                                              setEditingStep2Proj((prev) =>
-                                                prev ? { ...prev, unionName: e.target.value } : prev
-                                              )
-                                            }
-                                            className="rounded border border-slate-300 bg-white px-2 py-1 text-[11px]"
-                                          >
-                                            <option value="">-- ইউনিয়ন --</option>
-                                            {getUnionOptions(editingStep2Proj.unionName).map((u) => (
-                                              <option key={u} value={u}>
-                                                {u}
-                                              </option>
-                                            ))}
-                                          </select>
+                                          <div className="grid grid-cols-2 gap-1">
+                                            <select
+                                              value={editingStep2Proj.unionName}
+                                              onChange={(e) =>
+                                                setEditingStep2Proj((prev) =>
+                                                  prev ? { ...prev, unionName: e.target.value } : prev
+                                                )
+                                              }
+                                              className="rounded border border-slate-300 bg-white px-2 py-1 text-[11px]"
+                                            >
+                                              <option value="">-- ইউনিয়ন --</option>
+                                              {getUnionOptions(editingStep2Proj.unionName).map((u) => (
+                                                <option key={u} value={u}>
+                                                  {u}
+                                                </option>
+                                              ))}
+                                            </select>
+                                            <input
+                                              type="text"
+                                              value={editingStep2Proj.presidentName}
+                                              onChange={(e) =>
+                                                setEditingStep2Proj((prev) =>
+                                                  prev ? { ...prev, presidentName: e.target.value } : prev
+                                                )
+                                              }
+                                              placeholder="সভাপতি / সম্পাদক"
+                                              className="rounded border border-slate-300 bg-white px-2 py-1 text-[11px]"
+                                            />
+                                          </div>
                                           <input
                                             type="text"
-                                            value={editingStep2Proj.presidentName}
+                                            value={editingStep2Proj.comment}
                                             onChange={(e) =>
                                               setEditingStep2Proj((prev) =>
-                                                prev ? { ...prev, presidentName: e.target.value } : prev
+                                                prev ? { ...prev, comment: e.target.value } : prev
                                               )
                                             }
-                                            placeholder="সভাপতি / সম্পাদক"
-                                            className="rounded border border-slate-300 bg-white px-2 py-1 text-[11px]"
+                                            placeholder="মন্তব্য (ঐচ্ছিক)"
+                                            className="w-full rounded border border-slate-300 bg-white px-2 py-1 text-[11px]"
                                           />
                                         </div>
-                                      </div>
-                                    ) : (
-                                      <>
-                                        <div className="font-bold text-slate-900">
-                                          {toBnDigits(p.projectNo)} — {p.projectName}
-                                        </div>
-                                        <div className="text-[11px] text-slate-500">
-                                          {p.unionName}
-                                          {p.presidentName ? ` · সভাপতি: ${p.presidentName}` : ''}
-                                        </div>
-                                      </>
-                                    )}
-                                  </td>
-                                  <td className="py-1.5 px-3 text-slate-600">{toBnDigits(p.dcMemo)}</td>
-                                  <td className="py-1.5 px-3 text-right font-bold">
-                                    {isEd ? (
-                                      <input
-                                        type="number"
-                                        step="0.001"
-                                        value={editingStep2Proj.allocationQty}
-                                        onChange={(e) =>
-                                          setEditingStep2Proj((prev) =>
-                                            prev ? { ...prev, allocationQty: e.target.value } : prev
-                                          )
-                                        }
-                                        className="w-20 rounded border border-slate-300 bg-white px-2 py-1 text-right text-[11px] font-bold"
-                                      />
-                                    ) : (
-                                      formatBnQty(p.allocationQty)
-                                    )}
-                                  </td>
-                                  {(onUpdateProject || onDeleteProject) && (
-                                    <td className="py-1.5 px-2 text-center whitespace-nowrap">
-                                      {isEd ? (
-                                        <div className="inline-flex items-center gap-1">
-                                          <button
-                                            type="button"
-                                            onClick={() => {
-                                              if (!onUpdateProject) return;
-                                              const res = onUpdateProject(p.id, {
-                                                projectNo: editingStep2Proj.projectNo,
-                                                projectName: editingStep2Proj.projectName,
-                                                presidentName: editingStep2Proj.presidentName,
-                                                unionName: editingStep2Proj.unionName,
-                                                allocationQty: parseNum(editingStep2Proj.allocationQty),
-                                              });
-                                              showResult(res);
-                                              if (res.ok) setEditingStep2Proj(null);
-                                            }}
-                                            className="p-1.5 text-white bg-[#E2136E] hover:bg-[#B80D58] rounded cursor-pointer"
-                                            title="সংরক্ষণ"
-                                          >
-                                            <Check className="h-3.5 w-3.5" />
-                                          </button>
-                                          <button
-                                            type="button"
-                                            onClick={() => setEditingStep2Proj(null)}
-                                            className="p-1.5 text-slate-600 bg-slate-100 hover:bg-slate-200 rounded cursor-pointer"
-                                            title="বাতিল"
-                                          >
-                                            <X className="h-3.5 w-3.5" />
-                                          </button>
-                                        </div>
                                       ) : (
-                                        <div className="inline-flex items-center gap-1">
-                                          {onUpdateProject && (
+                                        <>
+                                          <div className="font-bold text-slate-900">
+                                            {toBnDigits(p.projectNo)} — {p.projectName}
+                                          </div>
+                                          <div className="text-[11px] text-slate-500">
+                                            {p.unionName}
+                                            {p.presidentName ? ` · সভাপতি: ${p.presidentName}` : ''}
+                                            {p.comment ? ` · মন্তব্য: ${p.comment}` : ''}
+                                          </div>
+                                        </>
+                                      )}
+                                    </td>
+                                    <td className="py-1.5 px-3 text-slate-600">{toBnDigits(p.dcMemo)}</td>
+                                    <td className="py-1.5 px-3 text-right font-bold">
+                                      {isEd ? (
+                                        <input
+                                          type="number"
+                                          step="0.001"
+                                          value={editingStep2Proj.allocationQty}
+                                          onChange={(e) =>
+                                            setEditingStep2Proj((prev) =>
+                                              prev ? { ...prev, allocationQty: e.target.value } : prev
+                                            )
+                                          }
+                                          className="w-20 rounded border border-slate-300 bg-white px-2 py-1 text-right text-[11px] font-bold"
+                                        />
+                                      ) : (
+                                        formatBnQty(p.allocationQty)
+                                      )}
+                                    </td>
+                                    {(onUpdateProject || onDeleteProject) && (
+                                      <td className="py-1.5 px-2 text-center whitespace-nowrap">
+                                        {isEd ? (
+                                          <div className="inline-flex items-center gap-1">
                                             <button
                                               type="button"
-                                              onClick={() =>
-                                                setEditingStep2Proj({
-                                                  id: p.id,
-                                                  projectNo: p.projectNo,
-                                                  projectName: p.projectName,
-                                                  presidentName: p.presidentName,
-                                                  unionName: p.unionName,
-                                                  allocationQty: String(p.allocationQty),
-                                                })
-                                              }
-                                              className="p-1.5 text-[#E2136E] hover:bg-rose-50 rounded cursor-pointer"
-                                              title="প্রকল্প এডিট করুন"
+                                              onClick={() => {
+                                                if (!onUpdateProject) return;
+                                                const res = onUpdateProject(p.id, {
+                                                  projectNo: editingStep2Proj.projectNo,
+                                                  projectName: editingStep2Proj.projectName,
+                                                  presidentName: editingStep2Proj.presidentName,
+                                                  unionName: editingStep2Proj.unionName,
+                                                  allocationQty: parseNum(editingStep2Proj.allocationQty),
+                                                  comment: editingStep2Proj.comment.trim() || undefined,
+                                                });
+                                                showResult(res);
+                                                if (res.ok) setEditingStep2Proj(null);
+                                              }}
+                                              className="p-1.5 text-white bg-[#E2136E] hover:bg-[#B80D58] rounded cursor-pointer"
+                                              title="সংরক্ষণ"
                                             >
-                                              <Pencil className="h-3.5 w-3.5" />
+                                              <Check className="h-3.5 w-3.5" />
                                             </button>
-                                          )}
+                                            <button
+                                              type="button"
+                                              onClick={() => setEditingStep2Proj(null)}
+                                              className="p-1.5 text-slate-600 bg-slate-100 hover:bg-slate-200 rounded cursor-pointer"
+                                              title="বাতিল"
+                                            >
+                                              <X className="h-3.5 w-3.5" />
+                                            </button>
+                                          </div>
+                                        ) : (
+                                          <div className="inline-flex items-center gap-1">
+                                            {onUpdateProject && (
+                                              <button
+                                                type="button"
+                                                onClick={() =>
+                                                  setEditingStep2Proj({
+                                                    id: p.id,
+                                                    projectNo: p.projectNo,
+                                                    projectName: p.projectName,
+                                                    presidentName: p.presidentName,
+                                                    unionName: p.unionName,
+                                                    allocationQty: String(p.allocationQty),
+                                                    comment: p.comment || '',
+                                                  })
+                                                }
+                                                className="p-1.5 text-[#E2136E] hover:bg-rose-50 rounded cursor-pointer"
+                                                title="প্রকল্প এডিট করুন"
+                                              >
+                                                <Pencil className="h-3.5 w-3.5" />
+                                              </button>
+                                            )}
                                           {onDeleteProject && (
                                             <button
                                               type="button"
@@ -5511,107 +5577,127 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
                                             className="w-full rounded border border-slate-300 px-2 py-1 text-xs"
                                             placeholder="ডিলার/প্রাপক"
                                           />
-                                          <select
-                                            value={editingSubRow.unionName}
+                                            <select
+                                              value={editingSubRow.unionName}
+                                              onChange={(e) =>
+                                                setEditingSubRow((prev) =>
+                                                  prev ? { ...prev, unionName: e.target.value } : prev
+                                                )
+                                              }
+                                              className="w-full rounded border border-slate-300 bg-white px-2 py-1 text-xs"
+                                            >
+                                              <option value="">-- ইউনিয়ন --</option>
+                                              {getUnionOptions(editingSubRow.unionName).map((un) => (
+                                                <option key={un} value={un}>
+                                                  {un}
+                                                </option>
+                                              ))}
+                                            </select>
+                                            <input
+                                              type="text"
+                                              value={editingSubRow.comment || ''}
+                                              onChange={(e) =>
+                                                setEditingSubRow((prev) =>
+                                                  prev ? { ...prev, comment: e.target.value } : prev
+                                                )
+                                              }
+                                              className="w-full rounded border border-slate-300 px-2 py-1 text-xs"
+                                              placeholder="মন্তব্য (ঐচ্ছিক)"
+                                            />
+                                          </div>
+                                        ) : (
+                                          <div>
+                                            <div>
+                                              <span className="font-semibold">{s.dealerName}</span> ·{' '}
+                                              {s.unionName}
+                                            </div>
+                                            {s.comment && (
+                                              <div className="text-[11px] text-slate-500">
+                                                মন্তব্য: {s.comment}
+                                              </div>
+                                            )}
+                                          </div>
+                                        )}
+                                      </td>
+                                      <td className="py-2 px-2.5 text-right font-bold">
+                                        {isEditing ? (
+                                          <input
+                                            type="number"
+                                            step="0.001"
+                                            value={editingSubRow.qty}
                                             onChange={(e) =>
                                               setEditingSubRow((prev) =>
-                                                prev ? { ...prev, unionName: e.target.value } : prev
+                                                prev ? { ...prev, qty: e.target.value } : prev
                                               )
                                             }
-                                            className="w-full rounded border border-slate-300 bg-white px-2 py-1 text-xs"
-                                          >
-                                            <option value="">-- ইউনিয়ন --</option>
-                                            {getUnionOptions(editingSubRow.unionName).map((un) => (
-                                              <option key={un} value={un}>
-                                                {un}
-                                              </option>
-                                            ))}
-                                          </select>
-                                        </div>
-                                      ) : (
-                                        <>
-                                          <span className="font-semibold">{s.dealerName}</span> ·{' '}
-                                          {s.unionName}
-                                        </>
-                                      )}
-                                    </td>
-                                    <td className="py-2 px-2.5 text-right font-bold">
-                                      {isEditing ? (
-                                        <input
-                                          type="number"
-                                          step="0.001"
-                                          value={editingSubRow.qty}
-                                          onChange={(e) =>
-                                            setEditingSubRow((prev) =>
-                                              prev ? { ...prev, qty: e.target.value } : prev
-                                            )
-                                          }
-                                          className="w-24 rounded border border-slate-300 px-2 py-1 text-right font-bold"
-                                        />
-                                      ) : (
-                                        formatBnQty(s.allocationQty)
-                                      )}
-                                    </td>
-                                    <td
-                                      className={`py-2 px-2.5 text-right font-bold ${
-                                        remDo > 0.0005 ? 'text-[#E2136E]' : 'text-emerald-700'
-                                      }`}
-                                    >
-                                      {formatBnQty(remDo)}
-                                    </td>
-                                    <td className="py-2 px-2.5 text-center whitespace-nowrap">
-                                      {isEditing ? (
-                                        <div className="inline-flex items-center gap-1">
-                                          <button
-                                            type="button"
-                                            onClick={() => {
-                                              if (!onUpdateDealerSub) return;
-                                              const res = onUpdateDealerSub(s.id, {
-                                                unoMemo: editingSubRow.unoMemo,
-                                                unoDate: editingSubRow.unoDate,
-                                                dealerName: editingSubRow.recipient,
-                                                unionName: editingSubRow.unionName,
-                                                allocationQty: parseNum(editingSubRow.qty),
-                                              });
-                                              showResult(res);
-                                              if (res.ok) setEditingSubRow(null);
-                                            }}
-                                            className="p-2 text-white bg-[#E2136E] hover:bg-[#B80D58] rounded cursor-pointer"
-                                            title="সংরক্ষণ"
-                                          >
-                                            <Check className="h-3.5 w-3.5" />
-                                          </button>
-                                          <button
-                                            type="button"
-                                            onClick={() => setEditingSubRow(null)}
-                                            className="p-2 text-slate-600 bg-slate-100 hover:bg-slate-200 rounded cursor-pointer"
-                                            title="বাতিল"
-                                          >
-                                            <X className="h-3.5 w-3.5" />
-                                          </button>
-                                        </div>
-                                      ) : (
-                                        <div className="inline-flex items-center gap-1">
-                                          {onUpdateDealerSub && (
+                                            className="w-24 rounded border border-slate-300 px-2 py-1 text-right font-bold"
+                                          />
+                                        ) : (
+                                          formatBnQty(s.allocationQty)
+                                        )}
+                                      </td>
+                                      <td
+                                        className={`py-2 px-2.5 text-right font-bold ${
+                                          remDo > 0.0005 ? 'text-[#E2136E]' : 'text-emerald-700'
+                                        }`}
+                                      >
+                                        {formatBnQty(remDo)}
+                                      </td>
+                                      <td className="py-2 px-2.5 text-center whitespace-nowrap">
+                                        {isEditing ? (
+                                          <div className="inline-flex items-center gap-1">
                                             <button
                                               type="button"
-                                              onClick={() =>
-                                                setEditingSubRow({
-                                                  id: s.id,
-                                                  kind: 'dealer',
-                                                  unoMemo: s.unoMemo,
-                                                  unoDate: s.unoDate,
-                                                  recipient: s.dealerName,
-                                                  unionName: s.unionName,
-                                                  qty: String(s.allocationQty),
-                                                })
-                                              }
-                                              className="p-2 text-[#E2136E] hover:bg-rose-50 rounded cursor-pointer"
-                                              title="এডিট করুন"
+                                              onClick={() => {
+                                                if (!onUpdateDealerSub) return;
+                                                const res = onUpdateDealerSub(s.id, {
+                                                  unoMemo: editingSubRow.unoMemo,
+                                                  unoDate: editingSubRow.unoDate,
+                                                  dealerName: editingSubRow.recipient,
+                                                  unionName: editingSubRow.unionName,
+                                                  allocationQty: parseNum(editingSubRow.qty),
+                                                  comment: editingSubRow.comment?.trim() || undefined,
+                                                });
+                                                showResult(res);
+                                                if (res.ok) setEditingSubRow(null);
+                                              }}
+                                              className="p-2 text-white bg-[#E2136E] hover:bg-[#B80D58] rounded cursor-pointer"
+                                              title="সংরক্ষণ"
                                             >
-                                              <Pencil className="h-3.5 w-3.5" />
+                                              <Check className="h-3.5 w-3.5" />
                                             </button>
-                                          )}
+                                            <button
+                                              type="button"
+                                              onClick={() => setEditingSubRow(null)}
+                                              className="p-2 text-slate-600 bg-slate-100 hover:bg-slate-200 rounded cursor-pointer"
+                                              title="বাতিল"
+                                            >
+                                              <X className="h-3.5 w-3.5" />
+                                            </button>
+                                          </div>
+                                        ) : (
+                                          <div className="inline-flex items-center gap-1">
+                                            {onUpdateDealerSub && (
+                                              <button
+                                                type="button"
+                                                onClick={() =>
+                                                  setEditingSubRow({
+                                                    id: s.id,
+                                                    kind: 'dealer',
+                                                    unoMemo: s.unoMemo,
+                                                    unoDate: s.unoDate,
+                                                    recipient: s.dealerName,
+                                                    unionName: s.unionName,
+                                                    qty: String(s.allocationQty),
+                                                    comment: s.comment || '',
+                                                  })
+                                                }
+                                                className="p-2 text-[#E2136E] hover:bg-rose-50 rounded cursor-pointer"
+                                                title="এডিট করুন"
+                                              >
+                                                <Pencil className="h-3.5 w-3.5" />
+                                              </button>
+                                            )}
                                           <button
                                             type="button"
                                             onClick={() => onDeleteDealerSub(s.id)}
@@ -5698,108 +5784,128 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
                                             }
                                             className="w-full rounded border border-slate-300 px-2 py-1 text-xs"
                                           />
-                                          <select
-                                            value={editingSubRow.unionName}
+                                            <select
+                                              value={editingSubRow.unionName}
+                                              onChange={(e) =>
+                                                setEditingSubRow((prev) =>
+                                                  prev ? { ...prev, unionName: e.target.value } : prev
+                                                )
+                                              }
+                                              className="w-full rounded border border-slate-300 bg-white px-2 py-1 text-xs"
+                                            >
+                                              <option value="">-- ইউনিয়ন --</option>
+                                              {getUnionOptions(editingSubRow.unionName).map((un) => (
+                                                <option key={un} value={un}>
+                                                  {un}
+                                                </option>
+                                              ))}
+                                            </select>
+                                            <input
+                                              type="text"
+                                              value={editingSubRow.comment || ''}
+                                              onChange={(e) =>
+                                                setEditingSubRow((prev) =>
+                                                  prev ? { ...prev, comment: e.target.value } : prev
+                                                )
+                                              }
+                                              className="w-full rounded border border-slate-300 px-2 py-1 text-xs"
+                                              placeholder="মন্তব্য (ঐচ্ছিক)"
+                                            />
+                                          </div>
+                                        ) : (
+                                          <div>
+                                            <div>
+                                              <span className="font-semibold">{u.recipientName}</span> ·{' '}
+                                              {u.unionName}
+                                              {u.projectNo ? ` (${toBnDigits(u.projectNo)})` : ''}
+                                            </div>
+                                            {u.comment && (
+                                              <div className="text-[11px] text-slate-500">
+                                                মন্তব্য: {u.comment}
+                                              </div>
+                                            )}
+                                          </div>
+                                        )}
+                                      </td>
+                                      <td className="py-2 px-2.5 text-right font-bold">
+                                        {isEditing ? (
+                                          <input
+                                            type="number"
+                                            step="0.001"
+                                            value={editingSubRow.qty}
                                             onChange={(e) =>
                                               setEditingSubRow((prev) =>
-                                                prev ? { ...prev, unionName: e.target.value } : prev
+                                                prev ? { ...prev, qty: e.target.value } : prev
                                               )
                                             }
-                                            className="w-full rounded border border-slate-300 bg-white px-2 py-1 text-xs"
-                                          >
-                                            <option value="">-- ইউনিয়ন --</option>
-                                            {getUnionOptions(editingSubRow.unionName).map((un) => (
-                                              <option key={un} value={un}>
-                                                {un}
-                                              </option>
-                                            ))}
-                                          </select>
-                                        </div>
-                                      ) : (
-                                        <>
-                                          <span className="font-semibold">{u.recipientName}</span> ·{' '}
-                                          {u.unionName}
-                                          {u.projectNo ? ` (${toBnDigits(u.projectNo)})` : ''}
-                                        </>
-                                      )}
-                                    </td>
-                                    <td className="py-2 px-2.5 text-right font-bold">
-                                      {isEditing ? (
-                                        <input
-                                          type="number"
-                                          step="0.001"
-                                          value={editingSubRow.qty}
-                                          onChange={(e) =>
-                                            setEditingSubRow((prev) =>
-                                              prev ? { ...prev, qty: e.target.value } : prev
-                                            )
-                                          }
-                                          className="w-24 rounded border border-slate-300 px-2 py-1 text-right font-bold"
-                                        />
-                                      ) : (
-                                        formatBnQty(u.allocationQty)
-                                      )}
-                                    </td>
-                                    <td
-                                      className={`py-2 px-2.5 text-right font-bold ${
-                                        remDo > 0.0005 ? 'text-[#E2136E]' : 'text-emerald-700'
-                                      }`}
-                                    >
-                                      {formatBnQty(remDo)}
-                                    </td>
-                                    <td className="py-2 px-2.5 text-center whitespace-nowrap">
-                                      {isEditing ? (
-                                        <div className="inline-flex items-center gap-1">
-                                          <button
-                                            type="button"
-                                            onClick={() => {
-                                              if (!onUpdateUNOSub) return;
-                                              const res = onUpdateUNOSub(u.id, {
-                                                unoMemo: editingSubRow.unoMemo,
-                                                unoDate: editingSubRow.unoDate,
-                                                recipientName: editingSubRow.recipient,
-                                                unionName: editingSubRow.unionName,
-                                                allocationQty: parseNum(editingSubRow.qty),
-                                              });
-                                              showResult(res);
-                                              if (res.ok) setEditingSubRow(null);
-                                            }}
-                                            className="p-2 text-white bg-[#E2136E] hover:bg-[#B80D58] rounded cursor-pointer"
-                                            title="সংরক্ষণ"
-                                          >
-                                            <Check className="h-3.5 w-3.5" />
-                                          </button>
-                                          <button
-                                            type="button"
-                                            onClick={() => setEditingSubRow(null)}
-                                            className="p-2 text-slate-600 bg-slate-100 hover:bg-slate-200 rounded cursor-pointer"
-                                            title="বাতিল"
-                                          >
-                                            <X className="h-3.5 w-3.5" />
-                                          </button>
-                                        </div>
-                                      ) : (
-                                        <div className="inline-flex items-center gap-1">
-                                          {onUpdateUNOSub && (
+                                            className="w-24 rounded border border-slate-300 px-2 py-1 text-right font-bold"
+                                          />
+                                        ) : (
+                                          formatBnQty(u.allocationQty)
+                                        )}
+                                      </td>
+                                      <td
+                                        className={`py-2 px-2.5 text-right font-bold ${
+                                          remDo > 0.0005 ? 'text-[#E2136E]' : 'text-emerald-700'
+                                        }`}
+                                      >
+                                        {formatBnQty(remDo)}
+                                      </td>
+                                      <td className="py-2 px-2.5 text-center whitespace-nowrap">
+                                        {isEditing ? (
+                                          <div className="inline-flex items-center gap-1">
                                             <button
                                               type="button"
-                                              onClick={() =>
-                                                setEditingSubRow({
-                                                  id: u.id,
-                                                  kind: 'uno',
-                                                  unoMemo: u.unoMemo,
-                                                  unoDate: u.unoDate,
-                                                  recipient: u.recipientName,
-                                                  unionName: u.unionName,
-                                                  qty: String(u.allocationQty),
-                                                })
-                                              }
-                                              className="p-2 text-[#E2136E] hover:bg-rose-50 rounded cursor-pointer"
-                                              title="এডিট করুন"
+                                              onClick={() => {
+                                                if (!onUpdateUNOSub) return;
+                                                const res = onUpdateUNOSub(u.id, {
+                                                  unoMemo: editingSubRow.unoMemo,
+                                                  unoDate: editingSubRow.unoDate,
+                                                  recipientName: editingSubRow.recipient,
+                                                  unionName: editingSubRow.unionName,
+                                                  allocationQty: parseNum(editingSubRow.qty),
+                                                  comment: editingSubRow.comment?.trim() || undefined,
+                                                });
+                                                showResult(res);
+                                                if (res.ok) setEditingSubRow(null);
+                                              }}
+                                              className="p-2 text-white bg-[#E2136E] hover:bg-[#B80D58] rounded cursor-pointer"
+                                              title="সংরক্ষণ"
                                             >
-                                              <Pencil className="h-3.5 w-3.5" />
+                                              <Check className="h-3.5 w-3.5" />
                                             </button>
-                                          )}
+                                            <button
+                                              type="button"
+                                              onClick={() => setEditingSubRow(null)}
+                                              className="p-2 text-slate-600 bg-slate-100 hover:bg-slate-200 rounded cursor-pointer"
+                                              title="বাতিল"
+                                            >
+                                              <X className="h-3.5 w-3.5" />
+                                            </button>
+                                          </div>
+                                        ) : (
+                                          <div className="inline-flex items-center gap-1">
+                                            {onUpdateUNOSub && (
+                                              <button
+                                                type="button"
+                                                onClick={() =>
+                                                  setEditingSubRow({
+                                                    id: u.id,
+                                                    kind: 'uno',
+                                                    unoMemo: u.unoMemo,
+                                                    unoDate: u.unoDate,
+                                                    recipient: u.recipientName,
+                                                    unionName: u.unionName,
+                                                    qty: String(u.allocationQty),
+                                                    comment: u.comment || '',
+                                                  })
+                                                }
+                                                className="p-2 text-[#E2136E] hover:bg-rose-50 rounded cursor-pointer"
+                                                title="এডিট করুন"
+                                              >
+                                                <Pencil className="h-3.5 w-3.5" />
+                                              </button>
+                                            )}
                                           <button
                                             type="button"
                                             onClick={() => onDeleteUNOSub(u.id)}
@@ -6114,6 +6220,18 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
                                   required
                                   value={subUnoDate}
                                   onChange={(e) => setSubUnoDate(e.target.value)}
+                                  className="w-full min-h-[42px] rounded-xl border border-slate-300 px-3 py-2 focus:outline-none focus:border-[#E2136E]"
+                                />
+                              </div>
+                              <div className="sm:col-span-2">
+                                <label className="block font-bold text-slate-700 mb-1">
+                                  মন্তব্য (ঐচ্ছিক — রেজিস্টারে দেখাবে)
+                                </label>
+                                <input
+                                  type="text"
+                                  value={subComment}
+                                  onChange={(e) => setSubComment(e.target.value)}
+                                  placeholder="মন্তব্য লিখুন..."
                                   className="w-full min-h-[42px] rounded-xl border border-slate-300 px-3 py-2 focus:outline-none focus:border-[#E2136E]"
                                 />
                               </div>
@@ -7741,6 +7859,18 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
                                   className="w-full min-h-[42px] rounded-xl border border-slate-300 px-3 py-2 focus:outline-none focus:border-[#E2136E]"
                                 />
                               </div>
+                              <div className="sm:col-span-2">
+                                <label className="block font-bold text-slate-700 mb-1">
+                                  মন্তব্য (ঐচ্ছিক — রেজিস্টারে দেখাবে)
+                                </label>
+                                <input
+                                  type="text"
+                                  value={subComment}
+                                  onChange={(e) => setSubComment(e.target.value)}
+                                  placeholder="মন্তব্য লিখুন..."
+                                  className="w-full min-h-[42px] rounded-xl border border-slate-300 px-3 py-2 focus:outline-none focus:border-[#E2136E]"
+                                />
+                              </div>
                             </div>
 
                             {/* Chairman Batch Summary + Equal Divide */}
@@ -7947,6 +8077,18 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
                                   required
                                   value={subUnoDate}
                                   onChange={(e) => setSubUnoDate(e.target.value)}
+                                  className="w-full min-h-[42px] rounded-xl border border-slate-300 px-3 py-2 focus:outline-none focus:border-[#E2136E]"
+                                />
+                              </div>
+                              <div className="sm:col-span-2">
+                                <label className="block font-bold text-slate-700 mb-1">
+                                  মন্তব্য (ঐচ্ছিক — রেজিস্টারে দেখাবে)
+                                </label>
+                                <input
+                                  type="text"
+                                  value={subComment}
+                                  onChange={(e) => setSubComment(e.target.value)}
+                                  placeholder="মন্তব্য লিখুন..."
                                   className="w-full min-h-[42px] rounded-xl border border-slate-300 px-3 py-2 focus:outline-none focus:border-[#E2136E]"
                                 />
                               </div>
@@ -8188,6 +8330,18 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
                                       className="w-full min-h-[46px] rounded-xl border border-slate-300 px-3.5 py-2 text-sm focus:outline-none focus:border-[#E2136E]"
                                     />
                                   </div>
+                                  <div className="sm:col-span-2">
+                                    <label className="block font-bold text-slate-700 mb-1">
+                                      মন্তব্য (ঐচ্ছিক — রেজিস্টারে দেখাবে)
+                                    </label>
+                                    <input
+                                      type="text"
+                                      value={subComment}
+                                      onChange={(e) => setSubComment(e.target.value)}
+                                      placeholder="মন্তব্য লিখুন..."
+                                      className="w-full min-h-[44px] rounded-xl border border-slate-300 px-3.5 py-2 text-sm focus:outline-none focus:border-[#E2136E]"
+                                    />
+                                  </div>
                                 </div>
 
                                 <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-xs sm:text-sm">
@@ -8390,6 +8544,7 @@ export const CategoryEntryView: React.FC<CategoryEntryViewProps> = ({
                                                                 presidentName: p.presidentName,
                                                                 unionName: p.unionName,
                                                                 allocationQty: String(p.allocationQty),
+                                                                comment: p.comment || '',
                                                               }
                                                         );
                                                       }}

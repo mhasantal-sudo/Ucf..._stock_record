@@ -98,6 +98,22 @@
     margin: 0 !important;
   }
 
+  .report-zoom-outer {
+    width: auto !important;
+    height: auto !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    overflow: visible !important;
+  }
+
+  .report-zoom-inner {
+    position: static !important;
+    width: auto !important;
+    min-width: 0 !important;
+    transform: none !important;
+    margin: 0 !important;
+  }
+
   .official-print-pages-host {
     transform: none !important;
     margin: 0 !important;
@@ -106,6 +122,13 @@
     min-width: 0 !important;
     width: 100% !important;
     display: block !important;
+  }
+
+  .official-report-sheet {
+    border: none !important;
+    border-radius: 0 !important;
+    box-shadow: none !important;
+    overflow: visible !important;
   }
 
   .report-a4-page,
@@ -153,10 +176,17 @@
   word-break: normal;
 }
 
+.official-table--compact {
+  width: 100%;
+  max-width: 100%;
+  box-sizing: border-box;
+}
+
 .official-table--compact th,
 .official-table--compact td {
-  padding: 2.5px 2.5px;
-  line-height: 1.24;
+  padding: var(--compact-pad-y, 2px) var(--compact-pad-x, 1.5px);
+  line-height: 1.22;
+  box-sizing: border-box;
 }
 
 .official-table thead {
@@ -175,6 +205,72 @@
 .official-table th {
   page-break-inside: avoid;
   break-inside: avoid;
+}
+
+.official-report-sheet {
+  font-size: calc(12px * var(--report-font-scale, 1));
+}
+
+.official-report-sheet .text-xs,
+.official-report-sheet .text-\[11px\] {
+  font-size: calc(12px * var(--report-font-scale, 1));
+}
+
+.official-report-sheet .text-sm {
+  font-size: calc(14px * var(--report-font-scale, 1));
+}
+
+.official-report-sheet .text-base {
+  font-size: calc(16px * var(--report-font-scale, 1));
+}
+
+.official-report-sheet .text-lg {
+  font-size: calc(18px * var(--report-font-scale, 1));
+}
+
+.official-report-sheet .text-xl {
+  font-size: calc(20px * var(--report-font-scale, 1));
+}
+
+.official-report-sheet table.official-table,
+.official-report-sheet table.official-table th,
+.official-report-sheet table.official-table td,
+.official-report-sheet table.official-table th *,
+.official-report-sheet table.official-table td * {
+  font-size: calc(11.5px * var(--table-font-scale, 1));
+}
+
+.official-report-sheet table.official-table--compact,
+.official-report-sheet table.official-table--compact th,
+.official-report-sheet table.official-table--compact td,
+.official-report-sheet table.official-table--compact th *,
+.official-report-sheet table.official-table--compact td * {
+  font-size: calc(10.5px * var(--table-font-scale, 1));
+}
+
+.official-report-sheet--mexp,
+.official-report-sheet--mexp .text-xs,
+.official-report-sheet--mexp .text-sm,
+.official-report-sheet--mexp .text-base,
+.official-report-sheet--mexp p,
+.official-report-sheet--mexp div,
+.official-report-sheet--mexp span,
+.official-report-sheet--mexp input {
+  font-size: var(--mexp-outside-font, calc(12px * var(--report-font-scale, 1)));
+}
+
+.official-report-sheet--mexp table.official-table,
+.official-report-sheet--mexp table.official-table th,
+.official-report-sheet--mexp table.official-table td,
+.official-report-sheet--mexp table.official-table th *,
+.official-report-sheet--mexp table.official-table td * {
+  font-size: var(--mexp-table-font, calc(12px * var(--table-font-scale, 1)));
+}
+
+.official-report-sheet--mexp table.official-table th,
+.official-report-sheet--mexp table.official-table td {
+  padding: 2.5px 4px;
+  line-height: 1.24;
 }
 
 .gsi-material-button {

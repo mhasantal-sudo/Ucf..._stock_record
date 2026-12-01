@@ -77,6 +77,7 @@ interface PendingProjectsWorkspaceProps {
       projectNo?: string;
       projectName?: string;
       allocationQty: number;
+      comment?: string;
     }>;
   }) => ActionResult;
   onUpdateUNOSub?: (
@@ -87,6 +88,7 @@ interface PendingProjectsWorkspaceProps {
       unionName: string;
       recipientName: string;
       allocationQty: number;
+      comment?: string;
     }
   ) => ActionResult;
   onDeleteUNOSub: (id: string) => void;
@@ -102,6 +104,7 @@ interface PendingProjectsWorkspaceProps {
       presidentName: string;
       unionName: string;
       allocationQty: number;
+      comment?: string;
     }
   ) => ActionResult;
   onDeleteProject?: (id: string) => void;
@@ -153,7 +156,7 @@ export const PendingProjectsWorkspace: React.FC<PendingProjectsWorkspaceProps> =
   // Selected project for one-by-one entry
   const [expandedProjectId, setExpandedProjectId] = useState<string | null>(null);
   const [draftByProject, setDraftByProject] = useState<
-    Record<string, { unoMemo: string; unoDate: string; presidentName: string; qty: string }>
+    Record<string, { unoMemo: string; unoDate: string; presidentName: string; qty: string; comment: string }>
   >({});
 
   // Slide-to-transfer state
@@ -177,6 +180,7 @@ export const PendingProjectsWorkspace: React.FC<PendingProjectsWorkspaceProps> =
     recipient: string;
     unionName: string;
     qty: string;
+    comment: string;
   } | null>(null);
 
   // Editing pending project record itself
@@ -187,6 +191,7 @@ export const PendingProjectsWorkspace: React.FC<PendingProjectsWorkspaceProps> =
     presidentName: string;
     unionName: string;
     allocationQty: string;
+    comment: string;
   } | null>(null);
 
   // Horizontal swipe pager for sub-tabs
@@ -387,6 +392,7 @@ export const PendingProjectsWorkspace: React.FC<PendingProjectsWorkspaceProps> =
         unoDate,
         presidentName: item.project.presidentName || '',
         qty: item.pendingQty.toFixed(3),
+        comment: '',
       }
     );
   };
@@ -409,6 +415,7 @@ export const PendingProjectsWorkspace: React.FC<PendingProjectsWorkspaceProps> =
               unoDate,
               presidentName: item.project.presidentName || '',
               qty: item.pendingQty.toFixed(3),
+              comment: '',
             },
           }
     );
@@ -514,6 +521,7 @@ export const PendingProjectsWorkspace: React.FC<PendingProjectsWorkspaceProps> =
                 presidentName:
                   (row.recipientName || '').trim() || bestItem.project.presidentName || '',
                 qty: qtyVal.toFixed(3),
+                comment: prev[bestItem.project.id]?.comment || '',
               };
             }
           }
@@ -569,6 +577,7 @@ export const PendingProjectsWorkspace: React.FC<PendingProjectsWorkspaceProps> =
           projectNo: item.project.projectNo,
           projectName: item.project.projectName,
           allocationQty: qty,
+          comment: (draft.comment || '').trim() || undefined,
         },
       ],
     });
@@ -816,6 +825,7 @@ export const PendingProjectsWorkspace: React.FC<PendingProjectsWorkspaceProps> =
                                 presidentName: p.presidentName,
                                 unionName: p.unionName,
                                 allocationQty: String(p.allocationQty),
+                                comment: p.comment || '',
                               }
                         );
                       }}
@@ -967,6 +977,20 @@ export const PendingProjectsWorkspace: React.FC<PendingProjectsWorkspaceProps> =
                       className="w-full min-h-[38px] rounded-xl border border-slate-300 bg-white px-2.5 py-1.5 text-right text-xs font-bold tabular-nums"
                     />
                   </div>
+                  <div className="sm:col-span-9">
+                    <label className="block font-bold text-slate-700 mb-1">মন্তব্য (ঐচ্ছিক)</label>
+                    <input
+                      type="text"
+                      value={editingProject.comment}
+                      onChange={(e) =>
+                        setEditingProject((prev) =>
+                          prev ? { ...prev, comment: e.target.value } : prev
+                        )
+                      }
+                      placeholder="মন্তব্য লিখুন (রেজিস্টারে দেখাবে)"
+                      className="w-full min-h-[38px] rounded-xl border border-slate-300 bg-white px-2.5 py-1.5 text-xs"
+                    />
+                  </div>
                   <div className="sm:col-span-3">
                     <button
                       type="button"
@@ -977,6 +1001,7 @@ export const PendingProjectsWorkspace: React.FC<PendingProjectsWorkspaceProps> =
                           presidentName: editingProject.presidentName,
                           unionName: editingProject.unionName,
                           allocationQty: parseNum(editingProject.allocationQty),
+                          comment: editingProject.comment.trim() || undefined,
                         });
                         setFeedback({
                           ok: res.ok,
@@ -1068,6 +1093,23 @@ export const PendingProjectsWorkspace: React.FC<PendingProjectsWorkspaceProps> =
                         }))
                       }
                       className="w-full min-h-[42px] rounded-xl border border-slate-300 bg-white px-3 py-1.5 text-right text-xs font-bold tabular-nums focus:outline-none focus:border-[#E2136E]"
+                    />
+                  </div>
+                  <div className="sm:col-span-9">
+                    <label className="block font-bold text-slate-700 mb-1">
+                      মন্তব্য (ঐচ্ছিক — রেজিস্টারে দেখাবে)
+                    </label>
+                    <input
+                      type="text"
+                      value={draft.comment || ''}
+                      onChange={(e) =>
+                        setDraftByProject((prev) => ({
+                          ...prev,
+                          [p.id]: { ...draft, comment: e.target.value },
+                        }))
+                      }
+                      placeholder="যেকোনো মন্তব্য লিখুন"
+                      className="w-full min-h-[42px] rounded-xl border border-slate-300 bg-white px-3 py-1.5 text-xs focus:outline-none focus:border-[#E2136E]"
                     />
                   </div>
                   <div className="sm:col-span-3">
@@ -1721,6 +1763,17 @@ export const PendingProjectsWorkspace: React.FC<PendingProjectsWorkspaceProps> =
                                       }
                                       className="w-full rounded border border-slate-300 px-2 py-1 text-xs"
                                     />
+                                    <input
+                                      type="text"
+                                      value={editingSubRow.comment}
+                                      onChange={(e) =>
+                                        setEditingSubRow((prev) =>
+                                          prev ? { ...prev, comment: e.target.value } : prev
+                                        )
+                                      }
+                                      placeholder="মন্তব্য (ঐচ্ছিক)"
+                                      className="w-full rounded border border-slate-300 px-2 py-1 text-xs"
+                                    />
                                   </div>
                                 ) : (
                                   <>
@@ -1730,6 +1783,7 @@ export const PendingProjectsWorkspace: React.FC<PendingProjectsWorkspaceProps> =
                                     <div className="text-[11px] text-slate-500">
                                       {u.projectNo ? `প্রকল্প ${toBnDigits(u.projectNo)}` : ''}
                                       {u.projectName ? ` — ${u.projectName}` : ''}
+                                      {u.comment ? ` · মন্তব্য: ${u.comment}` : ''}
                                     </div>
                                   </>
                                 )}
@@ -1764,6 +1818,7 @@ export const PendingProjectsWorkspace: React.FC<PendingProjectsWorkspaceProps> =
                                           recipientName: editingSubRow.recipient,
                                           unionName: editingSubRow.unionName,
                                           allocationQty: parseNum(editingSubRow.qty),
+                                          comment: editingSubRow.comment.trim() || undefined,
                                         });
                                         setFeedback({
                                           ok: res.ok,
@@ -1798,6 +1853,7 @@ export const PendingProjectsWorkspace: React.FC<PendingProjectsWorkspaceProps> =
                                             recipient: u.recipientName,
                                             unionName: u.unionName,
                                             qty: String(u.allocationQty),
+                                            comment: u.comment || '',
                                           })
                                         }
                                         className="p-2 text-[#E2136E] hover:bg-rose-50 rounded cursor-pointer"

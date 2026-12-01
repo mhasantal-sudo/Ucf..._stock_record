@@ -14,6 +14,7 @@ import {
   type AccountsPayMasterItem,
   type AccountsProcurementRates,
   type AccountsReg1Row,
+  type AccountsSalaryEmployeeEntry,
   type AccountsSalaryRow,
   type AccountsSector,
   type AccountsTaxRate,
@@ -23,7 +24,7 @@ import {
   DEFAULT_ALLOCATION_APPS_SCRIPT_URL,
   type DriveSpreadsheetFile,
 } from '../types/grain';
-import { bnToEnDigits, toIsoDateStr, uid } from './bnUtils';
+import { bnToEnDigits, normalizeAccountsDateStr, toIsoDateStr, uid } from './bnUtils';
 import {
   DEFAULT_ACCOUNTS_SECTORS,
   accNum,
@@ -32,13 +33,13 @@ import {
 } from './accountsEngine';
 import {
   extractSpreadsheetId,
+  fetchPublicCsvWithFallback,
   getPublicSpreadsheetMetadata,
   getSpreadsheetMetadata,
   listUserSpreadsheets,
-  parseCsvToRows,
   type SpreadsheetMetadata,
 } from './googleSheetsSync';
-import { callAndroidNativeHttp, callGasAction } from './gasBridge';
+import { callGasAction } from './gasBridge';
 
 const SHEETS_API_BASE = 'https://sheets.googleapis.com/v4/spreadsheets';
 
@@ -93,16 +94,20 @@ export const ACCOUNTS_APP_TABS = {
       'withdrawn',
       'withdrawDate',
       'withdrawMonth',
+      'stampDeduction',
       'billKind',
+      'salarySubType',
       'salaryBreakdownJson',
       'salaryEmployeeNames',
+      'salaryMonth',
+      'salaryEmployeeEntriesJson',
       'id',
     ],
   },
   accountsPayMaster: {
     name: 'Accounts_PayMaster',
     aliases: ['accounts_paymaster', 'বেতন_মাস্টার'],
-    headers: ['fy', 'name', 'desig', 'office', 'officeId', 'nid', 'itemsJson', 'id'],
+    headers: ['fy', 'name', 'desig', 'office', 'officeId', 'nid', 'deduction', 'itemsJson', 'id'],
   },
   accountsSalary: {
     name: 'Accounts_Salary',
@@ -218,7 +223,7 @@ function formatDateKeepText(raw: unknown): string {
   if (typeof raw === 'number' && raw > 20000 && raw < 80000) {
     return toIsoDateStr(String(raw));
   }
-  return String(raw).trim();
+  return normalizeAccountsDateStr(String(raw));
 }
 
 export function buildAccountsRowsForTabs(accounts: AccountsDataBundle): {
@@ -276,7 +281,7 @@ export function buildAccountsRowsForTabs(accounts: AccountsDataBundle): {
     ...accounts.reg1.map((r) => [
       r.fy,
       r.code,
-      r.date,
+      normalizeAccountsDateStr(r.date),
       r.allotNo,
       r.allot,
       r.billNo,
@@ -297,9 +302,9 @@ export function buildAccountsRowsForTabs(accounts: AccountsDataBundle): {
         b.code,
         b.title,
         b.token,
-        b.tokenDate,
+        normalizeAccountsDateStr(b.tokenDate),
         b.voucher,
-        b.voucherDate,
+        normalizeAccountsDateStr(b.voucherDate),
         b.tin,
         b.bin,
         b.payee,
@@ -317,11 +322,15 @@ export function buildAccountsRowsForTabs(accounts: AccountsDataBundle): {
         JSON.stringify(b.deds || []),
         b.createdAt || '',
         b.withdrawn === false ? 'FALSE' : 'TRUE',
-        b.withdrawDate || '',
+        normalizeAccountsDateStr(b.withdrawDate),
         b.withdrawMonth || '',
+        b.stampDeduction !== undefined ? accNum(b.stampDeduction) : '',
         b.billKind || '',
+        b.salarySubType || '',
         b.salaryBreakdown ? JSON.stringify(b.salaryBreakdown) : '',
         b.salaryEmployeeNames ? JSON.stringify(b.salaryEmployeeNames) : '',
+        b.salaryMonth || '',
+        b.salaryEmployeeEntries ? JSON.stringify(b.salaryEmployeeEntries) : '',
         b.id,
       ];
     }),
@@ -336,6 +345,7 @@ export function buildAccountsRowsForTabs(accounts: AccountsDataBundle): {
       p.office,
       p.officeId,
       p.nid,
+      p.deduction ?? 0,
       JSON.stringify(p.items || []),
       p.id,
     ]),
@@ -583,6 +593,7 @@ export function parseAccountsFromRawTables(
               code: normalizeCode(d.code),
               name: String(d.name || ''),
               amt: accNum(d.amt),
+              manual: Boolean(d.manual),
             }))
           : [];
         const rawBreakdown = tryJsonParse<AccountsPayMasterItem[]>(
@@ -603,8 +614,45 @@ export function parseAccountsFromRawTables(
         const salaryEmployeeNames = Array.isArray(rawEmpNames) && rawEmpNames.length > 0
           ? rawEmpNames.map((n) => String(n || '').trim()).filter(Boolean)
           : undefined;
+        const rawEmpEntries = tryJsonParse<AccountsSalaryEmployeeEntry[]>(
+          pickStr(o, ['salaryemployeeentriesjson', 'salaryemployeeentries']) ||
+            (jsonPayload as Partial<AccountsBill>).salaryEmployeeEntries ||
+            [],
+          []
+        );
+        const salaryEmployeeEntries =
+          Array.isArray(rawEmpEntries) && rawEmpEntries.length > 0
+            ? rawEmpEntries
+                .map((emp) => ({
+                  ...(emp.empId ? { empId: String(emp.empId) } : {}),
+                  name: String(emp.name || '').trim(),
+                  ...(emp.desig ? { desig: String(emp.desig).trim() } : {}),
+                  gross: Math.max(0, accNum(emp.gross)),
+                  ded: Math.max(0, accNum(emp.ded)),
+                  stamp: Math.max(0, accNum(emp.stamp)),
+                  net: Math.max(0, accNum(emp.net)),
+                  ...(emp.dedNote ? { dedNote: String(emp.dedNote).trim() } : {}),
+                  ...(Array.isArray(emp.items) && emp.items.length > 0 ? { items: emp.items } : {}),
+                }))
+                .filter((emp) => emp.name)
+            : undefined;
+        const parsedSalaryMonth =
+          pickStr(o, ['salarymonth', 'বেতনেরমাস']) ||
+          String((jsonPayload as Partial<AccountsBill>).salaryMonth || '');
         const rawKind = (pickStr(o, ['billkind']) || jsonPayload.billKind || '').toLowerCase();
         const billKind: AccountsBill['billKind'] = rawKind === 'salary' ? 'salary' : undefined;
+        const rawSubType = (
+          pickStr(o, ['salarysubtype', 'ভাতারধরন']) ||
+          (jsonPayload as Partial<AccountsBill>).salarySubType ||
+          ''
+        ).toLowerCase();
+        const salarySubType: AccountsBill['salarySubType'] =
+          rawSubType === 'festival' ||
+          rawSubType === 'nababarsha' ||
+          rawSubType === 'arrear' ||
+          rawSubType === 'regular'
+            ? rawSubType
+            : undefined;
         const rawWithdrawn = pickStr(o, ['withdrawn', 'উত্তোলিত']).toLowerCase();
         const explicitPending = ['false', '0', 'no', 'না', 'অ-উত্তোলিত', 'pending'].includes(
           rawWithdrawn
@@ -621,6 +669,13 @@ export function parseAccountsFromRawTables(
           formatDateKeepText(
             pickStr(o, ['withdrawdate', 'উত্তোলনতারিখ']) || jsonPayload.withdrawDate
           ) || (isWithdrawn ? parsedTokenDate || parsedVoucherDate : '');
+        const rawStamp = pickStr(o, ['stampdeduction', 'stamp', 'স্ট্যাম্পকর্তন', 'স্ট্যাম্প']);
+        const parsedStamp =
+          rawStamp !== ''
+            ? Math.max(0, accNum(rawStamp))
+            : jsonPayload.stampDeduction !== undefined
+              ? Math.max(0, accNum(jsonPayload.stampDeduction))
+              : undefined;
         return {
           id: pickStr(o, ['id']) || String(jsonPayload.id || `bill-${i}-${uid('')}`),
           fy: normalizeFy(pickStr(o, ['fy', 'fiscalyear']) || jsonPayload.fy, fallbackFy),
@@ -643,13 +698,17 @@ export function parseAccountsFromRawTables(
           items: items.length > 0 ? items : [{ desc: '', amt: 0 }],
           deds,
           ...(billKind ? { billKind } : {}),
+          ...(salarySubType ? { salarySubType } : {}),
+          ...(parsedSalaryMonth ? { salaryMonth: parsedSalaryMonth } : {}),
           ...(salaryBreakdown ? { salaryBreakdown } : {}),
           ...(salaryEmployeeNames ? { salaryEmployeeNames } : {}),
+          ...(salaryEmployeeEntries ? { salaryEmployeeEntries } : {}),
           withdrawn: isWithdrawn,
           withdrawDate: parsedWithdrawDate,
           withdrawMonth:
             pickStr(o, ['withdrawmonth', 'উত্তোলনেরমাস']) ||
             String(jsonPayload.withdrawMonth || ''),
+          ...(parsedStamp !== undefined ? { stampDeduction: parsedStamp } : {}),
           createdAt: pickStr(o, ['createdat']) || jsonPayload.createdAt || new Date().toISOString(),
         };
       })
@@ -677,6 +736,7 @@ export function parseAccountsFromRawTables(
             : [];
           const entryName = String(itemObj.name || '').trim();
           if (!entryName && entryItems.length === 0) return;
+          const batchDed = Math.max(0, accNum(itemObj.deduction));
           expanded.push({
             id: String(itemObj.id || '').trim() || `pm-${rowFy}-${i}-${idx}`,
             fy: normalizeFy(itemObj.fy, rowFy),
@@ -685,6 +745,7 @@ export function parseAccountsFromRawTables(
             office: String(itemObj.office || '').trim(),
             officeId: bnToEnDigits(String(itemObj.officeId || '')).trim(),
             nid: String(itemObj.nid || '').trim(),
+            ...(batchDed > 0 ? { deduction: batchDed } : {}),
             items: entryItems,
           });
         });
@@ -707,6 +768,10 @@ export function parseAccountsFromRawTables(
             amt: accNum(x.amt),
           }))
         : [];
+      const rowDed = Math.max(
+        0,
+        accNum(pickStr(o, ['deduction', 'totaldeduction', 'মোটকর্তন', 'কর্তন']) || jsonPayload.deduction)
+      );
       if (entryName || items.length > 0) {
         expanded.push({
           id: pickStr(o, ['id']) || `pm-${i}-${uid('')}`,
@@ -716,6 +781,7 @@ export function parseAccountsFromRawTables(
           office: pickStr(o, ['office', 'দপ্তর']) || String(jsonPayload.office || ''),
           officeId: pickStr(o, ['officeid']) || String(jsonPayload.officeId || ''),
           nid: pickStr(o, ['nid']) || String(jsonPayload.nid || ''),
+          ...(rowDed > 0 ? { deduction: rowDed } : {}),
           items,
         });
       }
@@ -947,41 +1013,7 @@ export async function discoverAccountsSpreadsheets(
 }
 
 async function fetchPublicCsvRaw(spreadsheetId: string, gid?: string, sheetName?: string): Promise<unknown[][]> {
-  const tryUrl = async (url: string): Promise<unknown[][] | null> => {
-    if (
-      typeof window !== 'undefined' &&
-      typeof (window as unknown as { AndroidBlobBridge?: { httpRequest?: unknown } }).AndroidBlobBridge
-        ?.httpRequest === 'function'
-    ) {
-      const r = await callAndroidNativeHttp('GET', url);
-      if (r.ok && r.text && !r.text.trim().startsWith('<')) return parseCsvToRows(r.text);
-      return null;
-    }
-    const res = await fetch('/api/public-sheets/fetch', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ url }),
-    });
-    const data = (await res.json().catch(() => ({}))) as { ok?: boolean; text?: string };
-    if (data.ok && data.text && !data.text.trim().startsWith('<')) {
-      return parseCsvToRows(data.text);
-    }
-    return null;
-  };
-
-  if (gid) {
-    const r = await tryUrl(
-      `https://docs.google.com/spreadsheets/d/${encodeURIComponent(spreadsheetId)}/export?format=csv&gid=${encodeURIComponent(gid)}`
-    );
-    if (r) return r;
-  }
-  if (sheetName) {
-    const r = await tryUrl(
-      `https://docs.google.com/spreadsheets/d/${encodeURIComponent(spreadsheetId)}/gviz/tq?tqx=out:csv&sheet=${encodeURIComponent(sheetName)}`
-    );
-    if (r) return r;
-  }
-  return [];
+  return fetchPublicCsvWithFallback(spreadsheetId, gid, sheetName);
 }
 
 function parseExtraNotesGrid(
@@ -1110,9 +1142,21 @@ export async function importAccountsFromExternalGoogleSheet(params: {
     return matchedTabNames.length > 0;
   };
 
-  const fallbackGasUrl = String(
-    params.appsScriptUrl ?? DEFAULT_ALLOCATION_APPS_SCRIPT_URL ?? ''
-  ).trim();
+  const fallbackGasUrls = Array.from(
+    new Set(
+      [params.appsScriptUrl, DEFAULT_ALLOCATION_APPS_SCRIPT_URL]
+        .map((u) => String(u || '').trim())
+        .filter(Boolean)
+    )
+  );
+
+  const tryPopulateViaAnyGas = async (): Promise<boolean> => {
+    for (const gasUrl of fallbackGasUrls) {
+      const ok = await populateViaGas(gasUrl);
+      if (ok) return true;
+    }
+    return false;
+  };
 
   if (params.accessToken) {
     try {
@@ -1170,46 +1214,65 @@ export async function importAccountsFromExternalGoogleSheet(params: {
         }
       });
     } catch (oauthErr) {
-      const okViaGas = fallbackGasUrl ? await populateViaGas(fallbackGasUrl) : false;
+      const okViaGas = await tryPopulateViaAnyGas();
       if (!okViaGas) throw oauthErr;
     }
   } else {
     try {
       const { meta, gidMap } = await getPublicSpreadsheetMetadata(spreadsheetId);
       title = meta.title;
-      const tasks: Array<Promise<void>> = [];
+      const jobs: Array<() => Promise<void>> = [];
       (Object.keys(ACCOUNTS_APP_TABS) as AccountsRawTabKey[]).forEach((key) => {
-        const hits = matchSheetTab(meta.sheetTitles, key);
+        const hits =
+          meta.sheetTitles.length > 0
+            ? matchSheetTab(meta.sheetTitles, key)
+            : [ACCOUNTS_APP_TABS[key].name];
         if (hits.length === 0) return;
-        matchedTabs.add(key);
         if (key === 'accountsNotes') {
           hits.forEach((hit, idx) => {
-            if (!matchedTabNames.includes(hit)) matchedTabNames.push(hit);
-            tasks.push(
-              fetchPublicCsvRaw(spreadsheetId, gidMap[hit], hit).then((rows) => {
+            jobs.push(async () => {
+              const rows = await fetchPublicCsvRaw(spreadsheetId, gidMap[hit], hit);
+              if (rows.length > 0 || meta.sheetTitles.length > 0) {
+                matchedTabs.add(key);
+                if (!matchedTabNames.includes(hit)) matchedTabNames.push(hit);
                 if (idx === 0) rawTables[key] = rows;
                 else extraNotesGrids.push(rows);
-              })
-            );
+              }
+            });
           });
         } else {
           const hit = hits[0];
-          if (!matchedTabNames.includes(hit)) matchedTabNames.push(hit);
-          tasks.push(
-            fetchPublicCsvRaw(spreadsheetId, gidMap[hit], hit).then((rows) => {
+          jobs.push(async () => {
+            const rows = await fetchPublicCsvRaw(spreadsheetId, gidMap[hit], hit);
+            if (rows.length > 0 || meta.sheetTitles.length > 0) {
+              matchedTabs.add(key);
+              if (!matchedTabNames.includes(hit)) matchedTabNames.push(hit);
               rawTables[key] = rows;
-            })
-          );
+            }
+          });
         }
       });
-      if (tasks.length === 0) {
+      if (jobs.length === 0) {
         throw new Error(
           `"${meta.title}" শিটে অর্থ শাখার পরিচিত ট্যাব পাওয়া যায়নি (পাওয়া ট্যাব: ${meta.sheetTitles.slice(0, 8).join(', ')}).`
         );
       }
-      await Promise.all(tasks);
+      let cursor = 0;
+      await Promise.all(
+        Array.from({ length: Math.min(3, jobs.length) }, async () => {
+          while (cursor < jobs.length) {
+            const j = jobs[cursor++];
+            await j();
+          }
+        })
+      );
+      if (matchedTabNames.length === 0) {
+        throw new Error(
+          `"${meta.title}" শিটে অর্থ শাখার পরিচিত ট্যাব পাওয়া যায়নি।`
+        );
+      }
     } catch (pubErr) {
-      const okViaGas = fallbackGasUrl ? await populateViaGas(fallbackGasUrl) : false;
+      const okViaGas = await tryPopulateViaAnyGas();
       if (!okViaGas) throw pubErr;
     }
   }

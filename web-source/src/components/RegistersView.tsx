@@ -45,6 +45,7 @@ import {
   type OfficialA4DocumentHandle,
 } from './OfficialA4Document';
 import {
+  getRegisterTopsheetPageCount,
   RegisterCoverPage,
   RegisterTopsheetPages,
 } from './RegisterBookFrontMatter';
@@ -180,12 +181,17 @@ export const RegistersView: React.FC<RegistersViewProps> = ({
       leaves: built.leaves,
       mergeDepth: built.mergeDepth,
       serialPerRow: built.serialPerRow,
+      hideSerialCol: built.hideSerialCol,
+      inlineSerialKey: built.inlineSerialKey,
       colWidths: built.colWidths,
       tableLayoutFixed: built.tableLayoutFixed,
       dataRows: matchingDataRows,
       hasChallanCols: Boolean(built.hasChallanCols),
       isChallanLedger: Boolean(built.isChallanLedger),
       isEp: activeRegisterId === 'reg-ep-rice' || activeRegisterId === 'reg-ep-wheat',
+      chainFlow: built.chainFlow,
+      memoTopsheet: built.memoTopsheet,
+      symbolLegend: built.symbolLegend,
     });
   }, [built, isSearchFiltered, searchQuery, activeRegisterId, challanFilter]);
 
@@ -213,10 +219,13 @@ export const RegistersView: React.FC<RegistersViewProps> = ({
   }, [effectiveRange]);
 
   const topsheetPageCount = useMemo(() => {
-    if (!showTopsheet || finalBuilt.monthlyTopsheet.length === 0) return 0;
-    const perPage = currentOrientation === 'landscape' ? 14 : 22;
-    return Math.ceil(finalBuilt.monthlyTopsheet.length / perPage);
-  }, [showTopsheet, finalBuilt.monthlyTopsheet.length, currentOrientation]);
+    if (!showTopsheet) return 0;
+    return getRegisterTopsheetPageCount(
+      finalBuilt.memoTopsheet,
+      finalBuilt.monthlyTopsheet,
+      currentOrientation
+    );
+  }, [showTopsheet, finalBuilt.memoTopsheet, finalBuilt.monthlyTopsheet, currentOrientation]);
 
   const leadingPageCount = (showCoverPage ? 1 : 0) + topsheetPageCount;
 
@@ -444,7 +453,7 @@ export const RegistersView: React.FC<RegistersViewProps> = ({
                 onChange={(e) => setShowTopsheet(e.target.checked)}
                 className="accent-[#E2136E]"
               />
-              <span>মাসিক টপশিট</span>
+              <span>টপশিট (স্মারক ও মাসিক)</span>
             </label>
 
             <label className="inline-flex items-center gap-1.5 text-xs font-bold text-slate-700 cursor-pointer">
@@ -460,7 +469,7 @@ export const RegistersView: React.FC<RegistersViewProps> = ({
         </div>
       </div>
 
-      {/* Rendered A4 Bound Ledger (Cover + Monthly Topsheet + Detailed Register) */}
+      {/* Rendered A4 Bound Ledger (Cover + Combined Topsheet + Detailed Register) */}
       <div className="relative">
         <OfficialA4Document
           ref={docRef}
@@ -470,13 +479,14 @@ export const RegistersView: React.FC<RegistersViewProps> = ({
           columns={finalBuilt.columns}
           leaves={finalBuilt.leaves}
           mergeDepth={finalBuilt.mergeDepth}
-          showSerialCol={true}
+          showSerialCol={!finalBuilt.hideSerialCol}
           serialColLabel="ক্রম"
           serialPerRow={finalBuilt.serialPerRow}
           colWidths={finalBuilt.colWidths}
           tableLayoutFixed={finalBuilt.tableLayoutFixed}
           rows={finalBuilt.rows}
           totalRow={finalBuilt.totalRow || null}
+          tableLegendNote={finalBuilt.symbolLegend}
           leadingPageCount={leadingPageCount}
           leadingPages={
             <>
@@ -490,9 +500,11 @@ export const RegistersView: React.FC<RegistersViewProps> = ({
                   periodLabelText={periodDisplay}
                   coverSummary={finalBuilt.coverSummary}
                   topsheet={finalBuilt.monthlyTopsheet}
+                  chainFlow={finalBuilt.chainFlow}
+                  memoTopsheet={finalBuilt.memoTopsheet}
                 />
               )}
-              {showTopsheet && finalBuilt.monthlyTopsheet.length > 0 && (
+              {showTopsheet && topsheetPageCount > 0 && (
                 <RegisterTopsheetPages
                   registerTitle={template.reportTitle || finalBuilt.title}
                   template={template}
@@ -501,6 +513,8 @@ export const RegistersView: React.FC<RegistersViewProps> = ({
                   periodLabelText={periodDisplay}
                   topsheet={finalBuilt.monthlyTopsheet}
                   coverSummary={finalBuilt.coverSummary}
+                  memoTopsheet={finalBuilt.memoTopsheet}
+                  chainFlow={finalBuilt.chainFlow}
                 />
               )}
             </>
@@ -583,4 +597,3 @@ export const RegistersView: React.FC<RegistersViewProps> = ({
     </div>
   );
 };
-

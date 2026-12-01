@@ -316,11 +316,21 @@ function MainApplication() {
   useEffect(() => {
     const scale = Math.max(85, Math.min(135, store.db.officer.uiFontScale ?? 108));
     const px = Math.round(((16 * scale) / 100) * 10) / 10;
+    const reportScale = Math.max(70, Math.min(150, store.db.officer.reportFontScale ?? 100)) / 100;
+    const tableScale = Math.max(70, Math.min(150, store.db.officer.tableFontScale ?? 100)) / 100;
     document.documentElement.style.fontSize = `${px}px`;
+    document.documentElement.style.setProperty('--report-font-scale', String(reportScale));
+    document.documentElement.style.setProperty('--table-font-scale', String(tableScale));
     return () => {
       document.documentElement.style.fontSize = '';
+      document.documentElement.style.removeProperty('--report-font-scale');
+      document.documentElement.style.removeProperty('--table-font-scale');
     };
-  }, [store.db.officer.uiFontScale]);
+  }, [
+    store.db.officer.uiFontScale,
+    store.db.officer.reportFontScale,
+    store.db.officer.tableFontScale,
+  ]);
 
   useEffect(() => {
     const tabBtn = stageTabRefs.current[activeStage];
@@ -1473,6 +1483,8 @@ function MainApplication() {
               onRecordDelivery={store.recordLsdDelivery}
               onRecordVInvoiceTransfer={store.recordLsdVInvoiceTransfer}
               onRecordPaddyCrushing={store.recordLsdPaddyCrushing}
+              onUpdateDelivery={store.updateLsdDelivery}
+              onRevertDeliveryToPending={store.revertLsdDeliveryToPending}
               onDeleteDelivery={store.deleteLsdDelivery}
               onSaveEmptyBagsBatch={store.saveLsdEmptyBagsBatch}
               onUpdateEmptyBag={store.updateLsdEmptyBag}
@@ -1496,6 +1508,7 @@ function MainApplication() {
               isSyncingSheets={store.isSyncingSheets}
               onGoogleSignIn={store.handleGoogleSignIn}
               onPushToSheet={store.requestPushToGoogleSheet}
+              onUpdateOfficer={store.updateOfficerProfile}
               onUpdateSettings={store.updateAccountsSettings}
               onSaveProcRatesForFy={store.saveAccountsProcRatesForFy}
               onAddSector={store.addAccountsSector}
@@ -2079,6 +2092,7 @@ function MainApplication() {
               onSelectReport={setActiveReportId}
               onSaveReportMemo={store.saveReportMemo}
               onSaveAllocOrderForm={store.saveAllocOrderForm}
+              onUpdateOfficer={store.updateOfficerProfile}
               onEditTemplate={(tplId) => handleEditTemplate(tplId, 'reports')}
               onChangeOrientation={handleChangeOrientation}
             />

@@ -1,5 +1,6 @@
 import {
   CATEGORY_BY_NAME,
+  DEFAULT_LSD_NAMES,
   DEFAULT_LSD_RECEIPT_SECTORS,
   DEFAULT_LSD_SETTINGS,
   DEFAULT_OFFICER_PROFILE,
@@ -41,15 +42,14 @@ import {
 import { createDefaultLetterTemplates } from './letterTemplates';
 import { SOURCE_DATA_SPREADSHEET_ID, type DriveSpreadsheetFile } from '../types/grain';
 import { bnToEnDigits, fiscalYearLabel, isChallanOnOrBeforeDo, isFireServiceLabel, isSamePartyName, memosLikelyMatch, namesFuzzyMatch, namesLikelyMatch, normChallanNo, normDoNo, normMemoNo, normPersonName, parseMonthYear, parseNum, round2, round3, toBnDigits, toIsoDateStr, uid } from './bnUtils';
-import { callAndroidNativeHttp, callGasAction } from './gasBridge';
+import { callGasAction } from './gasBridge';
 import {
   GoogleAuthExpiredError,
-  PublicSheetAccessError,
   extractSpreadsheetId,
+  fetchPublicCsvWithFallback,
   getPublicSpreadsheetMetadata,
   getSpreadsheetMetadata,
   listUserSpreadsheets,
-  parseCsvToRows,
   type SpreadsheetMetadata,
 } from './googleSheetsSync';
 import {
@@ -58,7 +58,8 @@ import {
   parseAccountsFromRawTables,
   type AccountsRawTabKey,
 } from './accountsSheetsSync';
-import { ensureAccountsData } from './accountsEngine';
+import { accNum, ensureAccountsData, isSalaryBillRecord, resolveBillSalaryBreakdown } from './accountsEngine';
+import { detectSalaryEntriesCorruption } from './salaryBillDistribution';
 
 const SHEETS_API_BASE = 'https://sheets.googleapis.com/v4/spreadsheets';
 
@@ -104,7 +105,7 @@ export const ALLOC_SHEET_TABS = {
       'ডিসি_বরাদ্দ_এন্ট্রি',
       'ডিসি',
     ],
-    headers: ['category', 'ministryMemo', 'dcMemo', 'dcDate', 'allocationQty', 'createdAt', 'id'],
+    headers: ['category', 'ministryMemo', 'dcMemo', 'dcDate', 'allocationQty', 'createdAt', 'id', 'comment'],
   },
   dealerSub: {
     name: 'Dealer_Suballocation',
@@ -129,7 +130,7 @@ export const ALLOC_SHEET_TABS = {
       'ইউসিএফ_উপবরাদ্দ',
       'উপবরাদ্দ',
     ],
-    headers: ['category', 'sourceMemo', 'unoMemo', 'date', 'dealerName', 'unionName', 'salesCenter', 'cardCount', 'unusedCards', 'allocationQty', 'totalAmount', 'taxAmount', 'createdAt', 'id', 'openingStock'],
+    headers: ['category', 'sourceMemo', 'unoMemo', 'date', 'dealerName', 'unionName', 'salesCenter', 'cardCount', 'unusedCards', 'allocationQty', 'totalAmount', 'taxAmount', 'createdAt', 'id', 'openingStock', 'comment'],
   },
   grProjects: {
     name: 'GR_Project',
@@ -143,7 +144,7 @@ export const ALLOC_SHEET_TABS = {
       'জিআরপ্রকল্প',
       'জি_আর_প্রকল্প_তালিকা',
     ],
-    headers: ['category', 'dcMemo', 'projectNo', 'projectName', 'presidentName', 'unionName', 'allocationQty', 'createdAt', 'id'],
+    headers: ['category', 'dcMemo', 'projectNo', 'projectName', 'presidentName', 'unionName', 'allocationQty', 'createdAt', 'id', 'comment'],
   },
   kabikhaProjects: {
     name: 'Kabikha_Project',
@@ -156,7 +157,7 @@ export const ALLOC_SHEET_TABS = {
       'কাবিখাপ্রকল্প',
       'কাবিখা_প্রকল্প_তালিকা',
     ],
-    headers: ['category', 'dcMemo', 'projectNo', 'projectName', 'presidentName', 'unionName', 'allocationQty', 'createdAt', 'id'],
+    headers: ['category', 'dcMemo', 'projectNo', 'projectName', 'presidentName', 'unionName', 'allocationQty', 'createdAt', 'id', 'comment'],
   },
   unoSub: {
     name: 'UNO_Suballocation',
@@ -185,7 +186,7 @@ export const ALLOC_SHEET_TABS = {
       'ত্রাণ_উপবরাদ্দ',
       'ত্রাণ_বরাদ্দ',
     ],
-    headers: ['category', 'ministryMemo', 'dcMemo', 'unoMemo', 'unoDate', 'unionName', 'recipientName', 'projectNo', 'projectName', 'allocationQty', 'createdAt', 'id'],
+    headers: ['category', 'ministryMemo', 'dcMemo', 'unoMemo', 'unoDate', 'unionName', 'recipientName', 'projectNo', 'projectName', 'allocationQty', 'createdAt', 'id', 'comment'],
   },
   doBooks: {
     name: 'DO_Book',
@@ -195,7 +196,7 @@ export const ALLOC_SHEET_TABS = {
   doIssue: {
     name: 'DO_Issue',
     aliases: ['do_issue', 'doissue', 'do_entry', 'do_list', 'do_register', 'do_issues', 'do_entries', 'ডিও_ইস্যু', 'ডিও_এন্ট্রি', 'ডিও'],
-    headers: ['doNo', 'issueDate', 'category', 'unionName', 'recipientName', 'salesCenter', 'allocationQty', 'ministryMemo', 'dcMemo', 'unoMemo', 'projectNo', 'dealerAllocationId', 'challanNo', 'challanDate', 'challanAmount', 'taxChallanNo', 'taxChallanDate', 'taxChallanAmount', 'requiredAmount', 'requiredTaxAmount', 'createdAt', 'id'],
+    headers: ['doNo', 'issueDate', 'lsdName', 'category', 'unionName', 'recipientName', 'salesCenter', 'allocationQty', 'ministryMemo', 'dcMemo', 'unoMemo', 'projectNo', 'dealerAllocationId', 'challanNo', 'challanDate', 'challanAmount', 'taxChallanNo', 'taxChallanDate', 'taxChallanAmount', 'requiredAmount', 'requiredTaxAmount', 'createdAt', 'id', 'comment'],
   },
   challans: {
     name: 'Challan',
@@ -656,12 +657,17 @@ function normalizeCategoryName(raw: unknown, hintText?: string): AllocationCateg
     if (cmp === 'জিআর' || (n.includes('জি') && n.includes('আর')) || cmp === 'gr' || /\bgr\b/i.test(n)) {
       return 'জি আর';
     }
-    if (n.includes('কাবিখা') && n.includes('বিশেষ') && (n.includes('গম') || low.includes('wheat'))) {
+    const isKabikha =
+      n.includes('কাবিখা') ||
+      n.includes('কাবিকা') ||
+      low.includes('kabikha') ||
+      low.includes('kabika');
+    if (isKabikha && n.includes('বিশেষ') && (n.includes('গম') || low.includes('wheat'))) {
       return 'কাবিখা বিশেষ গম';
     }
-    if (n.includes('কাবিখা') && n.includes('বিশেষ')) return 'কাবিখা বিশেষ চাল';
-    if (n.includes('কাবিখা') && (n.includes('গম') || low.includes('wheat'))) return 'কাবিখা সাধারণ গম';
-    if (n.includes('কাবিখা') || low.includes('kabikha')) return 'কাবিখা সাধারণ চাল';
+    if (isKabikha && n.includes('বিশেষ')) return 'কাবিখা বিশেষ চাল';
+    if (isKabikha && (n.includes('গম') || low.includes('wheat'))) return 'কাবিখা সাধারণ গম';
+    if (isKabikha) return 'কাবিখা সাধারণ চাল';
     const noDots = low.replace(/[.\-_\s]+/g, '');
     if (
       n.includes('ভিডাব্লিউ') ||
@@ -1071,56 +1077,12 @@ async function googleFetch<T>(
   return json as T;
 }
 
-async function fetchPublicUrlRaw(url: string): Promise<{ ok: boolean; text: string }> {
-  if (
-    typeof window !== 'undefined' &&
-    typeof (window as unknown as { AndroidBlobBridge?: { httpRequest?: unknown } }).AndroidBlobBridge
-      ?.httpRequest === 'function'
-  ) {
-    const r = await callAndroidNativeHttp('GET', url);
-    if (r.status === 401 || r.status === 403 || (r.text || '').includes('accounts.google.com/ServiceLogin')) {
-      throw new PublicSheetAccessError();
-    }
-    return { ok: Boolean(r.ok && r.text && !r.text.trim().startsWith('<')), text: r.text || '' };
-  }
-
-  const res = await fetch('/api/public-sheets/fetch', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ url }),
-  });
-  const data = (await res.json().catch(() => ({}))) as {
-    ok?: boolean;
-    code?: string;
-    text?: string;
-  };
-  if (data.code === 'PRIVATE_SHEET') throw new PublicSheetAccessError();
-  return {
-    ok: Boolean(data.ok && data.text && !data.text.trim().startsWith('<')),
-    text: String(data.text || ''),
-  };
-}
-
 async function fetchPublicCsvSheet(
   spreadsheetId: string,
   gid?: string,
   sheetName?: string
 ): Promise<unknown[][]> {
-  if (gid) {
-    const exportUrl = `https://docs.google.com/spreadsheets/d/${encodeURIComponent(
-      spreadsheetId
-    )}/export?format=csv&gid=${encodeURIComponent(gid)}`;
-    const r = await fetchPublicUrlRaw(exportUrl);
-    if (r.ok) return parseCsvToRows(r.text);
-  }
-  if (sheetName) {
-    const gvizUrl = `https://docs.google.com/spreadsheets/d/${encodeURIComponent(
-      spreadsheetId
-    )}/gviz/tq?tqx=out:csv&sheet=${encodeURIComponent(sheetName)}`;
-    const r = await fetchPublicUrlRaw(gvizUrl);
-    if (r.ok) return parseCsvToRows(r.text);
-  }
-  return [];
+  return fetchPublicCsvWithFallback(spreadsheetId, gid, sheetName);
 }
 
 export function buildAllocationDbFromRawTables(
@@ -1174,13 +1136,21 @@ export function buildAllocationDbFromRawTables(
     .map((o, i) => {
       const memoNo = pickField(o, ['memono', 'memo', 'ministrymemo', 'স্মারক', 'স্মারকনং']);
       const comment = pickField(o, ['comment', 'note', 'remarks', 'মন্তব্য']);
+      const category = normalizeCategoryName(pickField(o, CATEGORY_FIELD_KEYS), `${memoNo} ${comment}`);
+      const catDefaultGrain = CATEGORY_BY_NAME[category]?.defaultGrain || 'চাল';
+      const fixedGrain: GrainType | null =
+        category === 'কার্নেল'
+          ? 'কার্নেল'
+          : category === 'ইপি গম' || category === 'কাবিখা সাধারণ গম' || category === 'কাবিখা বিশেষ গম'
+            ? 'গম'
+            : null;
       return {
         id: makeUniqueId(pickField(o, ['id']), 'min-s', i, seenIds),
-        category: normalizeCategoryName(pickField(o, CATEGORY_FIELD_KEYS), `${memoNo} ${comment}`),
+        category,
         memoNo,
         memoDate: parseDateStr(pickField(o, ['memodate', 'date', 'তারিখ', 'স্মারকতারিখ', 'createdat']), minMemoDatePref),
         allocationQty: pickNum(o, ['allocationqty', 'qty', 'quantity', 'পরিমাণ', 'বরাদ্দ']),
-        grain: normalizeGrainType(pickField(o, ['grain', 'শস্য', 'পণ্য']), 'চাল'),
+        grain: fixedGrain || normalizeGrainType(pickField(o, ['grain', 'শস্য', 'পণ্য']), catDefaultGrain),
         phase: pickNum(o, ['phase', 'পর্যায়']) || undefined,
         comment,
         createdAt: pickField(o, ['createdat']) || new Date().toISOString(),
@@ -1201,6 +1171,7 @@ export function buildAllocationDbFromRawTables(
         dcMemo,
         dcMemoDate: parseDateStr(pickField(o, ['dcdate', 'dcmemodate', 'date', 'তারিখ', 'createdat']), dcDatePref),
         allocationQty: pickNum(o, ['allocationqty', 'qty', 'quantity', 'পরিমাণ', 'বরাদ্দ']),
+        comment: pickField(o, ['comment', 'note', 'notes', 'remarks', 'remark', 'description', 'মন্তব্য', 'বিবরণ']) || undefined,
         createdAt: pickField(o, ['createdat']) || new Date().toISOString(),
       };
     })
@@ -1228,6 +1199,7 @@ export function buildAllocationDbFromRawTables(
         allocationQty: pickNum(o, ['allocationqty', 'qty', 'quantity', 'পরিমাণ', 'উপবরাদ্দ']),
         totalAmount: pickNum(o, ['totalamount', 'amount', 'টাকা', 'মোটটাকা']),
         taxAmount: pickNum(o, ['taxamount', 'tax', 'আয়কর']),
+        comment: pickField(o, ['comment', 'note', 'notes', 'remarks', 'remark', 'description', 'মন্তব্য', 'বিবরণ']) || undefined,
         createdAt: pickField(o, ['createdat']) || new Date().toISOString(),
       };
     })
@@ -1278,6 +1250,7 @@ export function buildAllocationDbFromRawTables(
           ]),
           unionName: pickField(o, ['unionname', 'ইউনিয়ন']),
           allocationQty: pickNum(o, ['allocationqty', 'qty', 'quantity', 'বরাদ্দ']),
+          comment: pickField(o, ['comment', 'note', 'notes', 'remarks', 'remark', 'description', 'মন্তব্য', 'বিবরণ']) || undefined,
           createdAt: pickField(o, ['createdat']) || new Date().toISOString(),
         };
       })
@@ -1335,6 +1308,7 @@ export function buildAllocationDbFromRawTables(
         projectNo: pickField(o, ['projectno', 'প্রকল্পনং', 'প্রনং', 'প্রকল্পনম্বর']),
         projectName,
         allocationQty: pickNum(o, ['allocationqty', 'qty', 'quantity', 'পরিমাণ']),
+        comment: pickField(o, ['comment', 'note', 'notes', 'remarks', 'remark', 'description', 'মন্তব্য', 'বিবরণ']) || undefined,
         createdAt: pickField(o, ['createdat']) || new Date().toISOString(),
       };
     })
@@ -1365,11 +1339,15 @@ export function buildAllocationDbFromRawTables(
       const ministryMemo = pickField(o, ['ministrymemo', 'sourcememo', 'মন্ত্রণালয়স্মারক', 'উৎসস্মারক', 'বরাদ্দস্মারক']);
       const grainHint = pickField(o, ['grain', 'product', 'item', 'শস্য', 'পণ্য']);
       const dealerAllocationId = pickField(o, ['dealerallocationid', 'suballocationid', 'allocationid']) || undefined;
+      const category = normalizeCategoryName(pickField(o, CATEGORY_FIELD_KEYS), `${recipientName} ${ministryMemo} ${grainHint}`);
+      const parsedGrain = grainHint ? normalizeGrainType(grainHint, CATEGORY_BY_NAME[category]?.defaultGrain || 'চাল') : undefined;
       return {
         id: makeUniqueId(pickField(o, ['id']), 'doi-s', i, seenIds),
         doNo: pickField(o, ['dono', 'donumber', 'do', 'ডিওনং', 'ডিওনম্বর', 'ডিও']),
         issueDate: parseDateStr(pickField(o, ['issuedate', 'date', 'dodate', 'createdat', 'তারিখ', 'ইস্যুতারিখ']), doIssueDatePref),
-        category: normalizeCategoryName(pickField(o, CATEGORY_FIELD_KEYS), `${recipientName} ${ministryMemo} ${grainHint}`),
+        lsdName: pickField(o, ['lsdname', 'lsd', 'এলএসডি', 'এলএসডিরনাম', 'গুদাম', 'খাদ্যগুদাম']) || undefined,
+        category,
+        ...(parsedGrain ? { grain: parsedGrain } : {}),
         unionName: pickField(o, ['unionname', 'union', 'area', 'municipality', 'ইউনিয়ন', 'এলাকা']),
         recipientName,
         salesCenter: pickField(o, ['salescenter', 'center', 'বিক্রয়কেন্দ্র']),
@@ -1387,6 +1365,7 @@ export function buildAllocationDbFromRawTables(
         taxChallanAmount: pickNum(o, ['taxchallanamount', 'incometaxamount', 'taxamount', 'আয়করটাকা', 'আয়করেরপরিমাণ']) || undefined,
         requiredAmount: pickNum(o, ['requiredamount', 'recordedamount']) || undefined,
         requiredTaxAmount: pickNum(o, ['requiredtaxamount']) || undefined,
+        comment: pickField(o, ['comment', 'note', 'notes', 'remarks', 'remark', 'description', 'মন্তব্য', 'বিবরণ']) || undefined,
         createdAt: pickField(o, ['createdat']) || new Date().toISOString(),
       };
     })
@@ -1548,6 +1527,9 @@ export function buildAllocationDbFromRawTables(
     } catch {
       // ignore invalid JSON
     }
+  }
+  if (!Array.isArray(officer.lsdNames) || officer.lsdNames.length === 0) {
+    officer = { ...officer, lsdNames: [...DEFAULT_LSD_NAMES] };
   }
   let templates = currentDb?.templates || createDefaultTemplatesMap(officer);
   const rawTemplatesSetting = readChunkedSetting('templates');
@@ -1833,6 +1815,15 @@ export function buildAllocationDbFromRawTables(
     }
   }
   let accounts = ensureAccountsData(currentDb?.accounts, officer);
+  let chunkedAccountsBackup: AllocationDatabase['accounts'] | undefined;
+  const rawAccounts = readChunkedSetting('accounts');
+  if (rawAccounts) {
+    try {
+      chunkedAccountsBackup = ensureAccountsData(JSON.parse(rawAccounts), officer);
+    } catch {
+      // ignore
+    }
+  }
   if (matchedAccountsTabs.size > 0) {
     accounts = parseAccountsFromRawTables(
       accountsRawTables,
@@ -1840,15 +1831,65 @@ export function buildAllocationDbFromRawTables(
       accounts,
       officer
     ).bundle;
-  } else {
-    const rawAccounts = readChunkedSetting('accounts');
-    if (rawAccounts) {
-      try {
-        accounts = ensureAccountsData(JSON.parse(rawAccounts), officer);
-      } catch {
-        // ignore
-      }
+    if (chunkedAccountsBackup && Array.isArray(chunkedAccountsBackup.bills) && chunkedAccountsBackup.bills.length > 0) {
+      const backupBillById = new Map(chunkedAccountsBackup.bills.map((b) => [b.id, b]));
+      accounts = {
+        ...accounts,
+        bills: accounts.bills.map((b) => {
+          const bk = backupBillById.get(b.id);
+          if (!bk || !isSalaryBillRecord(b)) return b;
+          const bEntries = b.salaryEmployeeEntries || [];
+          const bkEntries = bk.salaryEmployeeEntries || [];
+          const bHasCorruption =
+            bEntries.length > 0 &&
+            (() => {
+              const c = detectSalaryEntriesCorruption({
+                bill: b,
+                entries: bEntries,
+                matchedPmDeds: bEntries.map(() => ({ matched: false, ded: 0 })),
+                resolvedBreakdown: resolveBillSalaryBreakdown(b, accounts.sectors),
+              });
+              return c.dedCorrupted || c.grossCorrupted;
+            })();
+          const bkHasCorruption =
+            bkEntries.length > 0 &&
+            (() => {
+              const c = detectSalaryEntriesCorruption({
+                bill: bk,
+                entries: bkEntries,
+                matchedPmDeds: bkEntries.map(() => ({ matched: false, ded: 0 })),
+                resolvedBreakdown: resolveBillSalaryBreakdown(bk, accounts.sectors),
+              });
+              return c.dedCorrupted || c.grossCorrupted;
+            })();
+          const shouldTakeBackupEntries =
+            bkEntries.length > 0 &&
+            !bkHasCorruption &&
+            (bEntries.length === 0 || bHasCorruption);
+          return {
+            ...b,
+            ...(!b.salaryBreakdown?.length && bk.salaryBreakdown?.length
+              ? { salaryBreakdown: bk.salaryBreakdown }
+              : {}),
+            ...(!b.salaryEmployeeNames?.length && bk.salaryEmployeeNames?.length
+              ? { salaryEmployeeNames: bk.salaryEmployeeNames }
+              : {}),
+            ...(b.stampDeduction === undefined && bk.stampDeduction !== undefined
+              ? { stampDeduction: bk.stampDeduction }
+              : {}),
+            ...(shouldTakeBackupEntries
+              ? {
+                  salaryEmployeeEntries: bkEntries,
+                  salaryEmployeeNames: bk.salaryEmployeeNames || bkEntries.map((e) => e.name),
+                  deds: bk.deds?.length ? bk.deds : b.deds,
+                }
+              : {}),
+          };
+        }),
+      };
     }
+  } else if (chunkedAccountsBackup) {
+    accounts = chunkedAccountsBackup;
   }
 
   const isRealAllocationSheet = matchedTabs.size >= 2;
@@ -2593,42 +2634,48 @@ export async function fetchAllocationFromPublicSheet(
     ['legacyProjects', LEGACY_COMBINED_PROJECTS_TAB],
   ];
 
+  let cursor = 0;
+  const concurrency = 3;
   await Promise.all(
-    entries.map(async ([key, def]) => {
-      const candidates = findAllMatchingSheetTitlesForWrite(
-        meta.sheetTitles,
-        def.name,
-        def.aliases,
-        !isExactOnlyTabKey(key),
-        key
-      );
-      if (candidates.length === 0 && meta.sheetTitles.length === 0 && key !== 'legacyProjects') {
-        const rows = await fetchPublicCsvSheet(spreadsheetId, undefined, def.name);
-        if (rows.length > 0) {
-          matchedTabs.add(key);
-          matchedTabNames.push(def.name);
-          rawTables[key] = rows;
+    Array.from({ length: Math.min(concurrency, entries.length) }, async () => {
+      while (cursor < entries.length) {
+        const idx = cursor++;
+        const [key, def] = entries[idx];
+        const candidates = findAllMatchingSheetTitlesForWrite(
+          meta.sheetTitles,
+          def.name,
+          def.aliases,
+          !isExactOnlyTabKey(key),
+          key
+        );
+        if (candidates.length === 0 && meta.sheetTitles.length === 0 && key !== 'legacyProjects') {
+          const rows = await fetchPublicCsvSheet(spreadsheetId, undefined, def.name);
+          if (rows.length > 0) {
+            matchedTabs.add(key);
+            matchedTabNames.push(def.name);
+            rawTables[key] = rows;
+          }
+          continue;
         }
-        return;
-      }
-      if (candidates.length === 0) return;
+        if (candidates.length === 0) continue;
 
-      const primaryName = candidates[0];
-      let chosenName = primaryName;
-      let chosenRows = await fetchPublicCsvSheet(spreadsheetId, gidMap[primaryName], primaryName);
-      if (chosenRows.length <= 1 && candidates.length > 1) {
-        for (const altName of candidates.slice(1)) {
-          const altRows = await fetchPublicCsvSheet(spreadsheetId, gidMap[altName], altName);
-          if (altRows.length > 1) {
-            chosenName = altName;
-            chosenRows = altRows;
-            break;
+        const primaryName = candidates[0];
+        let chosenName = primaryName;
+        let chosenRows = await fetchPublicCsvSheet(spreadsheetId, gidMap[primaryName], primaryName);
+        if (chosenRows.length <= 1 && candidates.length > 1) {
+          for (const altName of candidates.slice(1)) {
+            const altRows = await fetchPublicCsvSheet(spreadsheetId, gidMap[altName], altName);
+            if (altRows.length > 1) {
+              chosenName = altName;
+              chosenRows = altRows;
+              break;
+            }
           }
         }
+        matchedTabs.add(key);
+        matchedTabNames.push(chosenName);
+        rawTables[key] = chosenRows;
       }
-      matchedTabs.add(key);
-      matchedTabNames.push(chosenName);
-      rawTables[key] = chosenRows;
     })
   );
 
@@ -2674,19 +2721,21 @@ export function mergeAllocationDatabasesPreserveLocal(
   let preservedCount = 0;
 
   const mergeByKey = <T>(
-    remoteArr: T[],
-    localArr: T[],
+    remoteArr: T[] | undefined,
+    localArr: T[] | undefined,
     getKeys: (item: T) => string[]
   ): T[] => {
-    if (!localArr || localArr.length === 0) return remoteArr;
+    const safeRemote = Array.isArray(remoteArr) ? remoteArr : [];
+    const safeLocal = Array.isArray(localArr) ? localArr : [];
+    if (safeLocal.length === 0) return safeRemote;
     const seen = new Set<string>();
-    for (const r of remoteArr) {
+    for (const r of safeRemote) {
       for (const k of getKeys(r)) {
         if (k) seen.add(k);
       }
     }
     const extra: T[] = [];
-    for (const l of localArr) {
+    for (const l of safeLocal) {
       const keys = getKeys(l).filter(Boolean);
       const alreadyPresent = keys.some((k) => seen.has(k));
       if (!alreadyPresent) {
@@ -2695,7 +2744,7 @@ export function mergeAllocationDatabasesPreserveLocal(
         for (const k of keys) seen.add(k);
       }
     }
-    return extra.length > 0 ? [...remoteArr, ...extra] : remoteArr;
+    return extra.length > 0 ? [...safeRemote, ...extra] : safeRemote;
   };
 
   const ministryAllocations = mergeByKey(
@@ -2735,13 +2784,14 @@ export function mergeAllocationDatabasesPreserveLocal(
   );
 
   // Challans: preserve unsynced local entries unless explicitly deleted locally
+  const remoteChallans = Array.isArray(remoteDb.challans) ? remoteDb.challans : [];
   const remoteChallanKeys = new Set<string>();
-  for (const c of remoteDb.challans) {
+  for (const c of remoteChallans) {
     const n = normChallanNo(c.challanNo);
     if (n) remoteChallanKeys.add(`${n}::${c.challanType}`);
     if (c.id) remoteChallanKeys.add(`id::${c.id}`);
   }
-  const extraChallans = (localDb.challans || []).filter((c) => {
+  const extraChallans = (Array.isArray(localDb.challans) ? localDb.challans : []).filter((c) => {
     const n = normChallanNo(c.challanNo);
     const k = n ? `${n}::${c.challanType}` : `id::${c.id}`;
     if (opts?.deletedChallanKeys?.has(k)) return false;
@@ -2753,8 +2803,8 @@ export function mergeAllocationDatabasesPreserveLocal(
   });
   const challans =
     extraChallans.length > 0
-      ? sortChallansCleanly(deduplicateChallanRecords([...remoteDb.challans, ...extraChallans]))
-      : remoteDb.challans;
+      ? sortChallansCleanly(deduplicateChallanRecords([...remoteChallans, ...extraChallans]))
+      : remoteChallans;
 
   const foodDealers = mergeByKey(remoteDb.foodDealers, localDb.foodDealers, (d) => [
     d.id,
@@ -2816,6 +2866,77 @@ export function mergeAllocationDatabasesPreserveLocal(
   if (!hasPopulatedAccountsData(remoteDb.accounts) && hasPopulatedAccountsData(localDb.accounts)) {
     accounts = localDb.accounts;
     preservedCount += 1;
+  } else if (remoteDb.accounts && localDb.accounts) {
+    const localBillById = new Map((localDb.accounts.bills || []).map((b) => [b.id, b]));
+    const remoteBillIds = new Set((remoteDb.accounts.bills || []).map((b) => b.id));
+    let billPreserved = false;
+    const mergedBills = (remoteDb.accounts.bills || []).map((rb) => {
+      const lb = localBillById.get(rb.id);
+      if (!lb || !isSalaryBillRecord(rb)) return rb;
+      const rEntries = rb.salaryEmployeeEntries || [];
+      const lEntries = lb.salaryEmployeeEntries || [];
+      if (lEntries.length === 0) return rb;
+      const rGross = (rb.items || []).reduce((s, it) => s + accNum(it.amt), 0);
+      const lGross = (lb.items || []).reduce((s, it) => s + accNum(it.amt), 0);
+      if (Math.abs(rGross - lGross) > 1) return rb;
+      const rCorrupt =
+        rEntries.length > 0 &&
+        (() => {
+          const c = detectSalaryEntriesCorruption({
+            bill: rb,
+            entries: rEntries,
+            matchedPmDeds: rEntries.map(() => ({ matched: false, ded: 0 })),
+            resolvedBreakdown: resolveBillSalaryBreakdown(rb, remoteDb.accounts?.sectors),
+          });
+          return c.dedCorrupted || c.grossCorrupted;
+        })();
+      const lCorrupt = (() => {
+        const c = detectSalaryEntriesCorruption({
+          bill: lb,
+          entries: lEntries,
+          matchedPmDeds: lEntries.map(() => ({ matched: false, ded: 0 })),
+          resolvedBreakdown: resolveBillSalaryBreakdown(lb, localDb.accounts?.sectors),
+        });
+        return c.dedCorrupted || c.grossCorrupted;
+      })();
+      if (!lCorrupt && (rEntries.length === 0 || rCorrupt)) {
+        billPreserved = true;
+        return {
+          ...rb,
+          salaryEmployeeEntries: lEntries,
+          salaryEmployeeNames: lb.salaryEmployeeNames || lEntries.map((e) => e.name),
+          deds: lb.deds?.length ? lb.deds : rb.deds,
+          ...(rb.stampDeduction === undefined && lb.stampDeduction !== undefined
+            ? { stampDeduction: lb.stampDeduction }
+            : {}),
+        };
+      }
+      return rb;
+    });
+    const extraLocalBills = (localDb.accounts.bills || []).filter((lb) => !remoteBillIds.has(lb.id));
+    if (extraLocalBills.length > 0) billPreserved = true;
+
+    const localPmByKey = new Map(
+      (localDb.accounts.payMaster || []).map((p) => [`${p.fy}::${p.id}`, p])
+    );
+    let pmPreserved = false;
+    const mergedPayMaster = (remoteDb.accounts.payMaster || []).map((rp) => {
+      const lp = localPmByKey.get(`${rp.fy}::${rp.id}`);
+      if (lp && accNum(rp.deduction) <= 0 && accNum(lp.deduction) > 0) {
+        pmPreserved = true;
+        return { ...rp, deduction: lp.deduction };
+      }
+      return rp;
+    });
+
+    if (billPreserved || pmPreserved) {
+      accounts = {
+        ...remoteDb.accounts,
+        bills: [...mergedBills, ...extraLocalBills],
+        payMaster: mergedPayMaster,
+      };
+      preservedCount += 1;
+    }
   }
 
   const savedLetters = mergeByKey(
@@ -2860,22 +2981,23 @@ export function mergeAllocationDatabasesPreserveLocal(
   return { merged, preservedCount };
 }
 
-export function countAllocationDatabaseRecords(db: AllocationDatabase): number {
+export function countAllocationDatabaseRecords(db: AllocationDatabase | undefined | null): number {
+  if (!db) return 0;
   return (
-    db.ministryAllocations.length +
-    db.dcAllocations.length +
-    db.dealerSuballocations.length +
-    db.projects.length +
-    db.unoSuballocations.length +
-    db.doBooks.length +
-    db.doIssues.length +
-    db.challans.length +
-    db.foodDealers.length +
-    db.omsDealers.length +
-    db.chairmen.length +
-    db.fireServices.length +
+    (db.ministryAllocations || []).length +
+    (db.dcAllocations || []).length +
+    (db.dealerSuballocations || []).length +
+    (db.projects || []).length +
+    (db.unoSuballocations || []).length +
+    (db.doBooks || []).length +
+    (db.doIssues || []).length +
+    (db.challans || []).length +
+    (db.foodDealers || []).length +
+    (db.omsDealers || []).length +
+    (db.chairmen || []).length +
+    (db.fireServices || []).length +
     (db.millers || []).length +
-    db.rates.length +
+    (db.rates || []).length +
     (db.lsdKhamars || []).length +
     (db.lsdDeliveries || []).length +
     (db.lsdEmptyBags || []).length +
@@ -3646,60 +3768,115 @@ export function parseChallanRowsFromTable(
 
 export async function fetchExternalChallansFromSheet(
   rawSpreadsheetId: string,
-  accessToken?: string | null
+  accessToken?: string | null,
+  fallbackAppsScriptUrl?: string | null
 ): Promise<{ challans: ChallanRecord[]; title: string; tabUsed?: string }> {
   const spreadsheetId = extractSpreadsheetId(rawSpreadsheetId);
   if (!spreadsheetId) throw new Error('চালান Google Sheet ID বা লিংক দিন।');
 
+  const tryReadChallansViaGas = async (): Promise<{
+    challans: ChallanRecord[];
+    title: string;
+    tabUsed?: string;
+  } | null> => {
+    const gasUrl = String(fallbackAppsScriptUrl || '').trim();
+    if (!gasUrl) return null;
+    try {
+      const res = await callGasAction<{
+        title?: string;
+        spreadsheetLocale?: string;
+        sheetTitles?: string[];
+        tables?: Record<string, unknown[][]>;
+      }>(gasUrl, 'readAllTabs', { spreadsheetId });
+      if (!res.ok || !res.data?.tables) return null;
+      const tablesMap = res.data.tables || {};
+      const sheetTitles = Array.isArray(res.data.sheetTitles)
+        ? res.data.sheetTitles
+        : Object.keys(tablesMap);
+      const title = String(res.data.title || spreadsheetId);
+      const localeMdy = isUsSpreadsheetLocale(res.data.spreadsheetLocale);
+      const primaryMatch = findMatchingSheetTitle(
+        sheetTitles,
+        ALLOC_SHEET_TABS.challans.name,
+        ALLOC_SHEET_TABS.challans.aliases
+      );
+      const candidates = primaryMatch
+        ? [primaryMatch, ...sheetTitles.filter((t) => t !== primaryMatch)]
+        : sheetTitles;
+      for (const tab of candidates.slice(0, 6)) {
+        const rows = Array.isArray(tablesMap[tab]) ? tablesMap[tab] : [];
+        const parsed = parseChallanRowsFromTable(rows, localeMdy);
+        if (parsed.length > 0) {
+          return { challans: parsed, title, tabUsed: tab };
+        }
+      }
+      return { challans: [], title };
+    } catch {
+      return null;
+    }
+  };
+
   if (accessToken) {
-    const meta = await getSpreadsheetMetadata(accessToken, spreadsheetId);
+    try {
+      const meta = await getSpreadsheetMetadata(accessToken, spreadsheetId);
+      const primaryMatch = findMatchingSheetTitle(
+        meta.sheetTitles,
+        ALLOC_SHEET_TABS.challans.name,
+        ALLOC_SHEET_TABS.challans.aliases
+      );
+      const candidates = primaryMatch
+        ? [primaryMatch, ...meta.sheetTitles.filter((t) => t !== primaryMatch)]
+        : meta.sheetTitles;
+
+      for (const tab of candidates.slice(0, 6)) {
+        const escaped = tab.replace(/'/g, "''");
+        const resp = await googleFetch<{ valueRanges?: Array<{ values?: unknown[][] }> }>(
+          `${SHEETS_API_BASE}/${encodeURIComponent(spreadsheetId)}/values:batchGet?ranges=${encodeURIComponent(`'${escaped}'!A1:ZZ`)}&majorDimension=ROWS&valueRenderOption=UNFORMATTED_VALUE`,
+          accessToken
+        );
+        const parsed = parseChallanRowsFromTable(
+          resp.valueRanges?.[0]?.values || [],
+          isUsSpreadsheetLocale(meta.locale)
+        );
+        if (parsed.length > 0) {
+          return { challans: parsed, title: meta.title, tabUsed: tab };
+        }
+      }
+      return { challans: [], title: meta.title };
+    } catch (oauthErr) {
+      const viaGas = await tryReadChallansViaGas();
+      if (viaGas) return viaGas;
+      throw oauthErr;
+    }
+  }
+
+  try {
+    const { meta, gidMap } = await getPublicSpreadsheetMetadata(spreadsheetId);
     const primaryMatch = findMatchingSheetTitle(
       meta.sheetTitles,
       ALLOC_SHEET_TABS.challans.name,
       ALLOC_SHEET_TABS.challans.aliases
     );
-    const candidates = primaryMatch
-      ? [primaryMatch, ...meta.sheetTitles.filter((t) => t !== primaryMatch)]
-      : meta.sheetTitles;
+    const candidates =
+      meta.sheetTitles.length > 0
+        ? primaryMatch
+          ? [primaryMatch, ...meta.sheetTitles.filter((t) => t !== primaryMatch)]
+          : meta.sheetTitles
+        : [ALLOC_SHEET_TABS.challans.name, 'Challan', 'Sheet1', 'Form Responses 1'];
 
     for (const tab of candidates.slice(0, 6)) {
-      const escaped = tab.replace(/'/g, "''");
-      const resp = await googleFetch<{ valueRanges?: Array<{ values?: unknown[][] }> }>(
-        `${SHEETS_API_BASE}/${encodeURIComponent(spreadsheetId)}/values:batchGet?ranges=${encodeURIComponent(`'${escaped}'!A1:ZZ`)}&majorDimension=ROWS&valueRenderOption=UNFORMATTED_VALUE`,
-        accessToken
-      );
-      const parsed = parseChallanRowsFromTable(
-        resp.valueRanges?.[0]?.values || [],
-        isUsSpreadsheetLocale(meta.locale)
-      );
+      const rows = await fetchPublicCsvSheet(spreadsheetId, gidMap[tab], tab);
+      const parsed = parseChallanRowsFromTable(rows, isUsSpreadsheetLocale(meta.locale));
       if (parsed.length > 0) {
         return { challans: parsed, title: meta.title, tabUsed: tab };
       }
     }
     return { challans: [], title: meta.title };
+  } catch (pubErr) {
+    const viaGas = await tryReadChallansViaGas();
+    if (viaGas) return viaGas;
+    throw pubErr;
   }
-
-  const { meta, gidMap } = await getPublicSpreadsheetMetadata(spreadsheetId);
-  const primaryMatch = findMatchingSheetTitle(
-    meta.sheetTitles,
-    ALLOC_SHEET_TABS.challans.name,
-    ALLOC_SHEET_TABS.challans.aliases
-  );
-  const candidates =
-    meta.sheetTitles.length > 0
-      ? primaryMatch
-        ? [primaryMatch, ...meta.sheetTitles.filter((t) => t !== primaryMatch)]
-        : meta.sheetTitles
-      : [ALLOC_SHEET_TABS.challans.name, 'Challan', 'Sheet1', 'Form Responses 1'];
-
-  for (const tab of candidates.slice(0, 6)) {
-    const rows = await fetchPublicCsvSheet(spreadsheetId, gidMap[tab], tab);
-    const parsed = parseChallanRowsFromTable(rows, isUsSpreadsheetLocale(meta.locale));
-    if (parsed.length > 0) {
-      return { challans: parsed, title: meta.title, tabUsed: tab };
-    }
-  }
-  return { challans: [], title: meta.title };
 }
 
 export async function fetchExternalChallansFromAppsScript(
@@ -3976,6 +4153,7 @@ const TAB_COLUMN_ALIASES: Record<AllocationTabKey, Record<string, string[]>> = {
     dcMemo: ['dcmemo', 'memono', 'memo', 'ডিসিস্মারক', 'জেলাপ্রশাসকস্মারক', 'স্মারক', 'স্মারকনং'],
     dcDate: ['dcdate', 'dcmemodate', 'memodate', 'date', 'orderdate', 'তারিখ', 'স্মারকতারিখ', 'ডিসিতারিক', 'ডিসিতারিখ'],
     allocationQty: ['allocationqty', 'qty', 'quantity', 'amountmt', 'mt', 'পরিমাণ', 'পরিমাণমেটন', 'বরাদ্দ', 'বরাদ্দপরিমাণ', 'বরাদ্দেরপরিমাণ'],
+    comment: ['comment', 'note', 'notes', 'remarks', 'remark', 'description', 'মন্তব্য', 'বিবরণ'],
     createdAt: ['createdat', 'timestamp', 'updatedat', 'created'],
   },
   dealerSub: {
@@ -3993,6 +4171,7 @@ const TAB_COLUMN_ALIASES: Record<AllocationTabKey, Record<string, string[]>> = {
     allocationQty: ['allocationqty', 'qty', 'quantity', 'subqty', 'mt', 'পরিমাণ', 'পরিমাণমেটন', 'উপবরাদ্দ', 'বরাদ্দ'],
     totalAmount: ['totalamount', 'amount', 'price', 'টাকা', 'মোটটাকা'],
     taxAmount: ['taxamount', 'tax', 'incometax', 'আয়কর'],
+    comment: ['comment', 'note', 'notes', 'remarks', 'remark', 'description', 'মন্তব্য', 'বিবরণ'],
     createdAt: ['createdat', 'timestamp', 'updatedat', 'created'],
   },
   grProjects: {
@@ -4004,6 +4183,7 @@ const TAB_COLUMN_ALIASES: Record<AllocationTabKey, Record<string, string[]>> = {
     presidentName: ['presidentname', 'president', 'secretaryname', 'secretary', 'সভাপতি', 'সভাপতিরনাম', 'সম্পাদক', 'সভাপতিসম্পাদক'],
     unionName: ['unionname', 'union', 'ইউনিয়ন'],
     allocationQty: ['allocationqty', 'qty', 'quantity', 'mt', 'পরিমাণ', 'বরাদ্দ'],
+    comment: ['comment', 'note', 'notes', 'remarks', 'remark', 'description', 'মন্তব্য', 'বিবরণ'],
     createdAt: ['createdat', 'timestamp', 'updatedat', 'created'],
   },
   kabikhaProjects: {
@@ -4015,6 +4195,7 @@ const TAB_COLUMN_ALIASES: Record<AllocationTabKey, Record<string, string[]>> = {
     presidentName: ['presidentname', 'president', 'secretaryname', 'secretary', 'সভাপতি', 'সভাপতিরনাম', 'সম্পাদক', 'সভাপতিসম্পাদক'],
     unionName: ['unionname', 'union', 'ইউনিয়ন'],
     allocationQty: ['allocationqty', 'qty', 'quantity', 'mt', 'পরিমাণ', 'বরাদ্দ'],
+    comment: ['comment', 'note', 'notes', 'remarks', 'remark', 'description', 'মন্তব্য', 'বিবরণ'],
     createdAt: ['createdat', 'timestamp', 'updatedat', 'created'],
   },
   unoSub: {
@@ -4029,6 +4210,7 @@ const TAB_COLUMN_ALIASES: Record<AllocationTabKey, Record<string, string[]>> = {
     projectNo: ['projectno', 'projno', 'প্রকল্পনং', 'প্রনং', 'প্রকল্পনম্বর'],
     projectName: ['projectname', 'projname', 'প্রকল্পেরনাম', 'প্রকল্পনাম', 'প্রনাম'],
     allocationQty: ['allocationqty', 'qty', 'quantity', 'subqty', 'mt', 'পরিমাণ', 'পরিমাণমেটন', 'উপবরাদ্দ', 'বরাদ্দ'],
+    comment: ['comment', 'note', 'notes', 'remarks', 'remark', 'description', 'মন্তব্য', 'বিবরণ'],
     createdAt: ['createdat', 'timestamp', 'updatedat', 'created'],
   },
   doBooks: {
@@ -4042,6 +4224,7 @@ const TAB_COLUMN_ALIASES: Record<AllocationTabKey, Record<string, string[]>> = {
   doIssue: {
     doNo: ['dono', 'donumber', 'do', 'ডিওনং', 'ডিওনম্বর', 'ডিও'],
     issueDate: ['issuedate', 'dodate', 'date', 'তারিখ', 'ইস্যুতারিখ'],
+    lsdName: ['lsdname', 'lsd', 'এলএসডি', 'এলএসডিরনাম', 'গুদাম', 'খাদ্যগুদাম'],
     category: ['category', 'khath', 'khat', 'খাত', 'খাতেরনাম', 'কর্মসূচি', 'program', 'scheme', 'sector', 'head', 'type'],
     unionName: ['unionname', 'union', 'area', 'municipality', 'ইউনিয়ন', 'এলাকা'],
     recipientName: ['recipientname', 'dealername', 'dealer', 'প্রাপক', 'ডিলার', 'প্রতিষ্ঠান'],
@@ -4060,6 +4243,7 @@ const TAB_COLUMN_ALIASES: Record<AllocationTabKey, Record<string, string[]>> = {
     taxChallanAmount: ['taxchallanamount', 'incometaxamount', 'taxamount', 'আয়করটাকা'],
     requiredAmount: ['requiredamount', 'recordedamount'],
     requiredTaxAmount: ['requiredtaxamount'],
+    comment: ['comment', 'note', 'notes', 'remarks', 'remark', 'description', 'মন্তব্য', 'বিবরণ'],
     createdAt: ['createdat', 'timestamp', 'updatedat', 'created'],
     id: ['id', 'rowid', 'doid', 'uid'],
   },
@@ -4279,9 +4463,13 @@ const TAB_COLUMN_ALIASES: Record<AllocationTabKey, Record<string, string[]>> = {
     withdrawn: ['withdrawn', 'উত্তোলিত'],
     withdrawDate: ['withdrawdate', 'উত্তোলনতারিখ'],
     withdrawMonth: ['withdrawmonth', 'উত্তোলনেরমাস'],
+    stampDeduction: ['stampdeduction', 'stamp', 'স্ট্যাম্পকর্তন', 'স্ট্যাম্প'],
     billKind: ['billkind'],
+    salarySubType: ['salarysubtype', 'ভাতারধরন'],
     salaryBreakdownJson: ['salarybreakdownjson'],
     salaryEmployeeNames: ['salaryemployeenames'],
+    salaryMonth: ['salarymonth', 'বেতনেরমাস'],
+    salaryEmployeeEntriesJson: ['salaryemployeeentriesjson', 'salaryemployeeentries'],
     id: ['id'],
   },
   accountsPayMaster: {
@@ -4291,6 +4479,7 @@ const TAB_COLUMN_ALIASES: Record<AllocationTabKey, Record<string, string[]>> = {
     office: ['office'],
     officeId: ['officeid'],
     nid: ['nid'],
+    deduction: ['deduction', 'totaldeduction', 'মোটকর্তন', 'কর্তন'],
     itemsJson: ['itemsjson'],
     id: ['id'],
   },
@@ -4740,9 +4929,13 @@ export function projectPayloadRowsForExistingSheet(
       'withdrawn',
       'withdrawDate',
       'withdrawMonth',
+      'stampDeduction',
       'billKind',
+      'salarySubType',
       'salaryBreakdownJson',
       'salaryEmployeeNames',
+      'salaryMonth',
+      'salaryEmployeeEntriesJson',
     ]) {
       const extraIdx = activeHeaders.findIndex((h) => normColKey(h) === normColKey(extraBillCol));
       const alreadyInTarget = targetHeaders.some(
@@ -5256,7 +5449,7 @@ function projectRowsForSheet_(sheet, t, isUsLocale) {
   if (!hasId && idInIdx >= 0) targetHeaders.push('id');
   if (needsChallanType) targetHeaders.push('challanType');
   if (t.key === 'accountsBills') {
-    var extraBillCols = ['withdrawn','withdrawDate','withdrawMonth','billKind','salaryBreakdownJson','salaryEmployeeNames'];
+    var extraBillCols = ['withdrawn','withdrawDate','withdrawMonth','stampDeduction','billKind','salarySubType','salaryBreakdownJson','salaryEmployeeNames','salaryMonth','salaryEmployeeEntriesJson'];
     for (var eb = 0; eb < extraBillCols.length; eb++) {
       var ebName = extraBillCols[eb];
       var ebNorm = normColKey_(ebName);
@@ -5695,6 +5888,7 @@ export function buildAllocationSheetPayloads(
           r.allocationQty,
           r.createdAt,
           r.id,
+          r.comment ?? '',
         ]),
       ],
     },
@@ -5724,6 +5918,7 @@ export function buildAllocationSheetPayloads(
           r.createdAt,
           r.id,
           r.openingStock ?? '',
+          r.comment ?? '',
         ]),
       ],
     },
@@ -5746,6 +5941,7 @@ export function buildAllocationSheetPayloads(
           r.allocationQty,
           r.createdAt,
           r.id,
+          r.comment ?? '',
         ]),
       ],
     },
@@ -5768,6 +5964,7 @@ export function buildAllocationSheetPayloads(
           r.allocationQty,
           r.createdAt,
           r.id,
+          r.comment ?? '',
         ]),
       ],
     },
@@ -5794,6 +5991,7 @@ export function buildAllocationSheetPayloads(
           r.allocationQty,
           r.createdAt,
           r.id,
+          r.comment ?? '',
         ]),
       ],
     },
@@ -5828,6 +6026,7 @@ export function buildAllocationSheetPayloads(
         ...db.doIssues.map((r) => [
           r.doNo,
           toCleanIsoDate(r.issueDate),
+          r.lsdName ?? '',
           r.category,
           r.unionName,
           r.recipientName,
@@ -5848,6 +6047,7 @@ export function buildAllocationSheetPayloads(
           r.requiredTaxAmount ?? '',
           r.createdAt,
           r.id,
+          r.comment ?? '',
         ]),
       ],
     },

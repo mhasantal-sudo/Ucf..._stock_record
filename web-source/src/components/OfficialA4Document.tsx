@@ -6,8 +6,6 @@ import {
   Edit3,
   FileText,
   Printer,
-  ZoomIn,
-  ZoomOut,
 } from 'lucide-react';
 import type {
   OfficerProfileSettings,
@@ -15,6 +13,7 @@ import type {
 } from '../types/allocation';
 import { formatBnDate, toBnDigits } from '../shared/bnUtils';
 import { OfficialDualLogoHeader } from './OfficialDualLogoHeader';
+import { FIXED_REPORT_ZOOM_PCT, ReportZoomFrame } from './ReportZoomFrame';
 
 export interface DocColumnLeaf {
   key: string;
@@ -22,6 +21,7 @@ export interface DocColumnLeaf {
   align?: 'left' | 'center' | 'right';
   isSignature?: boolean;
   widthPct?: number;
+  wrapText?: boolean;
 }
 
 export interface DocColumnGroup {
@@ -37,6 +37,7 @@ export interface DocRowData {
   hasSignature?: boolean;
   highlight?: 'excess' | 'deficit' | 'none';
   isSubtotalRow?: boolean;
+  isBlankInstallmentRow?: boolean;
 }
 
 export interface DocTotalRow {
@@ -99,6 +100,10 @@ export interface OfficialA4DocumentProps {
   compactSinglePage?: boolean;
   leadingPages?: React.ReactNode;
   leadingPageCount?: number;
+  tableLegendNote?: string;
+  tableTopHeading?: string;
+  zeroAllocationTitle?: string;
+  zeroAllocationCategories?: string[];
 }
 
 interface PageSlice {
@@ -108,7 +113,8 @@ interface PageSlice {
   rowEnd: number;
   showTotalRow: boolean;
   showSecondaryOnPage: boolean;
-  showFooterBlock: boolean;
+  showFooterMain: boolean;
+  showFooterCopy: boolean;
 }
 
 declare global {
@@ -149,6 +155,24 @@ function renderBoxedBn(text: string | undefined): React.ReactNode {
     }
     return <React.Fragment key={idx}>{toBnDigits(part)}</React.Fragment>;
   });
+}
+
+function renderDocCellText(text: string | undefined): React.ReactNode {
+  const bn = toBnDigits(text ?? '');
+  if (!bn || !/\bMT\b/.test(bn)) return bn;
+  const parts = bn.split(/(\bMT\b)/g);
+  return parts.map((part, idx) =>
+    part === 'MT' ? (
+      <span
+        key={idx}
+        style={{ fontSize: '0.68em', fontWeight: 600, letterSpacing: '0.01em' }}
+      >
+        MT
+      </span>
+    ) : (
+      <React.Fragment key={idx}>{part}</React.Fragment>
+    )
+  );
 }
 
 function getGroupColSpans(columns: DocColumnGroup[]): {
@@ -246,6 +270,10 @@ function computeGlobalSerials(
       lastDataIdx = -1;
       continue;
     }
+    if (rows[i]?.isBlankInstallmentRow) {
+      serials.push(0);
+      continue;
+    }
     if (serialPerRow || mergeDepth <= 0 || lastDataIdx === -1) {
       seq++;
     } else {
@@ -307,6 +335,10 @@ export const OfficialA4Document = React.forwardRef<OfficialA4DocumentHandle, Off
       compactSinglePage = false,
       leadingPages,
       leadingPageCount = 0,
+      tableLegendNote,
+      tableTopHeading,
+      zeroAllocationTitle,
+      zeroAllocationCategories,
     },
     ref
   ) => {
@@ -376,6 +408,55 @@ export const OfficialA4Document = React.forwardRef<OfficialA4DocumentHandle, Off
       return filtered;
     }, [colWidths, showSerialCol, leaves, visibleLeaves, hiddenSet]);
 
+    const effectiveColWidths = useMemo(() => {
+      if (
+        compactSinglePage &&
+        !isLandscape &&
+        showSerialCol &&
+        visibleLeaves.length === 13 &&
+        resolvedColWidths &&
+        resolvedColWidths.length === 14 &&
+        resolvedColWidths[1] === '14.8%'
+      ) {
+        return [
+          '3.4%',
+          '10.2%',
+          '7.2%',
+          '7.2%',
+          '7.2%',
+          '7.2%',
+          '7.2%',
+          '7.2%',
+          '7.2%',
+          '7.2%',
+          '7.2%',
+          '7.2%',
+          '7.2%',
+          '7.2%',
+        ];
+      }
+      return resolvedColWidths;
+    }, [compactSinglePage, showSerialCol, visibleLeaves.length, resolvedColWidths]);
+
+    const effectiveTableLayoutFixed = Boolean(
+      (tableLayoutFixed || compactSinglePage) && effectiveColWidths
+    );
+
+    const shouldWrapLeaf = (leaf: DocColumnLeaf, leafIdx: number): boolean => {
+      if (leaf.wrapText) return true;
+      if (!compactSinglePage) {
+        if (!isLandscape && visibleLeaves.length >= 8) {
+          if (leaf.align === 'right' || leaf.key === 'serial' || leaf.key === 'cards') {
+            return false;
+          }
+        }
+        return true;
+      }
+      if (leaf.key === 'cat') return true;
+      if (leafIdx === 0 && leaf.align === 'left' && visibleLeaves.length >= 10) return true;
+      return false;
+    };
+
     const filteredLabelColSpan = useMemo(() => {
       if (!totalRow) return 0;
       return leaves
@@ -413,26 +494,12 @@ export const OfficialA4Document = React.forwardRef<OfficialA4DocumentHandle, Off
       };
     }, []);
 
-    const [zoomPct, setZoomPct] = useState<number>(() => {
-      if (typeof window !== 'undefined' && window.innerWidth < 640) {
-        return isLandscape ? 52 : 58;
-      }
-      return isLandscape ? 88 : 96;
-    });
-
-    useEffect(() => {
-      if (typeof window !== 'undefined' && window.innerWidth < 640) {
-        setZoomPct(isLandscape ? 52 : 58);
-      } else {
-        setZoomPct(isLandscape ? 88 : 96);
-      }
-    }, [isLandscape]);
-
     const [isExportingPdf, setIsExportingPdf] = useState(false);
     const [pdfStatus, setPdfStatus] = useState<string | null>(null);
 
     const measureRootRef = useRef<HTMLDivElement>(null);
     const pagesContainerRef = useRef<HTMLDivElement>(null);
+    const overflowFixCountRef = useRef<number>(0);
     const [pages, setPages] = useState<PageSlice[]>([
       {
         pageNumber: 1,
@@ -441,11 +508,20 @@ export const OfficialA4Document = React.forwardRef<OfficialA4DocumentHandle, Off
         rowEnd: rows.length,
         showTotalRow: Boolean(totalRow),
         showSecondaryOnPage: Boolean(secondarySection),
-        showFooterBlock: true,
+        showFooterMain: true,
+        showFooterCopy: Boolean(showCopyBlock ?? template.showCopyBlock),
       },
     ]);
 
-    const fontPt = Math.max(6, Math.min(16, Number(template.fontSizePt) || 9.5));
+    const baseFontPt = Math.max(6, Math.min(16, Number(template.fontSizePt) || 9.5));
+    const reportScale = Math.max(70, Math.min(150, officer.reportFontScale ?? 100)) / 100;
+    const tableScale = Math.max(70, Math.min(150, officer.tableFontScale ?? 100)) / 100;
+    const reqFontPt = Math.max(6, Math.min(18, Math.round(baseFontPt * reportScale * 10) / 10));
+    const reqTableFontPt = Math.max(
+      6,
+      Math.min(18, Math.round(Math.max(6.5, baseFontPt - 0.5) * tableScale * 10) / 10)
+    );
+
     const sigSrc = officer.signatureImageUrl || '/default-signature.png';
     const fallbackSigHeight =
       template.kind === 'register'
@@ -455,6 +531,32 @@ export const OfficialA4Document = React.forwardRef<OfficialA4DocumentHandle, Off
       10,
       Math.min(120, Number(template.signatureHeightPx) || fallbackSigHeight)
     );
+
+    const [pageFitScale, setPageFitScale] = useState(1);
+    const [tableFitScale, setTableFitScale] = useState(1);
+    const [compactPadY, setCompactPadY] = useState<number>(() => (isLandscape ? 3.5 : 2.5));
+    const [compactPadX, setCompactPadX] = useState<number>(() => (isLandscape ? 4 : 1.5));
+    const fitAttemptRef = useRef(0);
+    const zeroAllocKey = (zeroAllocationCategories || []).join(',');
+    const fitResetKey = compactSinglePage
+      ? `${isLandscape ? 'L' : 'P'}|${reqFontPt}|${reqTableFontPt}|${rows.length}|${visibleLeaves.length}|${padTopPx}|${padBottomPx}|${padLeftPx}|${padRightPx}|${sigHeight}|${showRecipientBlock}|${showIntroBlock}|${showCopyBlock}|${Boolean(totalRow)}|${fontReadyTick}|${subjectResolved || ''}|${introResolved || ''}|${conditionsResolved || ''}|${tableTopHeading || ''}|${zeroAllocKey}`
+      : 'off';
+    const lastAppliedResetKeyRef = useRef<string>(fitResetKey);
+
+    const activePageScale = compactSinglePage ? pageFitScale : 1;
+    const activeTableScale = compactSinglePage ? Math.min(pageFitScale, tableFitScale) : 1;
+    const fontPt = Math.max(5.5, Math.round(reqFontPt * activePageScale * 10) / 10);
+    const tableFontPt = Math.max(5.5, Math.round(reqTableFontPt * activeTableScale * 10) / 10);
+    const effectiveTableFontPt = compactSinglePage ? tableFontPt : Math.max(6.5, tableFontPt);
+    const effectiveTheadTopFontPt = compactSinglePage
+      ? Math.max(
+          5.5,
+          Math.round(Math.max(reqFontPt - 0.5, reqTableFontPt - 0.2) * activeTableScale * 10) / 10
+        )
+      : Math.max(6.5, fontPt - 0.5);
+    const effectiveTheadSubFontPt = compactSinglePage
+      ? Math.max(5.2, Math.round((reqTableFontPt - 0.8) * activeTableScale * 10) / 10)
+      : Math.max(6, fontPt - 1);
 
     const uniqueMergedCells = useMemo(() => {
       if (effectiveMergeDepth <= 0 || rows.length === 0) return [] as Array<{ colIdx: number; text: string }>;
@@ -484,8 +586,11 @@ export const OfficialA4Document = React.forwardRef<OfficialA4DocumentHandle, Off
       const pageFooterEl = root.querySelector('[data-measure="page-footer"]') as HTMLElement | null;
       const theadEl = root.querySelector('[data-measure="thead"]') as HTMLElement | null;
       const totalEl = root.querySelector('[data-measure="total-row"]') as HTMLElement | null;
+      const legendEl = root.querySelector('[data-measure="table-legend"]') as HTMLElement | null;
+      const zeroAllocEl = root.querySelector('[data-measure="zero-alloc"]') as HTMLElement | null;
       const secondaryEl = root.querySelector('[data-measure="secondary"]') as HTMLElement | null;
-      const footerEl = root.querySelector('[data-measure="footer"]') as HTMLElement | null;
+      const footerMainEl = root.querySelector('[data-measure="footer-main"]') as HTMLElement | null;
+      const footerCopyEl = root.querySelector('[data-measure="footer-copy"]') as HTMLElement | null;
       const rowEls = Array.from(root.querySelectorAll('[data-measure-row]')) as HTMLElement[];
       const mergedEls = Array.from(root.querySelectorAll('[data-measure-merged]')) as HTMLElement[];
 
@@ -498,17 +603,26 @@ export const OfficialA4Document = React.forwardRef<OfficialA4DocumentHandle, Off
         return Math.ceil(rect.height + mt + mb);
       };
 
+      overflowFixCountRef.current = 0;
+
       const docHeaderH = outerHeight(docHeaderEl, 0);
       const contHeaderH = outerHeight(contHeaderEl, 28);
       const pageFooterH = outerHeight(pageFooterEl, 26);
       const effectiveMaxBodyH = Math.max(
         180,
-        pageHeightPx - padTopPx - padBottomPx - pageFooterH - 26
+        pageHeightPx - padTopPx - padBottomPx - pageFooterH - 44
       );
       const theadH = theadEl ? Math.ceil(theadEl.getBoundingClientRect().height) + 2 : 36;
       const totalH = totalEl ? Math.ceil(totalEl.getBoundingClientRect().height) + 2 : 0;
-      const secondaryH = outerHeight(secondaryEl, 0);
-      const footerH = outerHeight(footerEl, 0);
+      const legendH = tableLegendNote ? outerHeight(legendEl, 18) : 0;
+      const zeroAllocH = outerHeight(zeroAllocEl, 0);
+      const secondaryH = zeroAllocH + outerHeight(secondaryEl, 0);
+      const footerMainH = outerHeight(footerMainEl, 0);
+      const footerCopyH = outerHeight(footerCopyEl, 0);
+      const isCopyEnabled = showCopyBlock ?? template.showCopyBlock;
+      const hasCopyArea = Boolean(
+        isCopyEnabled && (copyListResolved ?? template.copyList ?? '').trim().length > 0
+      );
 
       const leafRowHeights = rows.map((_, i) => {
         const el = rowEls[i];
@@ -575,42 +689,123 @@ export const OfficialA4Document = React.forwardRef<OfficialA4DocumentHandle, Off
       };
 
       const computedPages: PageSlice[] = [];
+      const hasExtras = Boolean(secondarySection || (kpiBoxes && kpiBoxes.length > 0) || bannerNote);
+
+      const pushTrailingPages = (
+        startPageNum: number,
+        remTotal: boolean,
+        remSecondary: boolean,
+        remFooterMain: boolean,
+        remFooterCopy: boolean
+      ) => {
+        let curP = startPageNum;
+        let needT = remTotal;
+        let needS = remSecondary;
+        let needM = remFooterMain;
+        let needC = remFooterCopy;
+        const contBudget = Math.max(140, effectiveMaxBodyH - contHeaderH);
+
+        while (needT || needS || needM || needC) {
+          let u = 0;
+          let putT = false;
+          let putS = false;
+          let putM = false;
+          let putC = false;
+
+          if (needT) {
+            putT = true;
+            u += theadH + totalH + (totalRow ? legendH : 0);
+            needT = false;
+          }
+          if (needS) {
+            if (!putT || u + secondaryH <= contBudget) {
+              putS = true;
+              u += secondaryH;
+              needS = false;
+            }
+          }
+          if (needM && !needS && !needT) {
+            if ((!putS && !putT) || u + footerMainH <= contBudget) {
+              putM = true;
+              u += footerMainH;
+              needM = false;
+            }
+          }
+          if (needC && !needM && !needS && !needT) {
+            if ((!putM && !putS && !putT) || u + footerCopyH <= contBudget) {
+              putC = true;
+              u += footerCopyH;
+              needC = false;
+            }
+          }
+
+          computedPages.push({
+            pageNumber: curP,
+            hasDocHeader: false,
+            rowStart: rows.length,
+            rowEnd: rows.length,
+            showTotalRow: putT,
+            showSecondaryOnPage: putS,
+            showFooterMain: putM,
+            showFooterCopy: putC,
+          });
+          curP++;
+        }
+      };
+
+      if (compactSinglePage && rows.length <= 30) {
+        computedPages.push({
+          pageNumber: 1,
+          hasDocHeader: true,
+          rowStart: 0,
+          rowEnd: rows.length,
+          showTotalRow: Boolean(totalRow),
+          showSecondaryOnPage: hasExtras,
+          showFooterMain: true,
+          showFooterCopy: hasCopyArea,
+        });
+        setPages(computedPages);
+        return;
+      }
 
       if (rows.length === 0) {
-        const hasExtras = Boolean(secondarySection || (kpiBoxes && kpiBoxes.length > 0) || bannerNote);
-        const needExtras = docHeaderH + theadH + 40 + totalH + secondaryH + footerH <= effectiveMaxBodyH;
+        const baseUsed = docHeaderH + theadH + 40 + totalH + (totalRow ? legendH : 0);
+        const fitSecondary = !hasExtras || baseUsed + secondaryH <= effectiveMaxBodyH;
+        const usedAfterS = baseUsed + (fitSecondary ? secondaryH : 0);
+        const fitMain = fitSecondary && usedAfterS + footerMainH <= effectiveMaxBodyH;
+        const usedAfterM = usedAfterS + (fitMain ? footerMainH : 0);
+        const fitCopy = !hasCopyArea || (fitMain && usedAfterM + footerCopyH <= effectiveMaxBodyH);
+
         computedPages.push({
           pageNumber: 1,
           hasDocHeader: true,
           rowStart: 0,
           rowEnd: 0,
           showTotalRow: Boolean(totalRow),
-          showSecondaryOnPage: hasExtras && needExtras,
-          showFooterBlock: needExtras,
+          showSecondaryOnPage: hasExtras && fitSecondary,
+          showFooterMain: fitMain,
+          showFooterCopy: hasCopyArea && fitCopy,
         });
-        if (!needExtras) {
-          computedPages.push({
-            pageNumber: 2,
-            hasDocHeader: false,
-            rowStart: 0,
-            rowEnd: 0,
-            showTotalRow: false,
-            showSecondaryOnPage: hasExtras,
-            showFooterBlock: true,
-          });
-        }
+
+        pushTrailingPages(
+          2,
+          false,
+          hasExtras && !fitSecondary,
+          !fitMain,
+          hasCopyArea && !fitCopy
+        );
+
         setPages(computedPages);
         return;
       }
 
       let idx = 0;
       let pageNum = 1;
-      const hasExtras = Boolean(secondarySection || (kpiBoxes && kpiBoxes.length > 0) || bannerNote);
 
       while (idx < rows.length) {
         const hasDocHeader = pageNum === 1;
         const topUsed = hasDocHeader ? docHeaderH : contHeaderH;
-        const budget = Math.max(140, effectiveMaxBodyH - topUsed - theadH);
+        const budget = Math.max(140, effectiveMaxBodyH - topUsed - theadH - legendH);
 
         let used = 0;
         const start = idx;
@@ -634,7 +829,8 @@ export const OfficialA4Document = React.forwardRef<OfficialA4DocumentHandle, Off
             rowEnd: end,
             showTotalRow: false,
             showSecondaryOnPage: false,
-            showFooterBlock: false,
+            showFooterMain: false,
+            showFooterCopy: false,
           });
           pageNum++;
           idx = end;
@@ -645,7 +841,12 @@ export const OfficialA4Document = React.forwardRef<OfficialA4DocumentHandle, Off
         const usedAfterTotal = used + (fitTotal ? totalH : 0);
         const fitSecondary = !hasExtras || (fitTotal && usedAfterTotal + secondaryH <= budget);
         const usedAfterSecondary = usedAfterTotal + (fitSecondary ? secondaryH : 0);
-        const fitFooter = fitTotal && fitSecondary && usedAfterSecondary + footerH <= budget;
+        const fitFooterMain =
+          fitTotal && fitSecondary && usedAfterSecondary + footerMainH <= budget;
+        const usedAfterFooterMain = usedAfterSecondary + (fitFooterMain ? footerMainH : 0);
+        const fitFooterCopy =
+          !hasCopyArea ||
+          (fitFooterMain && usedAfterFooterMain + footerCopyH <= budget);
 
         computedPages.push({
           pageNumber: pageNum,
@@ -654,21 +855,17 @@ export const OfficialA4Document = React.forwardRef<OfficialA4DocumentHandle, Off
           rowEnd: end,
           showTotalRow: Boolean(totalRow) && fitTotal,
           showSecondaryOnPage: hasExtras && fitSecondary,
-          showFooterBlock: fitFooter,
+          showFooterMain: fitFooterMain,
+          showFooterCopy: hasCopyArea && fitFooterCopy,
         });
 
-        if (!fitTotal || !fitSecondary || !fitFooter) {
-          pageNum++;
-          computedPages.push({
-            pageNumber: pageNum,
-            hasDocHeader: false,
-            rowStart: rows.length,
-            rowEnd: rows.length,
-            showTotalRow: Boolean(totalRow) && !fitTotal,
-            showSecondaryOnPage: hasExtras && !fitSecondary,
-            showFooterBlock: !fitFooter,
-          });
-        }
+        pushTrailingPages(
+          pageNum + 1,
+          Boolean(totalRow) && !fitTotal,
+          hasExtras && !fitSecondary,
+          !fitFooterMain,
+          hasCopyArea && !fitFooterCopy
+        );
 
         idx = end;
       }
@@ -690,6 +887,7 @@ export const OfficialA4Document = React.forwardRef<OfficialA4DocumentHandle, Off
       padBottomPx,
       contentWidthPx,
       fontPt,
+      tableFontPt,
       sigHeight,
       compactSinglePage,
       fontReadyTick,
@@ -707,6 +905,288 @@ export const OfficialA4Document = React.forwardRef<OfficialA4DocumentHandle, Off
       resolvedColWidths,
       tableLayoutFixed,
       footerLayout,
+      tableLegendNote,
+      tableTopHeading,
+      zeroAllocationTitle,
+      zeroAllocationCategories,
+    ]);
+
+    useLayoutEffect(() => {
+      if (compactSinglePage && rows.length <= 30) return;
+      const container = pagesContainerRef.current;
+      if (!container || pages.length === 0) return;
+      if (overflowFixCountRef.current >= 28) return;
+
+      for (let pIdx = 0; pIdx < pages.length; pIdx++) {
+        const slice = pages[pIdx];
+        const bodyEl = container.querySelector(
+          `[data-page-body="${slice.pageNumber}"]`
+        ) as HTMLElement | null;
+        const contentEl = container.querySelector(
+          `[data-page-content="${slice.pageNumber}"]`
+        ) as HTMLElement | null;
+        if (!bodyEl || !contentEl) continue;
+
+        const bodyPadBottom = parseFloat(window.getComputedStyle(bodyEl).paddingBottom || '0') || 0;
+        const maxAllowedH = bodyEl.clientHeight - bodyPadBottom - 8;
+        if (maxAllowedH <= 40 || contentEl.offsetHeight <= maxAllowedH) continue;
+
+        const tableEl = contentEl.querySelector('table') as HTMLElement | null;
+        const tableBottom = tableEl ? tableEl.offsetTop + tableEl.offsetHeight : 0;
+        const rowCount = slice.rowEnd - slice.rowStart;
+
+        const nextPages = pages.map((p) => ({ ...p }));
+
+        if (
+          rowCount > 1 &&
+          (tableBottom > maxAllowedH ||
+            (!slice.showTotalRow &&
+              !slice.showSecondaryOnPage &&
+              !slice.showFooterMain &&
+              !slice.showFooterCopy))
+        ) {
+          const movedRowStart = slice.rowEnd - 1;
+          nextPages[pIdx] = {
+            ...slice,
+            rowEnd: movedRowStart,
+            showTotalRow: false,
+            showSecondaryOnPage: false,
+            showFooterMain: false,
+            showFooterCopy: false,
+          };
+          if (pIdx + 1 < nextPages.length) {
+            nextPages[pIdx + 1] = {
+              ...nextPages[pIdx + 1],
+              rowStart: movedRowStart,
+              showTotalRow: nextPages[pIdx + 1].showTotalRow || slice.showTotalRow,
+              showSecondaryOnPage:
+                nextPages[pIdx + 1].showSecondaryOnPage || slice.showSecondaryOnPage,
+              showFooterMain: nextPages[pIdx + 1].showFooterMain || slice.showFooterMain,
+              showFooterCopy: nextPages[pIdx + 1].showFooterCopy || slice.showFooterCopy,
+            };
+          } else {
+            nextPages.push({
+              pageNumber: nextPages.length + 1,
+              hasDocHeader: false,
+              rowStart: movedRowStart,
+              rowEnd: slice.rowEnd,
+              showTotalRow: slice.showTotalRow,
+              showSecondaryOnPage: slice.showSecondaryOnPage,
+              showFooterMain: slice.showFooterMain,
+              showFooterCopy: slice.showFooterCopy,
+            });
+          }
+        } else if (
+          slice.showFooterCopy &&
+          (slice.showFooterMain || slice.showSecondaryOnPage || slice.showTotalRow || rowCount > 0)
+        ) {
+          nextPages[pIdx] = { ...slice, showFooterCopy: false };
+          if (pIdx + 1 < nextPages.length) {
+            nextPages[pIdx + 1] = { ...nextPages[pIdx + 1], showFooterCopy: true };
+          } else {
+            nextPages.push({
+              pageNumber: nextPages.length + 1,
+              hasDocHeader: false,
+              rowStart: slice.rowEnd,
+              rowEnd: slice.rowEnd,
+              showTotalRow: false,
+              showSecondaryOnPage: false,
+              showFooterMain: false,
+              showFooterCopy: true,
+            });
+          }
+        } else if (
+          slice.showFooterMain &&
+          (slice.showTotalRow || slice.showSecondaryOnPage || rowCount > 0)
+        ) {
+          nextPages[pIdx] = {
+            ...slice,
+            showFooterMain: false,
+            showFooterCopy: false,
+          };
+          if (pIdx + 1 < nextPages.length) {
+            nextPages[pIdx + 1] = {
+              ...nextPages[pIdx + 1],
+              showFooterMain: true,
+              showFooterCopy: nextPages[pIdx + 1].showFooterCopy || slice.showFooterCopy,
+            };
+          } else {
+            nextPages.push({
+              pageNumber: nextPages.length + 1,
+              hasDocHeader: false,
+              rowStart: slice.rowEnd,
+              rowEnd: slice.rowEnd,
+              showTotalRow: false,
+              showSecondaryOnPage: false,
+              showFooterMain: true,
+              showFooterCopy: slice.showFooterCopy,
+            });
+          }
+        } else if (slice.showSecondaryOnPage && (slice.showTotalRow || rowCount > 0)) {
+          nextPages[pIdx] = {
+            ...slice,
+            showSecondaryOnPage: false,
+            showFooterMain: false,
+            showFooterCopy: false,
+          };
+          if (pIdx + 1 < nextPages.length) {
+            nextPages[pIdx + 1] = {
+              ...nextPages[pIdx + 1],
+              showSecondaryOnPage: true,
+              showFooterMain: nextPages[pIdx + 1].showFooterMain || slice.showFooterMain,
+              showFooterCopy: nextPages[pIdx + 1].showFooterCopy || slice.showFooterCopy,
+            };
+          } else {
+            nextPages.push({
+              pageNumber: nextPages.length + 1,
+              hasDocHeader: false,
+              rowStart: slice.rowEnd,
+              rowEnd: slice.rowEnd,
+              showTotalRow: false,
+              showSecondaryOnPage: true,
+              showFooterMain: slice.showFooterMain,
+              showFooterCopy: slice.showFooterCopy,
+            });
+          }
+        } else if (slice.showTotalRow && rowCount > 0) {
+          nextPages[pIdx] = {
+            ...slice,
+            showTotalRow: false,
+            showSecondaryOnPage: false,
+            showFooterMain: false,
+            showFooterCopy: false,
+          };
+          if (pIdx + 1 < nextPages.length) {
+            nextPages[pIdx + 1] = {
+              ...nextPages[pIdx + 1],
+              showTotalRow: true,
+              showSecondaryOnPage:
+                nextPages[pIdx + 1].showSecondaryOnPage || slice.showSecondaryOnPage,
+              showFooterMain: nextPages[pIdx + 1].showFooterMain || slice.showFooterMain,
+              showFooterCopy: nextPages[pIdx + 1].showFooterCopy || slice.showFooterCopy,
+            };
+          } else {
+            nextPages.push({
+              pageNumber: nextPages.length + 1,
+              hasDocHeader: false,
+              rowStart: slice.rowEnd,
+              rowEnd: slice.rowEnd,
+              showTotalRow: true,
+              showSecondaryOnPage: slice.showSecondaryOnPage,
+              showFooterMain: slice.showFooterMain,
+              showFooterCopy: slice.showFooterCopy,
+            });
+          }
+        } else {
+          continue;
+        }
+
+        const renumbered = nextPages.map((p, idx) => ({ ...p, pageNumber: idx + 1 }));
+        overflowFixCountRef.current += 1;
+        setPages(renumbered);
+        return;
+      }
+    }, [pages, compactSinglePage, rows.length]);
+
+    useLayoutEffect(() => {
+      if (!compactSinglePage || rows.length > 30) {
+        if (pageFitScale !== 1) setPageFitScale(1);
+        if (tableFitScale !== 1) setTableFitScale(1);
+        lastAppliedResetKeyRef.current = fitResetKey;
+        fitAttemptRef.current = 0;
+        return;
+      }
+
+      const defY = isLandscape ? 3.5 : 2.5;
+      const defX = isLandscape ? 4 : 1.5;
+
+      if (lastAppliedResetKeyRef.current !== fitResetKey) {
+        lastAppliedResetKeyRef.current = fitResetKey;
+        fitAttemptRef.current = 0;
+        if (
+          pageFitScale !== 1 ||
+          tableFitScale !== 1 ||
+          compactPadY !== defY ||
+          compactPadX !== defX
+        ) {
+          setPageFitScale(1);
+          setTableFitScale(1);
+          setCompactPadY(defY);
+          setCompactPadX(defX);
+          return;
+        }
+      }
+
+      if (fitAttemptRef.current >= 28) return;
+
+      const container = pagesContainerRef.current;
+      if (!container) return;
+      const bodyEl = container.querySelector('[data-page-body="1"]') as HTMLElement | null;
+      const contentEl = container.querySelector('[data-page-content="1"]') as HTMLElement | null;
+      if (!bodyEl || !contentEl) return;
+
+      const tableEl = contentEl.querySelector('table') as HTMLElement | null;
+      let horizOverflow = tableEl ? Math.max(0, tableEl.scrollWidth - bodyEl.clientWidth) : 0;
+      if (tableEl) {
+        const cells = Array.from(tableEl.querySelectorAll('th, td')) as HTMLElement[];
+        for (const cell of cells) {
+          if (window.getComputedStyle(cell).whiteSpace === 'nowrap') {
+            const ov = cell.scrollWidth - cell.clientWidth;
+            if (ov > horizOverflow) horizOverflow = ov;
+          }
+        }
+      }
+
+      const availH = bodyEl.clientHeight - 8;
+      let naturalH = 0;
+      const children = Array.from(contentEl.children) as HTMLElement[];
+      for (const ch of children) {
+        const rect = ch.getBoundingClientRect();
+        const cs = window.getComputedStyle(ch);
+        const mt = parseFloat(cs.marginTop || '0') || 0;
+        const mb = parseFloat(cs.marginBottom || '0') || 0;
+        naturalH += rect.height + mt + mb;
+      }
+      const vertOverflow = Math.ceil(naturalH - availH);
+
+      const minPadX = isLandscape ? 1.5 : 0.4;
+      if (horizOverflow > 1) {
+        if (compactPadX > minPadX) {
+          fitAttemptRef.current += 1;
+          setCompactPadX(Math.max(minPadX, Math.round((compactPadX - 0.4) * 100) / 100));
+          return;
+        }
+        if (tableFitScale > 0.55) {
+          fitAttemptRef.current += 1;
+          const step = horizOverflow > 24 ? 0.05 : 0.025;
+          setTableFitScale(Math.max(0.55, Math.floor((tableFitScale - step) * 1000) / 1000));
+          return;
+        }
+      }
+
+      if (vertOverflow > 1) {
+        if (compactPadY > 1) {
+          fitAttemptRef.current += 1;
+          setCompactPadY(Math.max(1, Math.round((compactPadY - 0.5) * 10) / 10));
+          return;
+        }
+        if (pageFitScale > 0.55) {
+          fitAttemptRef.current += 1;
+          const step = vertOverflow > 60 ? 0.05 : 0.025;
+          setPageFitScale(Math.max(0.55, Math.floor((pageFitScale - step) * 1000) / 1000));
+          return;
+        }
+      }
+    }, [
+      compactSinglePage,
+      isLandscape,
+      fitResetKey,
+      pageFitScale,
+      tableFitScale,
+      compactPadY,
+      compactPadX,
+      pages,
+      rows.length,
     ]);
 
     const handlePrint = () => {
@@ -800,10 +1280,16 @@ export const OfficialA4Document = React.forwardRef<OfficialA4DocumentHandle, Off
                   letter-spacing: 0 !important;
                   line-height: 1.38 !important;
                 }
+                .official-table--compact {
+                  width: 100% !important;
+                  max-width: 100% !important;
+                  box-sizing: border-box !important;
+                }
                 .official-table--compact th,
                 .official-table--compact td {
-                  padding: 2.5px 2.5px !important;
-                  line-height: 1.24 !important;
+                  padding: var(--compact-pad-y, 2px) var(--compact-pad-x, 1.5px) !important;
+                  line-height: 1.22 !important;
+                  box-sizing: border-box !important;
                 }
               `;
               clonedDoc.head.appendChild(fixStyle);
@@ -911,6 +1397,15 @@ export const OfficialA4Document = React.forwardRef<OfficialA4DocumentHandle, Off
             {renderBoxedBn(introResolved || template.introText)}
           </div>
         )}
+
+        {tableTopHeading && (
+          <div
+            style={{ fontSize: `${fontPt + 0.5}pt` }}
+            className="text-center font-bold whitespace-nowrap mb-1.5 text-slate-950 font-nikosh"
+          >
+            {toBnDigits(tableTopHeading)}
+          </div>
+        )}
       </div>
     );
 
@@ -921,9 +1416,9 @@ export const OfficialA4Document = React.forwardRef<OfficialA4DocumentHandle, Off
             <th
               rowSpan={headerStruct.hasTwoHeaderRows ? 2 : 1}
               style={{
-                fontSize: `${Math.max(6.5, fontPt - 0.5)}pt`,
-                whiteSpace: 'pre-line',
-                ...(resolvedColWidths ? {} : { width: '36px' }),
+                fontSize: `${effectiveTheadTopFontPt}pt`,
+                whiteSpace: compactSinglePage ? 'nowrap' : 'pre-line',
+                ...(effectiveColWidths ? {} : { width: '36px' }),
               }}
             >
               {serialColLabel}
@@ -935,11 +1430,11 @@ export const OfficialA4Document = React.forwardRef<OfficialA4DocumentHandle, Off
               colSpan={tc.colSpan}
               rowSpan={tc.rowSpan}
               style={{
-                fontSize: `${Math.max(6.5, fontPt - 0.5)}pt`,
+                fontSize: `${effectiveTheadTopFontPt}pt`,
                 whiteSpace: 'pre-line',
               }}
             >
-              {toBnDigits(tc.label)}
+              {renderDocCellText(tc.label)}
             </th>
           ))}
         </tr>
@@ -949,11 +1444,11 @@ export const OfficialA4Document = React.forwardRef<OfficialA4DocumentHandle, Off
               <th
                 key={`sub-${sc.key}-${i}`}
                 style={{
-                  fontSize: `${Math.max(6, fontPt - 1)}pt`,
-                  whiteSpace: 'pre-line',
+                  fontSize: `${effectiveTheadSubFontPt}pt`,
+                  whiteSpace: compactSinglePage ? 'nowrap' : 'pre-line',
                 }}
               >
-                {toBnDigits(sc.label)}
+                {renderDocCellText(sc.label)}
               </th>
             ))}
           </tr>
@@ -961,18 +1456,7 @@ export const OfficialA4Document = React.forwardRef<OfficialA4DocumentHandle, Off
       </thead>
     );
 
-    const renderFooterBlock = (isMeasure = false) => {
-      const showSigArea = showOfficerSignatureBlock;
-      const isCopyEnabled = showCopyBlock ?? template.showCopyBlock;
-      const effectiveCopyList = (copyListResolved ?? template.copyList ?? '').trim();
-      const showCopyArea = Boolean(isCopyEnabled && effectiveCopyList.length > 0);
-      const showRecipientArea = Boolean(showRecipientBlock && template.recipientLines.trim());
-      const resolvedConditions = (conditionsResolved ?? template.conditionsText ?? '').trim();
-      const hasFooterNote = Boolean(template.footerNote?.trim());
-      if (!showSigArea && !showCopyArea && !showRecipientArea && !resolvedConditions && !hasFooterNote) {
-        return <div {...(isMeasure ? { 'data-measure': 'footer' } : {})} />;
-      }
-
+    const renderSigBoxElement = (linesText: string) => {
       const defaultOfficerSignText = [
         officer.officerName,
         officer.officerDesignation,
@@ -981,7 +1465,7 @@ export const OfficialA4Document = React.forwardRef<OfficialA4DocumentHandle, Off
         .filter(Boolean)
         .join('\n');
 
-      const renderSigBox = (linesText: string) => (
+      return (
         <div className="w-64 text-center shrink-0">
           {template.showSignature && sigSrc && (
             <div className="flex justify-center items-end mb-0.5" style={{ minHeight: `${sigHeight}px` }}>
@@ -1002,8 +1486,23 @@ export const OfficialA4Document = React.forwardRef<OfficialA4DocumentHandle, Off
           </div>
         </div>
       );
+    };
 
-      const sigBox = showSigArea ? renderSigBox(template.signLines) : null;
+    const renderFooterMainBlock = (isMeasure = false) => {
+      const showSigArea = showOfficerSignatureBlock;
+      const isCopyEnabled = showCopyBlock ?? template.showCopyBlock;
+      const effectiveCopyList = (copyListResolved ?? template.copyList ?? '').trim();
+      const showCopyArea = Boolean(isCopyEnabled && effectiveCopyList.length > 0);
+      const showRecipientArea = Boolean(showRecipientBlock && template.recipientLines.trim());
+      const resolvedConditions = (conditionsResolved ?? template.conditionsText ?? '').trim();
+      const hasFooterNote = Boolean(template.footerNote?.trim());
+      const includeNoteHere = !showCopyArea && hasFooterNote;
+
+      if (!showSigArea && !showRecipientArea && !resolvedConditions && !includeNoteHere) {
+        return isMeasure ? <div data-measure="footer-main" /> : null;
+      }
+
+      const sigBox = showSigArea ? renderSigBoxElement(template.signLines) : null;
       const recipientBox = showRecipientArea ? (
         <div className="text-left leading-snug whitespace-pre-line max-w-[55%]">
           <div className="font-semibold">প্রাপক,</div>
@@ -1024,9 +1523,46 @@ export const OfficialA4Document = React.forwardRef<OfficialA4DocumentHandle, Off
           {sigBox}
         </div>
       );
+
+      return (
+        <div
+          {...(isMeasure ? { 'data-measure': 'footer-main' } : {})}
+          style={{ fontSize: `${fontPt}pt` }}
+          className={`${compactSinglePage ? 'mt-3 pt-1' : 'mt-3.5 pt-1.5'} font-nikosh text-slate-950`}
+        >
+          {resolvedConditions && (
+            <div className="mb-2.5 leading-snug text-left whitespace-pre-line">
+              {renderBoxedBn(resolvedConditions)}
+            </div>
+          )}
+
+          {sigAndRecipientRow}
+
+          {includeNoteHere && (
+            <div
+              style={{ fontSize: `${Math.max(6, fontPt - 0.5)}pt` }}
+              className="mt-2 pt-1 border-t border-slate-300 text-center text-slate-700"
+            >
+              {toBnDigits(template.footerNote)}
+            </div>
+          )}
+        </div>
+      );
+    };
+
+    const renderFooterCopyBlock = (isMeasure = false) => {
+      const isCopyEnabled = showCopyBlock ?? template.showCopyBlock;
+      const effectiveCopyList = (copyListResolved ?? template.copyList ?? '').trim();
+      const showCopyArea = Boolean(isCopyEnabled && effectiveCopyList.length > 0);
+      const hasFooterNote = Boolean(template.footerNote?.trim());
+
+      if (!showCopyArea) {
+        return isMeasure ? <div data-measure="footer-copy" /> : null;
+      }
+
       const copySigBox =
-        showCopyArea && template.showCopySignature !== false
-          ? renderSigBox(template.copySignLines || template.signLines)
+        template.showCopySignature !== false
+          ? renderSigBoxElement(template.copySignLines || template.signLines)
           : null;
 
       const activeMemoNo = memoNoDraft || template.memoPrefix;
@@ -1038,74 +1574,80 @@ export const OfficialA4Document = React.forwardRef<OfficialA4DocumentHandle, Off
             .replace(/\{তারিখ\}/g, formattedCopyDate)
         : '';
 
-      const copyBox = showCopyArea && (
-        <div className="leading-snug text-left space-y-1.5">
-          {template.showCopyMemo !== false && (
-            <div className="flex justify-between items-baseline border-t border-slate-300 pt-1.5 pb-0.5">
-              <div>
-                {customCopyMemo ? (
-                  <span className="font-semibold">{renderBoxedBn(resolvedCustomCopyMemo)}</span>
-                ) : (
-                  <>
-                    <span className="font-semibold">{template.memoLabel}</span>
-                    <span>{toBnDigits(activeMemoNo)}</span>
-                  </>
-                )}
-              </div>
-              <div>
-                <span className="font-semibold">{template.dateLabel} </span>
-                <span>{copyDateResolved ? renderBoxedBn(copyDateResolved) : formattedCopyDate}</span>
-              </div>
-            </div>
-          )}
-
-          <div>
-            <div className="font-bold underline mb-0.5">
-              {toBnDigits(template.copyTitle)}
-            </div>
-            <ol className="list-none space-y-0.5 pl-1">
-              {effectiveCopyList
-                .split('\n')
-                .map((l) => l.trim())
-                .filter(Boolean)
-                .map((line, i) => (
-                  <li key={i}>
-                    {toBnDigits(i + 1)}। {renderBoxedBn(line)}
-                  </li>
-                ))}
-            </ol>
-          </div>
-
-          {copySigBox && <div className="flex justify-end pt-2">{copySigBox}</div>}
-        </div>
-      );
-
       return (
         <div
-          {...(isMeasure ? { 'data-measure': 'footer' } : {})}
+          {...(isMeasure ? { 'data-measure': 'footer-copy' } : {})}
           style={{ fontSize: `${fontPt}pt` }}
-          className={`${compactSinglePage ? 'mt-2 pt-1' : 'mt-4 pt-2'} font-nikosh text-slate-950`}
+          className={`${compactSinglePage ? 'mt-1.5' : 'mt-3'} font-nikosh text-slate-950`}
         >
-          {resolvedConditions && (
-            <div className="mb-3 leading-snug text-left whitespace-pre-line">
-              {renderBoxedBn(resolvedConditions)}
-            </div>
-          )}
+          <div className="leading-snug text-left space-y-1.5">
+            {template.showCopyMemo !== false && (
+              <div className="flex justify-between items-baseline border-t border-slate-300 pt-1.5 pb-0.5">
+                <div>
+                  {customCopyMemo ? (
+                    <span className="font-semibold">{renderBoxedBn(resolvedCustomCopyMemo)}</span>
+                  ) : (
+                    <>
+                      <span className="font-semibold">{template.memoLabel}</span>
+                      <span>{toBnDigits(activeMemoNo)}</span>
+                    </>
+                  )}
+                </div>
+                <div>
+                  <span className="font-semibold">{template.dateLabel} </span>
+                  <span>{copyDateResolved ? renderBoxedBn(copyDateResolved) : formattedCopyDate}</span>
+                </div>
+              </div>
+            )}
 
-          {showCopyArea ? (
-            <div className={compactSinglePage ? 'space-y-1.5' : 'space-y-3'}>
-              {sigAndRecipientRow}
-              {copyBox}
+            <div>
+              <div className="font-bold underline mb-0.5">
+                {toBnDigits(template.copyTitle)}
+              </div>
+              <ol className="list-none space-y-0.5 pl-1">
+                {effectiveCopyList
+                  .split('\n')
+                  .map((l) => l.trim())
+                  .filter(Boolean)
+                  .map((line, i) => (
+                    <li key={i}>
+                      {toBnDigits(i + 1)}। {renderBoxedBn(line)}
+                    </li>
+                  ))}
+              </ol>
             </div>
-          ) : (
-            sigAndRecipientRow
-          )}
+
+            {copySigBox && <div className="flex justify-end pt-1.5">{copySigBox}</div>}
+          </div>
 
           {hasFooterNote && (
-            <div className="mt-2 pt-1 border-t border-slate-300 text-center text-[9pt] text-slate-700">
+            <div
+              style={{ fontSize: `${Math.max(6, fontPt - 0.5)}pt` }}
+              className="mt-2 pt-1 border-t border-slate-300 text-center text-slate-700"
+            >
               {toBnDigits(template.footerNote)}
             </div>
           )}
+        </div>
+      );
+    };
+
+    const renderZeroAllocationBlock = (isMeasure = false) => {
+      if (!zeroAllocationCategories || zeroAllocationCategories.length === 0) return null;
+      return (
+        <div
+          {...(isMeasure ? { 'data-measure': 'zero-alloc' } : {})}
+          style={{ fontSize: `${fontPt}pt` }}
+          className="mt-2.5 text-left leading-snug text-slate-950 font-nikosh"
+        >
+          <div className="font-bold underline mb-0.5">
+            {toBnDigits(zeroAllocationTitle || 'বরাদ্দ শূন্য')}
+          </div>
+          <div>
+            {zeroAllocationCategories
+              .map((name, idx) => `${toBnDigits(idx + 1)}। ${toBnDigits(name)}`)
+              .join(',  ')}
+          </div>
         </div>
       );
     };
@@ -1132,7 +1674,7 @@ export const OfficialA4Document = React.forwardRef<OfficialA4DocumentHandle, Off
               <div style={{ fontSize: `${fontPt}pt` }} className="font-bold mb-1 text-slate-900">
                 {toBnDigits(secondarySection.title)}
               </div>
-              <table className="official-table" style={{ fontSize: `${Math.max(8, fontPt - 0.5)}pt` }}>
+              <table className="official-table" style={{ fontSize: `${Math.max(6.5, tableFontPt)}pt` }}>
                 <thead>
                   <tr>
                     <th style={{ width: '36px' }}>ক্রমিক</th>
@@ -1187,7 +1729,7 @@ export const OfficialA4Document = React.forwardRef<OfficialA4DocumentHandle, Off
                           : 'border-slate-800 bg-slate-50 text-slate-900'
                     }`}
                   >
-                    <div style={{ fontSize: `${Math.max(8, fontPt - 1)}pt` }} className="font-bold">
+                    <div style={{ fontSize: `${Math.max(6, fontPt - 1)}pt` }} className="font-bold">
                       {toBnDigits(b.label)}
                     </div>
                     <div style={{ fontSize: `${fontPt + 2}pt` }} className="font-bold tabular-nums mt-0.5">
@@ -1203,10 +1745,10 @@ export const OfficialA4Document = React.forwardRef<OfficialA4DocumentHandle, Off
     };
 
     const renderColgroup = () => {
-      if (!resolvedColWidths) return null;
+      if (!effectiveColWidths) return null;
       return (
         <colgroup>
-          {resolvedColWidths.map((w, idx) => (
+          {effectiveColWidths.map((w, idx) => (
             <col key={idx} style={{ width: w }} />
           ))}
         </colgroup>
@@ -1224,8 +1766,15 @@ export const OfficialA4Document = React.forwardRef<OfficialA4DocumentHandle, Off
         <table
           className={`official-table${compactSinglePage ? ' official-table--compact' : ''}`}
           style={{
-            fontSize: `${Math.max(6.5, fontPt - 0.5)}pt`,
-            ...(tableLayoutFixed && resolvedColWidths ? { tableLayout: 'fixed' } : {}),
+            width: '100%',
+            fontSize: `${effectiveTableFontPt}pt`,
+            ...(effectiveTableLayoutFixed ? { tableLayout: 'fixed' } : {}),
+            ...(compactSinglePage
+              ? ({
+                  '--compact-pad-y': `${compactPadY}px`,
+                  '--compact-pad-x': `${compactPadX}px`,
+                } as React.CSSProperties)
+              : {}),
           }}
         >
           {renderColgroup()}
@@ -1234,9 +1783,9 @@ export const OfficialA4Document = React.forwardRef<OfficialA4DocumentHandle, Off
             {sliceRows.map((row, localIdx) => {
               const globalIdx = slice.rowStart + localIdx;
               const isSub = Boolean(row.isSubtotalRow);
-              const serialNum = isSub
-                ? 0
-                : (globalSerials[globalIdx] ?? globalIdx + 1);
+              const isBlank = Boolean(row.isBlankInstallmentRow);
+              const serialNum =
+                isSub || isBlank ? 0 : (globalSerials[globalIdx] ?? globalIdx + 1);
               const serialSpan = isSub
                 ? 1
                 : serialPerRow
@@ -1253,13 +1802,17 @@ export const OfficialA4Document = React.forwardRef<OfficialA4DocumentHandle, Off
                     : '';
 
               return (
-                <tr key={row.id} className={bgClass}>
+                <tr
+                  key={row.id}
+                  className={bgClass}
+                  style={isBlank ? { height: '54px' } : undefined}
+                >
                   {showSerialCol && serialSpan > 0 && (
                     <td
                       rowSpan={serialSpan > 1 ? serialSpan : undefined}
                       className="text-center font-semibold"
                     >
-                      {isSub ? '—' : toBnDigits(serialNum)}
+                      {isSub ? '—' : isBlank || serialNum <= 0 ? '' : toBnDigits(serialNum)}
                     </td>
                   )}
                   {visibleLeaves.map((leaf, leafIdx) => {
@@ -1277,9 +1830,12 @@ export const OfficialA4Document = React.forwardRef<OfficialA4DocumentHandle, Off
                                 ? 'text-center'
                                 : 'text-left'
                           }
-                          style={{ whiteSpace: 'pre-line' }}
+                          style={{
+                            whiteSpace: 'pre-line',
+                            ...(isBlank ? { verticalAlign: 'top' } : {}),
+                          }}
                         >
-                          {toBnDigits(row.cells[leaf.key] ?? (isSub ? '' : '—'))}
+                          {renderDocCellText(row.cells[leaf.key] ?? (isSub || isBlank ? '' : '—'))}
                         </td>
                       );
                     }
@@ -1291,9 +1847,10 @@ export const OfficialA4Document = React.forwardRef<OfficialA4DocumentHandle, Off
                           className="text-center align-middle"
                           style={{
                             minWidth: `${Math.max(isLandscape ? 76 : 56, Math.round(sigHeight * 2.8))}px`,
+                            ...(isBlank ? { height: '54px' } : {}),
                           }}
                         >
-                          {!isSub && row.hasSignature && template.showSignature && sigSrc ? (
+                          {!isSub && !isBlank && row.hasSignature && template.showSignature && sigSrc ? (
                             <div className="flex justify-center items-center py-0.5">
                               <img
                                 src={sigSrc}
@@ -1313,6 +1870,7 @@ export const OfficialA4Document = React.forwardRef<OfficialA4DocumentHandle, Off
                       );
                     }
 
+                    const wrapCell = shouldWrapLeaf(leaf, leafIdx);
                     return (
                       <td
                         key={leaf.key}
@@ -1324,10 +1882,13 @@ export const OfficialA4Document = React.forwardRef<OfficialA4DocumentHandle, Off
                               : 'text-left'
                         }
                         style={{
-                          whiteSpace: compactSinglePage ? 'nowrap' : 'pre-line',
+                          whiteSpace: wrapCell ? 'pre-line' : 'nowrap',
+                          overflowWrap: wrapCell ? 'break-word' : 'normal',
+                          wordBreak: 'normal',
+                          ...(isBlank ? { height: '54px', verticalAlign: 'top' } : {}),
                         }}
                       >
-                        {toBnDigits(row.cells[leaf.key] ?? (isSub ? '' : '—'))}
+                        {renderDocCellText(row.cells[leaf.key] ?? (isSub || isBlank ? '' : '—'))}
                       </td>
                     );
                   })}
@@ -1357,9 +1918,17 @@ export const OfficialA4Document = React.forwardRef<OfficialA4DocumentHandle, Off
                             ? 'text-center'
                             : 'text-left'
                       }
-                      style={{ whiteSpace: compactSinglePage ? 'nowrap' : 'pre-line' }}
+                      style={{
+                        whiteSpace:
+                          compactSinglePage ||
+                          (!isLandscape &&
+                            visibleLeaves.length >= 8 &&
+                            (leaf.align === 'right' || leaf.key === 'cards' || leaf.key === 'serial'))
+                            ? 'nowrap'
+                            : 'pre-line',
+                      }}
                     >
-                      {toBnDigits(totalRow.values[leaf.key] ?? '')}
+                      {renderDocCellText(totalRow.values[leaf.key] ?? '')}
                     </td>
                   ))}
               </tr>
@@ -1370,7 +1939,7 @@ export const OfficialA4Document = React.forwardRef<OfficialA4DocumentHandle, Off
     };
 
     const dataRowCount = useMemo(
-      () => rows.filter((r) => !r.isSubtotalRow).length,
+      () => rows.filter((r) => !r.isSubtotalRow && !r.isBlankInstallmentRow).length,
       [rows]
     );
     const totalVisiblePageCount = pages.length + Math.max(0, leadingPageCount);
@@ -1402,28 +1971,6 @@ export const OfficialA4Document = React.forwardRef<OfficialA4DocumentHandle, Off
               </div>
 
               <div className="flex flex-wrap items-center gap-2">
-                <div className="flex items-center border border-slate-200 rounded-lg bg-slate-50 px-1.5 py-1 gap-1">
-                  <button
-                    type="button"
-                    onClick={() => setZoomPct((z) => Math.max(40, z - 10))}
-                    className="p-1 rounded hover:bg-white text-slate-700 cursor-pointer"
-                    title="ছোট করুন"
-                  >
-                    <ZoomOut className="h-3.5 w-3.5" />
-                  </button>
-                  <span className="text-[11px] font-bold text-slate-700 w-10 text-center tabular-nums">
-                    {toBnDigits(zoomPct)}%
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => setZoomPct((z) => Math.min(115, z + 10))}
-                    className="p-1 rounded hover:bg-white text-slate-700 cursor-pointer"
-                    title="বড় করুন"
-                  >
-                    <ZoomIn className="h-3.5 w-3.5" />
-                  </button>
-                </div>
-
                 {onEditTemplate && (
                   <button
                     type="button"
@@ -1519,7 +2066,7 @@ export const OfficialA4Document = React.forwardRef<OfficialA4DocumentHandle, Off
           {renderHeaderBlock()}
           <div
             data-measure="cont-header"
-            style={{ fontSize: `${Math.max(8, fontPt - 1)}pt` }}
+            style={{ fontSize: `${Math.max(6, fontPt - 1)}pt` }}
             className="flex justify-between items-center border-b border-slate-300 pb-1 mb-2 text-slate-600"
           >
             <span className="font-bold text-slate-900">
@@ -1530,46 +2077,78 @@ export const OfficialA4Document = React.forwardRef<OfficialA4DocumentHandle, Off
           <table
             className={`official-table${compactSinglePage ? ' official-table--compact' : ''}`}
             style={{
-              width: `${contentWidthPx}px`,
-              fontSize: `${Math.max(6.5, fontPt - 0.5)}pt`,
-              ...(tableLayoutFixed && resolvedColWidths ? { tableLayout: 'fixed' } : {}),
+              width: `${compactSinglePage ? Math.max(100, contentWidthPx - 1) : contentWidthPx}px`,
+              fontSize: `${effectiveTableFontPt}pt`,
+              ...(effectiveTableLayoutFixed ? { tableLayout: 'fixed' } : {}),
+              ...(compactSinglePage
+                ? ({
+                    '--compact-pad-y': `${compactPadY}px`,
+                    '--compact-pad-x': `${compactPadX}px`,
+                  } as React.CSSProperties)
+                : {}),
             }}
           >
             {renderColgroup()}
             {renderThead(true)}
             <tbody>
-              {rows.map((row, idx) => (
-                <tr key={`m-${row.id}`} data-measure-row={idx} className={row.isSubtotalRow ? 'font-bold' : ''}>
-                  {showSerialCol && (
-                    <td>{row.isSubtotalRow ? '—' : toBnDigits(globalSerials[idx] ?? idx + 1)}</td>
-                  )}
-                  {visibleLeaves.map((leaf, leafIdx) => (
-                    <td
-                      key={leaf.key}
-                      style={{
-                        whiteSpace: compactSinglePage && leafIdx >= effectiveMergeDepth && !leaf.isSignature ? 'nowrap' : 'pre-line',
-                        ...(leaf.isSignature
-                          ? {
-                              minWidth: `${Math.max(isLandscape ? 76 : 56, Math.round(sigHeight * 2.8))}px`,
-                            }
-                          : {}),
-                      }}
-                    >
-                      {leafIdx < effectiveMergeDepth && !row.isSubtotalRow ? (
-                        ' '
-                      ) : leaf.isSignature ? (
-                        !row.isSubtotalRow && row.hasSignature && template.showSignature && sigSrc ? (
-                          <div style={{ height: `${sigHeight + 4}px` }} />
-                        ) : (
-                          ' '
-                        )
-                      ) : (
-                        toBnDigits(row.cells[leaf.key] ?? (row.isSubtotalRow ? '' : '—'))
-                      )}
-                    </td>
-                  ))}
-                </tr>
-              ))}
+              {rows.map((row, idx) => {
+                const isBlank = Boolean(row.isBlankInstallmentRow);
+                const mSerial = globalSerials[idx] ?? idx + 1;
+                return (
+                  <tr
+                    key={`m-${row.id}`}
+                    data-measure-row={idx}
+                    className={row.isSubtotalRow ? 'font-bold' : ''}
+                    style={isBlank ? { height: '54px' } : undefined}
+                  >
+                    {showSerialCol && (
+                      <td>
+                        {row.isSubtotalRow
+                          ? '—'
+                          : isBlank || mSerial <= 0
+                            ? ''
+                            : toBnDigits(mSerial)}
+                      </td>
+                    )}
+                    {visibleLeaves.map((leaf, leafIdx) => {
+                      const wrapCell = shouldWrapLeaf(leaf, leafIdx);
+                      return (
+                        <td
+                          key={leaf.key}
+                          style={{
+                            whiteSpace:
+                              leafIdx >= effectiveMergeDepth &&
+                              !leaf.isSignature &&
+                              !wrapCell
+                                ? 'nowrap'
+                                : 'pre-line',
+                            overflowWrap: wrapCell ? 'break-word' : 'normal',
+                            wordBreak: 'normal',
+                            ...(isBlank ? { height: '54px', verticalAlign: 'top' } : {}),
+                            ...(leaf.isSignature
+                              ? {
+                                  minWidth: `${Math.max(isLandscape ? 76 : 56, Math.round(sigHeight * 2.8))}px`,
+                                }
+                              : {}),
+                          }}
+                        >
+                          {leafIdx < effectiveMergeDepth && !row.isSubtotalRow ? (
+                            ' '
+                          ) : leaf.isSignature ? (
+                            !row.isSubtotalRow && !isBlank && row.hasSignature && template.showSignature && sigSrc ? (
+                              <div style={{ height: `${sigHeight + 4}px` }} />
+                            ) : (
+                              ' '
+                            )
+                          ) : (
+                            renderDocCellText(row.cells[leaf.key] ?? (row.isSubtotalRow || isBlank ? '' : '—'))
+                          )}
+                        </td>
+                      );
+                    })}
+                  </tr>
+                );
+              })}
               {totalRow && (
                 <tr data-measure="total-row">
                   {((showSerialCol ? 1 : 0) + filteredLabelColSpan) > 0 && (
@@ -1580,9 +2159,17 @@ export const OfficialA4Document = React.forwardRef<OfficialA4DocumentHandle, Off
                   {visibleLeaves.slice(Math.max(0, filteredLabelColSpan)).map((leaf) => (
                     <td
                       key={leaf.key}
-                      style={{ whiteSpace: compactSinglePage ? 'nowrap' : 'pre-line' }}
+                      style={{
+                        whiteSpace:
+                          compactSinglePage ||
+                          (!isLandscape &&
+                            visibleLeaves.length >= 8 &&
+                            (leaf.align === 'right' || leaf.key === 'cards' || leaf.key === 'serial'))
+                            ? 'nowrap'
+                            : 'pre-line',
+                      }}
                     >
-                      {toBnDigits(totalRow.values[leaf.key] ?? '')}
+                      {renderDocCellText(totalRow.values[leaf.key] ?? '')}
                     </td>
                   ))}
                 </tr>
@@ -1594,7 +2181,7 @@ export const OfficialA4Document = React.forwardRef<OfficialA4DocumentHandle, Off
               className={`official-table${compactSinglePage ? ' official-table--compact' : ''}`}
               style={{
                 width: `${contentWidthPx}px`,
-                fontSize: `${Math.max(6.5, fontPt - 0.5)}pt`,
+                fontSize: `${Math.max(6.5, tableFontPt)}pt`,
                 ...(tableLayoutFixed && resolvedColWidths ? { tableLayout: 'fixed' } : {}),
               }}
             >
@@ -1611,7 +2198,7 @@ export const OfficialA4Document = React.forwardRef<OfficialA4DocumentHandle, Off
                           ? { 'data-measure-merged': `${item.colIdx}::${item.text}` }
                           : {})}
                       >
-                        {leafIdx === item.colIdx ? item.text : ' '}
+                        {leafIdx === item.colIdx ? renderDocCellText(item.text) : ' '}
                       </td>
                     ))}
                   </tr>
@@ -1619,11 +2206,22 @@ export const OfficialA4Document = React.forwardRef<OfficialA4DocumentHandle, Off
               </tbody>
             </table>
           )}
+          {tableLegendNote && (
+            <div
+              data-measure="table-legend"
+              style={{ fontSize: `${Math.max(6, effectiveTableFontPt - 0.5)}pt` }}
+              className="mt-1 pt-1 border-t border-slate-300 text-slate-700 leading-tight font-semibold"
+            >
+              {toBnDigits(tableLegendNote)}
+            </div>
+          )}
+          {renderZeroAllocationBlock(true)}
           {renderExtrasSection(true)}
-          {renderFooterBlock(true)}
+          {renderFooterMainBlock(true)}
+          {renderFooterCopyBlock(true)}
           <div
             data-measure="page-footer"
-            style={{ fontSize: `${Math.max(7.5, fontPt - 1.5)}pt` }}
+            style={{ fontSize: `${Math.max(6, fontPt - 1.5)}pt` }}
             className="pt-1.5 border-t border-slate-200 flex justify-between items-center text-slate-500 shrink-0"
           >
             <span>{toBnDigits(template.office1)}, {toBnDigits(template.office2)}</span>
@@ -1632,19 +2230,11 @@ export const OfficialA4Document = React.forwardRef<OfficialA4DocumentHandle, Off
         </div>
 
         {/* Rendered Visible Paginated A4 Sheets */}
-        <div className="official-print-scroll-wrap overflow-x-auto pb-2">
+        <ReportZoomFrame naturalWidthPx={pageWidthPx} zoomPct={FIXED_REPORT_ZOOM_PCT}>
           <div
             ref={pagesContainerRef}
-            className="official-print-pages-host flex flex-col items-center gap-6 mx-auto"
-            style={{
-              transform: `scale(${zoomPct / 100})`,
-              transformOrigin: 'top center',
-              minWidth: `${Math.round(pageWidthPx * (zoomPct / 100))}px`,
-              marginBottom: `${Math.round(
-                (totalVisiblePageCount * pageHeightPx + Math.max(0, totalVisiblePageCount - 1) * 24) *
-                  (zoomPct / 100 - 1)
-              )}px`,
-            }}
+            className="official-print-pages-host flex flex-col items-center gap-6"
+            style={{ width: `${pageWidthPx}px` }}
           >
             {leadingPages}
             {pages.map((slice) => (
@@ -1663,35 +2253,56 @@ export const OfficialA4Document = React.forwardRef<OfficialA4DocumentHandle, Off
                   boxSizing: 'border-box',
                 }}
               >
-                <div className="min-h-0 flex-1 overflow-hidden pb-2">
-                  {slice.hasDocHeader ? (
-                    renderHeaderBlock()
-                  ) : (
-                    <div
-                      style={{ fontSize: `${Math.max(8, fontPt - 1)}pt` }}
-                      className="flex justify-between items-center border-b border-slate-300 pb-1 mb-2 text-slate-600"
-                    >
-                      <span className="font-bold text-slate-900">
-                        {toBnDigits(template.reportTitle)} (চলমান পাতা)
-                      </span>
-                      <span>{toBnDigits(template.office1)}</span>
-                    </div>
-                  )}
+                <div
+                  data-page-body={slice.pageNumber}
+                  className={`min-h-0 flex-1 overflow-hidden ${compactSinglePage ? 'pb-2' : 'pb-3'}`}
+                >
+                  <div
+                    data-page-content={slice.pageNumber}
+                    style={compactSinglePage ? { paddingRight: '1px', boxSizing: 'border-box' } : undefined}
+                  >
+                    {slice.hasDocHeader ? (
+                      renderHeaderBlock()
+                    ) : (
+                      <div
+                        style={{ fontSize: `${Math.max(6, fontPt - 1)}pt` }}
+                        className="flex justify-between items-center border-b border-slate-300 pb-1 mb-2 text-slate-600"
+                      >
+                        <span className="font-bold text-slate-900">
+                          {toBnDigits(template.reportTitle)} (চলমান পাতা)
+                        </span>
+                        <span>{toBnDigits(template.office1)}</span>
+                      </div>
+                    )}
 
-                  {rows.length === 0 && !totalRow ? (
-                    <div className="border border-dashed border-slate-300 rounded-lg py-10 text-center text-xs text-slate-500">
-                      নির্বাচিত শর্ত অনুযায়ী এই রেজিস্টার/রিপোর্টে কোনো তথ্য পাওয়া যায়নি।
-                    </div>
-                  ) : (
-                    renderTableSlice(slice)
-                  )}
+                    {rows.length === 0 && !totalRow && (!zeroAllocationCategories || zeroAllocationCategories.length === 0) ? (
+                      <div className="border border-dashed border-slate-300 rounded-lg py-10 text-center text-xs text-slate-500">
+                        নির্বাচিত শর্ত অনুযায়ী এই রেজিস্টার/রিপোর্টে কোনো তথ্য পাওয়া যায়নি।
+                      </div>
+                    ) : (
+                      <>
+                        {renderTableSlice(slice)}
+                        {tableLegendNote && (slice.rowEnd > slice.rowStart || slice.showTotalRow) && (
+                          <div
+                            style={{ fontSize: `${Math.max(6, effectiveTableFontPt - 0.5)}pt` }}
+                            className="mt-1 pt-1 border-t border-slate-300 text-slate-700 leading-tight font-semibold"
+                          >
+                            {toBnDigits(tableLegendNote)}
+                          </div>
+                        )}
+                      </>
+                    )}
 
-                  {slice.showSecondaryOnPage && renderExtrasSection(false)}
-                  {slice.showFooterBlock && renderFooterBlock(false)}
+                    {(slice.showTotalRow || slice.showFooterMain || (rows.length === 0 && slice.hasDocHeader)) &&
+                      renderZeroAllocationBlock(false)}
+                    {slice.showSecondaryOnPage && renderExtrasSection(false)}
+                    {slice.showFooterMain && renderFooterMainBlock(false)}
+                    {slice.showFooterCopy && renderFooterCopyBlock(false)}
+                  </div>
                 </div>
 
                 <div
-                  style={{ fontSize: `${Math.max(7.5, fontPt - 1.5)}pt` }}
+                  style={{ fontSize: `${Math.max(6, fontPt - 1.5)}pt` }}
                   className="pt-1.5 border-t border-slate-200 flex justify-between items-center text-slate-500 shrink-0 bg-white"
                 >
                   <span>{toBnDigits(template.office1)}, {toBnDigits(template.office2)}</span>
@@ -1702,7 +2313,7 @@ export const OfficialA4Document = React.forwardRef<OfficialA4DocumentHandle, Off
               </div>
             ))}
           </div>
-        </div>
+        </ReportZoomFrame>
       </div>
     );
   }

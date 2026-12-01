@@ -100,11 +100,31 @@ export async function exportPdfFromElementList(
   });
 
   if (opts.multiSliceSingleNode && pageNodes.length === 1) {
-    const cv = await html2canvas(pageNodes[0], {
+    const targetNode = pageNodes[0];
+    const natW = Math.max(targetNode.offsetWidth, targetNode.scrollWidth, isLandscape ? 1123 : 794);
+    const cv = await html2canvas(targetNode, {
       scale: opts.scale ?? 2,
       useCORS: true,
       backgroundColor: '#ffffff',
       logging: false,
+      width: natW,
+      windowWidth: natW,
+      scrollX: 0,
+      scrollY: 0,
+      onclone: (clonedDoc, clonedNode) => {
+        clonedDoc.documentElement.style.margin = '0';
+        clonedDoc.documentElement.style.padding = '0';
+        clonedDoc.documentElement.style.width = `${natW}px`;
+        clonedDoc.body.style.margin = '0';
+        clonedDoc.body.style.padding = '0';
+        clonedDoc.body.style.width = `${natW}px`;
+        clonedDoc.body.style.background = '#ffffff';
+        clonedNode.style.margin = '0';
+        clonedNode.style.transform = 'none';
+        clonedNode.style.border = 'none';
+        clonedNode.style.boxShadow = 'none';
+        clonedDoc.body.replaceChildren(clonedNode);
+      },
     });
     const margin = 8;
     const usableW = pageW - margin * 2;
@@ -128,11 +148,30 @@ export async function exportPdfFromElementList(
   } else {
     for (let i = 0; i < pageNodes.length; i++) {
       const node = pageNodes[i];
+      const natW = Math.max(node.offsetWidth, isLandscape ? 1123 : 794);
       const canvas = await html2canvas(node, {
         scale: opts.scale ?? 2,
         useCORS: true,
         backgroundColor: '#ffffff',
         logging: false,
+        width: natW,
+        windowWidth: natW,
+        scrollX: 0,
+        scrollY: 0,
+        onclone: (clonedDoc, clonedNode) => {
+          clonedDoc.documentElement.style.margin = '0';
+          clonedDoc.documentElement.style.padding = '0';
+          clonedDoc.documentElement.style.width = `${natW}px`;
+          clonedDoc.body.style.margin = '0';
+          clonedDoc.body.style.padding = '0';
+          clonedDoc.body.style.width = `${natW}px`;
+          clonedDoc.body.style.background = '#ffffff';
+          clonedNode.style.margin = '0';
+          clonedNode.style.transform = 'none';
+          clonedNode.style.border = 'none';
+          clonedNode.style.boxShadow = 'none';
+          clonedDoc.body.replaceChildren(clonedNode);
+        },
       });
       const imgData = canvas.toDataURL('image/jpeg', 0.95);
       if (i > 0) pdf.addPage('a4', opts.orientation);
@@ -204,6 +243,9 @@ export interface FrozenOfficialA4Payload {
   showCopyBlock?: boolean;
   showOfficerSignatureBlock?: boolean;
   compactSinglePage?: boolean;
+  tableTopHeading?: string;
+  zeroAllocationTitle?: string;
+  zeroAllocationCategories?: string[];
   summaryText?: string;
 }
 

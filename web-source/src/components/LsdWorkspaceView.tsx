@@ -17,6 +17,7 @@ import {
   Package,
   Plus,
   RefreshCw,
+  RotateCcw,
   Scale,
   Settings,
   ShoppingBag,
@@ -37,6 +38,7 @@ import {
   type AllocationDatabase,
   type LsdBagType,
   type LsdCommodity,
+  type LsdDeliveryItem,
   type LsdEmptyBagDirection,
   type LsdEmptyBagEntry,
   type LsdKhamar,
@@ -129,6 +131,18 @@ interface LsdWorkspaceViewProps {
     allocations: Array<{ khamarId: string; bags: number; qty: number }>;
     note?: string;
   }) => ActionResult;
+  onUpdateDelivery?: (
+    id: string,
+    params: {
+      deliveryDate: string;
+      allocations: Array<{ khamarId: string; bags: number; qty: number }>;
+      note?: string;
+      vInvoiceNo?: string;
+      destinationCenter?: string;
+      millName?: string;
+    }
+  ) => ActionResult;
+  onRevertDeliveryToPending?: (id: string) => ActionResult;
   onDeleteDelivery: (id: string) => void;
   onSaveEmptyBagsBatch: (
     rows: Array<Omit<LsdEmptyBagEntry, 'id' | 'createdAt'>>
@@ -252,6 +266,8 @@ export const LsdWorkspaceView: React.FC<LsdWorkspaceViewProps> = ({
   onRecordDelivery,
   onRecordVInvoiceTransfer,
   onRecordPaddyCrushing,
+  onUpdateDelivery,
+  onRevertDeliveryToPending,
   onDeleteDelivery,
   onSaveEmptyBagsBatch,
   onUpdateEmptyBag,
@@ -745,10 +761,82 @@ export const LsdWorkspaceView: React.FC<LsdWorkspaceViewProps> = ({
     Record<string, { bags: string; qty: string }>
   >({});
 
-  // Delivery history filter
+  // Delivery history filter & edit/revert state
   const [deliveryHistoryFilter, setDeliveryHistoryFilter] = useState<
     'ALL' | 'do' | 'v-invoice' | 'crushing'
   >('ALL');
+  const [confirmRevertDeliveryId, setConfirmRevertDeliveryId] = useState<string | null>(null);
+  const [editingDelivery, setEditingDelivery] = useState<LsdDeliveryItem | null>(null);
+  const [editDeliveryDate, setEditDeliveryDate] = useState('');
+  const [editDeliveryNote, setEditDeliveryNote] = useState('');
+  const [editDeliveryVInv, setEditDeliveryVInv] = useState('');
+  const [editDeliveryCenter, setEditDeliveryCenter] = useState('');
+  const [editDeliveryMill, setEditDeliveryMill] = useState('');
+  const [editDeliveryAllocMap, setEditDeliveryAllocMap] = useState<
+    Record<string, { bags: string; qty: string }>
+  >({});
+
+  const openEditDeliveryModal = (del: LsdDeliveryItem) => {
+    setEditingDelivery(del);
+    setEditDeliveryDate(del.deliveryDate || todayIsoDate());
+    setEditDeliveryNote(del.note || '');
+    setEditDeliveryVInv(del.vInvoiceNo || del.doNo || '');
+    setEditDeliveryCenter(del.destinationCenter || del.recipientName || '');
+    setEditDeliveryMill(del.millName || del.recipientName || '');
+    const map: Record<string, { bags: string; qty: string }> = {};
+    for (const a of del.khamarAllocations || []) {
+      map[a.khamarId] = { bags: String(a.bags), qty: String(a.qty) };
+    }
+    setEditDeliveryAllocMap(map);
+    setConfirmRevertDeliveryId(null);
+  };
+
+  const handleRevertDeliveryItem = (del: LsdDeliveryItem) => {
+    if (onRevertDeliveryToPending) {
+      const res = onRevertDeliveryToPending(del.id);
+      showFeedback(res);
+      if (res.ok && (del.deliveryType || 'do') === 'do') {
+        setDeliveryCommodity(del.commodity);
+        setDeliveryMode('do');
+        setDeliveryStep('select-do');
+        setExpandedCategory(del.category as AllocationCategory);
+      }
+    } else {
+      onDeleteDelivery(del.id);
+    }
+    setConfirmRevertDeliveryId(null);
+  };
+
+  const editDeliveryBalances = useMemo(() => {
+    if (!editingDelivery) return [];
+    const otherDeliveries = deliveries.filter((d) => d.id !== editingDelivery.id);
+    return computeKhamarBalances(khamars, otherDeliveries);
+  }, [editingDelivery, khamars, deliveries]);
+
+  const editDeliveryAvailableKhamars = useMemo(() => {
+    if (!editingDelivery) return [];
+    return editDeliveryBalances.filter(
+      (b) =>
+        b.khamar.commodity === editingDelivery.commodity &&
+        (b.verifiedQty > 0.0005 ||
+          b.verifiedBags > 0 ||
+          Boolean(editDeliveryAllocMap[b.khamar.id]))
+    );
+  }, [editingDelivery, editDeliveryBalances, editDeliveryAllocMap]);
+
+  const editDeliveryMaxForDo = useMemo(() => {
+    if (!editingDelivery || (editingDelivery.deliveryType || 'do') !== 'do' || !editingDelivery.doId) {
+      return undefined;
+    }
+    const doIssue = db.doIssues.find((d) => d.id === editingDelivery.doId);
+    if (!doIssue) return undefined;
+    const otherDoQty = round3(
+      deliveries
+        .filter((d) => d.id !== editingDelivery.id && d.doId === editingDelivery.doId)
+        .reduce((s, d) => s + d.khamarAllocations.reduce((x, a) => x + a.qty, 0), 0)
+    );
+    return round3(Math.max(0, doIssue.allocationQty - otherDoQty));
+  }, [editingDelivery, db.doIssues, deliveries]);
 
   const switchDeliveryCommodity = (nextComm: LsdCommodity) => {
     setDeliveryCommodity(nextComm);
@@ -3051,6 +3139,75 @@ export const LsdWorkspaceView: React.FC<LsdWorkspaceViewProps> = ({
                             );
                           })}
                       </div>
+                      {(() => {
+                        const catDeliveredList = [...deliveries]
+                          .filter(
+                            (del) =>
+                              (del.deliveryType || 'do') === 'do' &&
+                              del.commodity === deliveryCommodity &&
+                              del.category === expandedCategory &&
+                              (selectedFy === 'ALL' ||
+                                isDateInFiscalYear(del.deliveryDate, selectedFy, db.officer))
+                          )
+                          .reverse();
+                        if (catDeliveredList.length === 0) return null;
+                        return (
+                          <div className="pt-2 border-t border-slate-200 space-y-1.5">
+                            <div className="text-[11px] font-bold text-slate-600 flex items-center justify-between">
+                              <span>
+                                {expandedCategory} — ইতিমধ্যে বিতরণকৃত ডিও ({toBnDigits(catDeliveredList.length)}টি · এডিট বা পেন্ডিংয়ে নিতে পারবেন)
+                              </span>
+                            </div>
+                            <div className="space-y-1.5 max-h-44 overflow-y-auto">
+                              {catDeliveredList.map((del) => {
+                                const tot = del.khamarAllocations.reduce((s, a) => s + a.qty, 0);
+                                return (
+                                  <div
+                                    key={del.id}
+                                    className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200 bg-white px-2.5 py-1.5 text-[11px]"
+                                  >
+                                    <div className="min-w-0">
+                                      <div className="font-bold text-slate-800">
+                                        ডিও নং {toBnDigits(del.doNo)} · {del.recipientName}
+                                      </div>
+                                      <div className="text-[10.5px] text-slate-500 tabular-nums">
+                                        {formatBnDate(del.deliveryDate)} ·{' '}
+                                        {del.khamarAllocations
+                                          .map(
+                                            (a) =>
+                                              `খামাল ${toBnDigits(a.khamarNo)} (${toBnDigits(a.bags)} বস্তা / ${formatBnQty(a.qty)} মে.টন)`
+                                          )
+                                          .join(' + ')}
+                                      </div>
+                                    </div>
+                                    <div className="flex items-center gap-1.5 shrink-0">
+                                      <span className="font-bold text-emerald-700 tabular-nums">
+                                        {formatBnQty(tot)} মে.টন
+                                      </span>
+                                      <button
+                                        type="button"
+                                        onClick={() => openEditDeliveryModal(del)}
+                                        className="rounded-lg border border-indigo-200 bg-indigo-50 hover:bg-indigo-100 px-2 py-1 text-[10.5px] font-bold text-indigo-800 cursor-pointer inline-flex items-center gap-1"
+                                      >
+                                        <Edit3 className="h-3 w-3" />
+                                        <span>এডিট</span>
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() => handleRevertDeliveryItem(del)}
+                                        className="rounded-lg border border-amber-300 bg-amber-50 hover:bg-amber-100 px-2 py-1 text-[10.5px] font-bold text-amber-900 cursor-pointer inline-flex items-center gap-1"
+                                      >
+                                        <RotateCcw className="h-3 w-3" />
+                                        <span>পেন্ডিংয়ে নিন</span>
+                                      </button>
+                                    </div>
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          </div>
+                        );
+                      })()}
                     </div>
                   )}
 
@@ -3275,7 +3432,7 @@ export const LsdWorkspaceView: React.FC<LsdWorkspaceViewProps> = ({
                     );
                   }
                   return (
-                    <div className="space-y-2 max-h-80 overflow-y-auto">
+                    <div className="space-y-2 max-h-96 overflow-y-auto">
                       {filteredDeliveries.map((del) => {
                         const tot = del.khamarAllocations.reduce((s, a) => s + a.qty, 0);
                         const dType = del.deliveryType || 'do';
@@ -3285,12 +3442,13 @@ export const LsdWorkspaceView: React.FC<LsdWorkspaceViewProps> = ({
                             : dType === 'crushing'
                               ? `ধান ক্রাশিং · ${del.millName || del.recipientName}`
                               : `ডিও ${toBnDigits(del.doNo)} · ${del.category} · ${del.recipientName}`;
+                        const isConfirmingRevert = confirmRevertDeliveryId === del.id;
                         return (
                           <div
                             key={del.id}
-                            className="rounded-xl border border-slate-200 bg-slate-50/50 px-3 py-2 flex items-center justify-between gap-2 text-xs"
+                            className="rounded-xl border border-slate-200 bg-slate-50/50 px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-xs"
                           >
-                            <div className="min-w-0">
+                            <div className="min-w-0 flex-1">
                               <div className="font-bold text-slate-900">{headline}</div>
                               <div className="text-[11px] text-slate-600 mt-0.5 tabular-nums">
                                 {formatBnDate(del.deliveryDate)} ·{' '}
@@ -3303,18 +3461,56 @@ export const LsdWorkspaceView: React.FC<LsdWorkspaceViewProps> = ({
                                 {del.note ? ` · ${del.note}` : ''}
                               </div>
                             </div>
-                            <div className="flex items-center gap-2 shrink-0">
-                              <span className="font-bold text-[#E2136E] tabular-nums">
+                            <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                              <span className="font-bold text-[#E2136E] tabular-nums mr-1">
                                 {formatBnQty(tot)} মে.টন
                               </span>
                               <button
                                 type="button"
-                                onClick={() => onDeleteDelivery(del.id)}
-                                title="মুছুন"
-                                className="p-1.5 rounded-lg text-rose-600 hover:bg-rose-50 cursor-pointer"
+                                onClick={() => openEditDeliveryModal(del)}
+                                title="খামাল, বস্তা ও পরিমাণ এডিট করুন"
+                                className="min-h-[30px] inline-flex items-center gap-1 rounded-lg border border-indigo-200 bg-indigo-50 hover:bg-indigo-100 px-2 py-1 text-[11px] font-bold text-indigo-800 cursor-pointer"
                               >
-                                <Trash2 className="h-3.5 w-3.5" />
+                                <Edit3 className="h-3 w-3" />
+                                <span>এডিট</span>
                               </button>
+                              {isConfirmingRevert ? (
+                                <div className="inline-flex items-center gap-1 rounded-lg border border-amber-300 bg-amber-50 px-1.5 py-0.5">
+                                  <button
+                                    type="button"
+                                    onClick={() => handleRevertDeliveryItem(del)}
+                                    className="rounded bg-amber-600 hover:bg-amber-700 px-2 py-0.5 text-[10.5px] font-bold text-white cursor-pointer"
+                                  >
+                                    {dType === 'do' ? 'পেন্ডিংয়ে ফেরত নিশ্চিত' : 'বাতিল নিশ্চিত'}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => setConfirmRevertDeliveryId(null)}
+                                    className="rounded border border-slate-300 bg-white px-1.5 py-0.5 text-[10.5px] font-bold text-slate-700 cursor-pointer"
+                                  >
+                                    না
+                                  </button>
+                                </div>
+                              ) : dType === 'do' ? (
+                                <button
+                                  type="button"
+                                  onClick={() => setConfirmRevertDeliveryId(del.id)}
+                                  title="বিতরণ বাতিল করে সংশ্লিষ্ট খাতের পেন্ডিংয়ে ফেরত পাঠান"
+                                  className="min-h-[30px] inline-flex items-center gap-1 rounded-lg border border-amber-300 bg-amber-50 hover:bg-amber-100 px-2 py-1 text-[11px] font-bold text-amber-900 cursor-pointer"
+                                >
+                                  <RotateCcw className="h-3 w-3" />
+                                  <span>পেন্ডিংয়ে ফেরত</span>
+                                </button>
+                              ) : (
+                                <button
+                                  type="button"
+                                  onClick={() => setConfirmRevertDeliveryId(del.id)}
+                                  title="মুছুন"
+                                  className="p-1.5 rounded-lg text-rose-600 hover:bg-rose-50 cursor-pointer"
+                                >
+                                  <Trash2 className="h-3.5 w-3.5" />
+                                </button>
+                              )}
                             </div>
                           </div>
                         );
@@ -3714,6 +3910,7 @@ export const LsdWorkspaceView: React.FC<LsdWorkspaceViewProps> = ({
                                       name: s.name,
                                       reportGroupLabel: s.reportGroupLabel,
                                       khamalCode: e.target.value,
+                                      isProcurement: s.isProcurement,
                                       iconKey: s.iconKey,
                                       order: s.order,
                                     },
@@ -4148,6 +4345,363 @@ export const LsdWorkspaceView: React.FC<LsdWorkspaceViewProps> = ({
                 আপডেট করুন
               </button>
             </div>
+          </div>
+        </div>
+      )}
+      {/* Modal: Edit Delivery (`বিতরণকৃত ডিও / প্রেরণ এডিট — খামাল, পরিমাণ ও বস্তা`) */}
+      {editingDelivery && (
+        <div
+          className="no-print fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-3 sm:p-4"
+          onClick={() => setEditingDelivery(null)}
+        >
+          <div
+            className="w-full max-w-2xl max-h-[92vh] overflow-y-auto rounded-2xl bg-white border border-slate-200 shadow-xl p-4 space-y-3"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between gap-2 pb-2 border-b border-slate-200">
+              <div>
+                <h3 className="text-sm font-bold text-slate-900">
+                  বিতরণ এডিট ({editingDelivery.commodity}) —{' '}
+                  {(editingDelivery.deliveryType || 'do') === 'do'
+                    ? `ডিও নং ${toBnDigits(editingDelivery.doNo)} (${editingDelivery.category})`
+                    : (editingDelivery.deliveryType || 'do') === 'v-invoice'
+                      ? `ভি ইনভয়েস ${toBnDigits(editingDelivery.vInvoiceNo || editingDelivery.doNo)}`
+                      : 'ধান ক্রাশিং'}
+                </h3>
+                <div className="text-[11px] text-slate-600 mt-0.5">
+                  প্রাপক: <span className="font-semibold text-slate-800">{editingDelivery.recipientName}</span>
+                  {editDeliveryMaxForDo !== undefined && (
+                    <>
+                      {' '}
+                      · সর্বোচ্চ অনুমোদিত ডিও পরিমাণ:{' '}
+                      <strong className="text-[#E2136E] tabular-nums">
+                        {formatBnQty(editDeliveryMaxForDo)} মে.টন
+                      </strong>
+                    </>
+                  )}
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setEditingDelivery(null)}
+                className="p-1.5 rounded-lg hover:bg-slate-100 cursor-pointer"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-xs">
+              <div>
+                <label className="block font-bold text-slate-700 mb-1">বিতরণ / প্রেরণের তারিখ</label>
+                <input
+                  type="date"
+                  value={editDeliveryDate}
+                  onChange={(e) => setEditDeliveryDate(e.target.value)}
+                  className="w-full min-h-[38px] rounded-xl border border-slate-300 px-2.5 py-1.5"
+                />
+              </div>
+              <div>
+                <label className="block font-bold text-slate-700 mb-1">মন্তব্য (ঐচ্ছিক)</label>
+                <input
+                  type="text"
+                  value={editDeliveryNote}
+                  onChange={(e) => setEditDeliveryNote(e.target.value)}
+                  placeholder="মন্তব্য লিখুন..."
+                  className="w-full min-h-[38px] rounded-xl border border-slate-300 px-3 py-1.5"
+                />
+              </div>
+              {(editingDelivery.deliveryType || 'do') === 'v-invoice' && (
+                <>
+                  <div>
+                    <label className="block font-bold text-slate-700 mb-1">ভি ইনভয়েস নং</label>
+                    <input
+                      type="text"
+                      value={editDeliveryVInv}
+                      onChange={(e) => setEditDeliveryVInv(e.target.value)}
+                      className="w-full min-h-[38px] rounded-xl border border-slate-300 px-3 py-1.5"
+                    />
+                  </div>
+                  <div>
+                    <label className="block font-bold text-slate-700 mb-1">গন্তব্য কেন্দ্রের নাম</label>
+                    <input
+                      type="text"
+                      value={editDeliveryCenter}
+                      onChange={(e) => setEditDeliveryCenter(e.target.value)}
+                      className="w-full min-h-[38px] rounded-xl border border-slate-300 px-3 py-1.5"
+                    />
+                  </div>
+                </>
+              )}
+              {(editingDelivery.deliveryType || 'do') === 'crushing' && (
+                <div className="sm:col-span-2">
+                  <label className="block font-bold text-slate-700 mb-1">মিলের নাম</label>
+                  <input
+                    type="text"
+                    value={editDeliveryMill}
+                    onChange={(e) => setEditDeliveryMill(e.target.value)}
+                    className="w-full min-h-[38px] rounded-xl border border-slate-300 px-3 py-1.5"
+                  />
+                </div>
+              )}
+            </div>
+
+            <div className="space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="text-xs font-bold text-slate-800">
+                  খামাল নির্বাচন ও পরিমাণ/বস্তা সংশোধন ({editingDelivery.commodity})
+                </div>
+                {(editingDelivery.deliveryType || 'do') === 'do' &&
+                  editDeliveryMaxForDo !== undefined &&
+                  editDeliveryAvailableKhamars.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const checkedIds = Object.keys(editDeliveryAllocMap);
+                        const orderedIds =
+                          checkedIds.length > 0
+                            ? checkedIds
+                            : editDeliveryAvailableKhamars.map((b) => b.khamar.id);
+                        const targetRemaining = editDeliveryMaxForDo;
+                        const matchedDo = db.doIssues.find((d) => d.id === editingDelivery.doId);
+                        const fakePending = [
+                          {
+                            doIssue: matchedDo
+                              ? { ...matchedDo, allocationQty: targetRemaining }
+                              : {
+                                  id: editingDelivery.doId || 'edit-do',
+                                  fy: '',
+                                  doNo: editingDelivery.doNo,
+                                  issueDate: editingDelivery.deliveryDate,
+                                  category: editingDelivery.category as AllocationCategory,
+                                  recipientName: editingDelivery.recipientName,
+                                  unionName: '',
+                                  ministryMemo: '',
+                                  dcMemo: '',
+                                  unoMemo: '',
+                                  allocationQty: targetRemaining,
+                                  createdAt: '',
+                                },
+                            commodity: editingDelivery.commodity,
+                            deliveredQty: 0,
+                            remainingQty: targetRemaining,
+                          },
+                        ];
+                        const sim = simulateLsdDeliveryCascade(
+                          fakePending,
+                          orderedIds,
+                          editDeliveryBalances
+                        );
+                        const nextMap: Record<string, { bags: string; qty: string }> = {};
+                        for (const p of sim.plans) {
+                          for (const a of p.allocations) {
+                            nextMap[a.khamarId] = {
+                              bags: String(a.bags),
+                              qty: String(a.qty),
+                            };
+                          }
+                        }
+                        if (Object.keys(nextMap).length > 0) {
+                          setEditDeliveryAllocMap(nextMap);
+                        }
+                      }}
+                      className="min-h-[30px] rounded-lg border border-indigo-200 bg-indigo-50 hover:bg-indigo-100 px-2.5 py-1 text-[11px] font-bold text-indigo-800 cursor-pointer"
+                    >
+                      স্বয়ংক্রিয় খামাল বণ্টন ({formatBnQty(editDeliveryMaxForDo)} মে.টন)
+                    </button>
+                  )}
+              </div>
+
+              <div className="space-y-1.5 max-h-64 overflow-y-auto pr-1">
+                {editDeliveryAvailableKhamars.length === 0 ? (
+                  <div className="rounded-xl border border-dashed border-slate-300 py-4 text-center text-xs text-slate-500">
+                    এই পণ্যের কোনো ব্যবহারযোগ্য খামাল পাওয়া যায়নি।
+                  </div>
+                ) : (
+                  editDeliveryAvailableKhamars.map((b) => {
+                    const checked = Boolean(editDeliveryAllocMap[b.khamar.id]);
+                    const entry = editDeliveryAllocMap[b.khamar.id] || { bags: '', qty: '' };
+                    return (
+                      <div
+                        key={b.khamar.id}
+                        className={`rounded-xl border p-2.5 text-xs space-y-2 ${
+                          checked
+                            ? 'border-[#E2136E] bg-rose-50/40'
+                            : 'border-slate-200 bg-slate-50/40'
+                        }`}
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <label className="flex items-center gap-2 cursor-pointer font-bold text-slate-900">
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              onChange={() => {
+                                setEditDeliveryAllocMap((prev) => {
+                                  if (prev[b.khamar.id]) {
+                                    const next = { ...prev };
+                                    delete next[b.khamar.id];
+                                    return next;
+                                  }
+                                  return {
+                                    ...prev,
+                                    [b.khamar.id]: {
+                                      bags: String(b.verifiedBags),
+                                      qty: String(b.verifiedQty),
+                                    },
+                                  };
+                                });
+                              }}
+                            />
+                            <span>
+                              গুদাম {toBnDigits(b.khamar.godownNo)} · খামাল {toBnDigits(b.khamar.khamarNo)}
+                            </span>
+                            <span className="text-[10.5px] font-normal text-slate-500">
+                              ({b.khamar.sectorName})
+                            </span>
+                          </label>
+                          <span className="text-[11px] font-semibold text-emerald-700 tabular-nums">
+                            সর্বোচ্চ ব্যালেন্স: {toBnDigits(b.verifiedBags)} বস্তা / {formatBnQty(b.verifiedQty)} মে.টন
+                          </span>
+                        </div>
+
+                        {checked && (
+                          <div className="grid grid-cols-2 gap-2 pt-1 border-t border-rose-200/70">
+                            <div>
+                              <label className="block text-[10.5px] font-bold text-slate-700 mb-0.5">
+                                বস্তা
+                              </label>
+                              <input
+                                type="number"
+                                min="0"
+                                max={b.verifiedBags}
+                                value={entry.bags}
+                                onChange={(e) =>
+                                  setEditDeliveryAllocMap((prev) => ({
+                                    ...prev,
+                                    [b.khamar.id]: { ...prev[b.khamar.id], bags: e.target.value },
+                                  }))
+                                }
+                                className="w-full min-h-[34px] rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs font-bold tabular-nums"
+                              />
+                            </div>
+                            <div>
+                              <label className="block text-[10.5px] font-bold text-slate-700 mb-0.5">
+                                পরিমাণ (মে.টন)
+                              </label>
+                              <input
+                                type="number"
+                                step="0.001"
+                                min="0"
+                                max={b.verifiedQty}
+                                value={entry.qty}
+                                onChange={(e) =>
+                                  setEditDeliveryAllocMap((prev) => ({
+                                    ...prev,
+                                    [b.khamar.id]: { ...prev[b.khamar.id], qty: e.target.value },
+                                  }))
+                                }
+                                className="w-full min-h-[34px] rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs font-bold tabular-nums"
+                              />
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })
+                )}
+              </div>
+            </div>
+
+            {(() => {
+              const allocRows = Object.entries(editDeliveryAllocMap).map(([khamarId, v]) => ({
+                khamarId,
+                bags: Math.max(0, Math.round(Number(v.bags) || 0)),
+                qty: round3(Math.max(0, Number(v.qty) || 0)),
+              }));
+              const totEditBags = allocRows.reduce((s, r) => s + r.bags, 0);
+              const totEditQty = round3(allocRows.reduce((s, r) => s + r.qty, 0));
+              const isOverDo =
+                editDeliveryMaxForDo !== undefined && totEditQty > editDeliveryMaxForDo + 0.0005;
+              const remainingBackToPending =
+                editDeliveryMaxForDo !== undefined
+                  ? round3(Math.max(0, editDeliveryMaxForDo - totEditQty))
+                  : 0;
+
+              return (
+                <div className="space-y-2 pt-2 border-t border-slate-200">
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-bold tabular-nums">
+                    <span className="text-slate-800">
+                      মোট নির্বাচিত: {toBnDigits(allocRows.filter((r) => r.qty > 0 || r.bags > 0).length)}টি খামাল ·{' '}
+                      {toBnDigits(totEditBags)} বস্তা ·{' '}
+                      <span className={isOverDo ? 'text-rose-600' : 'text-[#E2136E]'}>
+                        {formatBnQty(totEditQty)} মে.টন
+                      </span>
+                    </span>
+                    {isOverDo && (
+                      <span className="text-[11px] text-rose-600">
+                        ডিও সীমা ({formatBnQty(editDeliveryMaxForDo!)} মে.টন) অতিক্রম করেছে
+                      </span>
+                    )}
+                  </div>
+
+                  {!isOverDo &&
+                    (editingDelivery.deliveryType || 'do') === 'do' &&
+                    remainingBackToPending > 0.0005 && (
+                      <div className="rounded-xl border border-amber-200 bg-amber-50 px-3 py-1.5 text-[11px] font-semibold text-amber-900">
+                        অবশিষ্ট {formatBnQty(remainingBackToPending)} মে.টন স্বয়ংক্রিয়ভাবে «{editingDelivery.category}» খাতের পেন্ডিংয়ে ফিরে যাবে।
+                      </div>
+                    )}
+
+                  <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                    {(editingDelivery.deliveryType || 'do') === 'do' ? (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const target = editingDelivery;
+                          setEditingDelivery(null);
+                          handleRevertDeliveryItem(target);
+                        }}
+                        className="min-h-[38px] inline-flex items-center gap-1 rounded-xl border border-amber-300 bg-amber-50 hover:bg-amber-100 px-3 py-1.5 text-xs font-bold text-amber-900 cursor-pointer"
+                      >
+                        <RotateCcw className="h-3.5 w-3.5" />
+                        <span>সম্পূর্ণ পেন্ডিংয়ে ফেরত নিন</span>
+                      </button>
+                    ) : (
+                      <span />
+                    )}
+
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setEditingDelivery(null)}
+                        className="min-h-[38px] rounded-xl border border-slate-300 px-3.5 py-1.5 text-xs font-bold text-slate-700 cursor-pointer"
+                      >
+                        বাতিল
+                      </button>
+                      <button
+                        type="button"
+                        disabled={isOverDo}
+                        onClick={() => {
+                          if (!onUpdateDelivery) return;
+                          const res = onUpdateDelivery(editingDelivery.id, {
+                            deliveryDate: editDeliveryDate,
+                            allocations: allocRows,
+                            note: editDeliveryNote,
+                            vInvoiceNo: editDeliveryVInv,
+                            destinationCenter: editDeliveryCenter,
+                            millName: editDeliveryMill,
+                          });
+                          showFeedback(res);
+                          if (res.ok) setEditingDelivery(null);
+                        }}
+                        className="min-h-[38px] rounded-xl bg-[#E2136E] hover:bg-[#B80D58] disabled:opacity-50 px-4 py-1.5 text-xs font-bold text-white cursor-pointer"
+                      >
+                        আপডেট সেভ করুন
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              );
+            })()}
           </div>
         </div>
       )}

@@ -975,18 +975,107 @@ export function computeEmptyBagTotalsByType(
   };
 }
 
+function normalizeBnSearchText(raw?: string | null): string {
+  return String(raw || '')
+    .normalize('NFC')
+    .replace(/\u09AF\u09BC/g, '\u09DF')
+    .replace(/\u09A1\u09BC/g, '\u09DC')
+    .replace(/\u09A2\u09BC/g, '\u09DD')
+    .trim()
+    .toLowerCase();
+}
+
+export function normLsdCommodity(raw?: string | null): LsdCommodity | '' {
+  const txt = normalizeBnSearchText(raw);
+  if (!txt) return '';
+  if (txt.includes('গম') || txt.includes('wheat')) return 'গম';
+  if (txt.includes('ধান') || txt.includes('paddy')) return 'ধান';
+  if (txt.includes('চাল') || txt.includes('rice')) return 'চাল';
+  return '';
+}
+
+export function findLsdSectorForKhamar(
+  khamar: LsdKhamar,
+  sectors: LsdReceiptSector[]
+): LsdReceiptSector | undefined {
+  const comm = normLsdCommodity(khamar.commodity);
+  const sName = normalizeBnSearchText(khamar.sectorName);
+  const sGroup = normalizeBnSearchText(khamar.reportGroupLabel);
+  const sCode = normalizeBnSearchText(khamar.khamalCode);
+
+  if (khamar.sectorId) {
+    const exactId = sectors.find(
+      (s) => s.id === khamar.sectorId && (!comm || normLsdCommodity(s.commodity) === comm)
+    );
+    if (exactId) return exactId;
+    const byIdOnly = sectors.find((s) => s.id === khamar.sectorId);
+    if (byIdOnly) return byIdOnly;
+  }
+
+  const sameComm = comm
+    ? sectors.filter((s) => normLsdCommodity(s.commodity) === comm)
+    : sectors;
+
+  const matchedSameComm = sameComm.find(
+    (s) =>
+      (sName && normalizeBnSearchText(s.name) === sName) ||
+      (sGroup && normalizeBnSearchText(s.reportGroupLabel) === sGroup) ||
+      (sCode && normalizeBnSearchText(s.khamalCode) === sCode)
+  );
+  if (matchedSameComm) return matchedSameComm;
+
+  return sectors.find(
+    (s) =>
+      (sName && normalizeBnSearchText(s.name) === sName) ||
+      (sGroup && normalizeBnSearchText(s.reportGroupLabel) === sGroup)
+  );
+}
+
 export function isProcurementLsdKhamar(
   khamar: LsdKhamar,
   sectors: LsdReceiptSector[]
 ): boolean {
-  if (khamar.commodity !== 'ধান' && khamar.commodity !== 'চাল') return false;
-  const sector = sectors.find((s) => s.id === khamar.sectorId);
-  if (sector && sector.isProcurement !== undefined) {
-    return Boolean(sector.isProcurement);
+  const comm = normLsdCommodity(khamar.commodity);
+  if (comm !== 'ধান' && comm !== 'চাল') return false;
+
+  const sector = findLsdSectorForKhamar(khamar, sectors);
+  if (sector && normLsdCommodity(sector.commodity) === 'গম') return false;
+
+  const sectorText = normalizeBnSearchText(
+    `${khamar.sectorName || ''} ${khamar.reportGroupLabel || ''} ${khamar.khamalCode || ''} ${sector?.name || ''} ${sector?.reportGroupLabel || ''} ${sector?.khamalCode || ''}`
+  );
+  const khamarCodeNo = normalizeBnSearchText(`${khamar.khamalCode || ''} ${khamar.khamarNo || ''}`);
+  const combined = `${sectorText} ${normalizeBnSearchText(`${khamar.khamarNo || ''} ${khamar.comment || ''}`)}`;
+
+  // Strictly exclude V-Invoice, Falit/Crushing, Transfer, and explicit Wheat sectors
+  if (
+    /ভি\s*ইনভ|ভিনইনভ|ইনভয়েস|v[\s-]*invoice|vinvoice|invoice|(?:^|[\s/,(])ভি(?:$|[\s/,)])/.test(
+      combined
+    )
+  ) {
+    return false;
   }
-  const combined = `${khamar.sectorName || ''} ${khamar.reportGroupLabel || ''}`;
-  if (/ভি\s*ইনভয়েস|ফলিত/.test(combined)) return false;
-  return /সংগ্রহ/.test(combined);
+  if (
+    /ফলিত|falit|খলিত|বদলি|স্থানান্তর|ছাঁটাই|ক্রাশিং|crushing/.test(combined) ||
+    /(?:^|\/)ফ(?:$|\/)/.test(khamarCodeNo)
+  ) {
+    return false;
+  }
+  if (/(?:^|[\s/,(])(?:গম|wheat)(?:$|[\s/,)])/.test(sectorText)) {
+    return false;
+  }
+
+  if (sector?.isProcurement === true) return true;
+
+  if (
+    /সংগ্রহ|procurement|অভ্যন্তরীণ|আভ্যন্তরীণ|বোরো|আমন|boro|aman|সিদ্ধ|আতপ|কৃষক/.test(
+      combined
+    )
+  ) {
+    return true;
+  }
+
+  return false;
 }
 
 export interface ProcurementAccountsSummary {
@@ -1013,8 +1102,8 @@ export function getProcurementKhamarsForAccounts(
     .filter((k) => isProcurementLsdKhamar(k, sectors))
     .sort((a, b) => (b.receiptDate || '').localeCompare(a.receiptDate || ''));
 
-  const paddyEntries = allEntries.filter((k) => k.commodity === 'ধান');
-  const riceEntries = allEntries.filter((k) => k.commodity === 'চাল');
+  const paddyEntries = allEntries.filter((k) => normLsdCommodity(k.commodity) === 'ধান');
+  const riceEntries = allEntries.filter((k) => normLsdCommodity(k.commodity) === 'চাল');
 
   const paddyBags = paddyEntries.reduce((s, k) => s + (Number(k.initialBags) || 0), 0);
   const paddyQty = round3(

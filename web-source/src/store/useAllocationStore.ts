@@ -3,15 +3,18 @@ import type { User } from 'firebase/auth';
 import {
   CATEGORY_BY_NAME,
   CHALLAN_CATEGORIES,
+  DEFAULT_LSD_NAMES,
   DEFAULT_LSD_RECEIPT_SECTORS,
   DEFAULT_LSD_SETTINGS,
   DEFAULT_OFFICER_PROFILE,
   createDefaultTemplate,
   createDefaultTemplatesMap,
+  resolveDefaultLsdForGrain,
   REPORT_TEMPLATE_CATALOG,
   type AccountBudgetHead,
   type AccountTransaction,
   type AccountsBill,
+  type AccountsDataBundle,
   type AccountsKhaEntry,
   type AccountsMexpMonth,
   type AccountsOfficeSettings,
@@ -86,8 +89,19 @@ import {
   accNum,
   detectAccountsMonthFromDate,
   ensureAccountsData,
+  extractBillCodeAmounts,
+  extractSalaryBreakdownFromItems,
+  isSalaryBillRecord,
   k2,
+  normalizeAccountsMonthName,
+  resolveAccountsBillMonth,
+  resolveBillSalaryBreakdown,
+  sortReg1RowsFifo,
 } from '../shared/accountsEngine';
+import {
+  detectSalaryEntriesCorruption,
+  repairCorruptedSalaryBillsInBundle,
+} from '../shared/salaryBillDistribution';
 import {
   discoverAccountsSpreadsheets,
   importAccountsFromExternalGoogleSheet,
@@ -114,6 +128,7 @@ import {
   normChallanNo,
   normDoNo,
   normMemoNo,
+  normalizeAccountsDateStr,
   parseMonthYear,
   round2,
   round3,
@@ -146,6 +161,7 @@ const EXISTING_BILLS_WITHDRAWN_MIGRATION_KEY = 'khaddo_accounts_existing_bills_w
 const MONTHLY_NO_COPY_MIGRATION_KEY = 'khaddo_boraddo_monthly_no_copy_v1';
 const CHALLAN_SIGN_EQUAL_MIGRATION_KEY = 'khaddo_boraddo_challan_sign_equal_v1';
 const ALLOC_ORDER_V2_MIGRATION_KEY = 'khaddo_boraddo_alloc_orders_v2';
+const ORDER_PORTRAIT_MIGRATION_KEY = 'khaddo_boraddo_order_portrait_v1';
 
 function loadInitialSnapshots(): AllocationDbSnapshot[] {
   try {
@@ -321,6 +337,79 @@ function stripSampleIds<T extends { id: string }>(arr: T[] | undefined): T[] {
   return (arr || []).filter((item) => !SAMPLE_ID_PREFIXES.has(item.id));
 }
 
+function recoverAndRepairSalaryBills(
+  accounts: AccountsDataBundle,
+  snapshots: AllocationDbSnapshot[]
+): { accounts: AccountsDataBundle; recoveredOrRepairedCount: number } {
+  let recoveredCount = 0;
+  let workingAccounts = accounts;
+
+  if (snapshots.length > 0 && Array.isArray(accounts.bills) && accounts.bills.length > 0) {
+    const recoveredBills = accounts.bills.map((b) => {
+      if (!isSalaryBillRecord(b)) return b;
+      const curEntries = b.salaryEmployeeEntries || [];
+      const curCorrupt =
+        curEntries.length > 0 &&
+        (() => {
+          const c = detectSalaryEntriesCorruption({
+            bill: b,
+            entries: curEntries,
+            matchedPmDeds: curEntries.map(() => ({ matched: false, ded: 0 })),
+            resolvedBreakdown: resolveBillSalaryBreakdown(b, accounts.sectors),
+          });
+          return c.dedCorrupted || c.grossCorrupted;
+        })();
+
+      if (curEntries.length > 0 && !curCorrupt) return b;
+
+      const curGross = k2((b.items || []).reduce((s, it) => s + accNum(it.amt), 0));
+      for (const snap of snapshots) {
+        const snapBills = snap.db?.accounts?.bills;
+        if (!Array.isArray(snapBills)) continue;
+        const sb = snapBills.find((x) => x.id === b.id);
+        if (!sb || !Array.isArray(sb.salaryEmployeeEntries) || sb.salaryEmployeeEntries.length === 0) {
+          continue;
+        }
+        const snapGross = k2((sb.items || []).reduce((s, it) => s + accNum(it.amt), 0));
+        if (Math.abs(snapGross - curGross) > 1) continue;
+        const snapCorrupt = detectSalaryEntriesCorruption({
+          bill: sb,
+          entries: sb.salaryEmployeeEntries,
+          matchedPmDeds: sb.salaryEmployeeEntries.map(() => ({ matched: false, ded: 0 })),
+          resolvedBreakdown: resolveBillSalaryBreakdown(sb, snap.db?.accounts?.sectors || accounts.sectors),
+        });
+        if (snapCorrupt.dedCorrupted || snapCorrupt.grossCorrupted) continue;
+
+        recoveredCount += 1;
+        return {
+          ...b,
+          salaryEmployeeEntries: sb.salaryEmployeeEntries,
+          salaryEmployeeNames:
+            sb.salaryEmployeeNames || sb.salaryEmployeeEntries.map((e) => e.name),
+          deds: sb.deds?.length ? sb.deds : b.deds,
+          ...(b.stampDeduction === undefined && sb.stampDeduction !== undefined
+            ? { stampDeduction: sb.stampDeduction }
+            : {}),
+        };
+      }
+      return b;
+    });
+
+    if (recoveredCount > 0) {
+      workingAccounts = {
+        ...accounts,
+        bills: recoveredBills,
+      };
+    }
+  }
+
+  const repairedRes = repairCorruptedSalaryBillsInBundle(workingAccounts);
+  return {
+    accounts: repairedRes.bundle,
+    recoveredOrRepairedCount: recoveredCount + repairedRes.repairedCount,
+  };
+}
+
 function loadInitialDatabase(): AllocationDatabase {
   try {
     const raw = localStorage.getItem(STORAGE_DB_KEY);
@@ -330,6 +419,10 @@ function loadInitialDatabase(): AllocationDatabase {
       const officer: OfficerProfileSettings = {
         ...DEFAULT_OFFICER_PROFILE,
         ...(parsed.officer || {}),
+        lsdNames:
+          Array.isArray(parsed.officer?.lsdNames) && parsed.officer.lsdNames.length > 0
+            ? parsed.officer.lsdNames
+            : [...DEFAULT_LSD_NAMES],
       };
       const defaultTpls = createDefaultTemplatesMap(officer);
       const mergedTemplates = { ...defaultTpls };
@@ -409,6 +502,16 @@ function loadInitialDatabase(): AllocationDatabase {
         localStorage.setItem(ALLOC_ORDER_V2_MIGRATION_KEY, '1');
       }
 
+      if (localStorage.getItem(ORDER_PORTRAIT_MIGRATION_KEY) !== '1') {
+        (['alloc-food', 'alloc-oms-tcb'] as const).forEach((id) => {
+          mergedTemplates[id] = {
+            ...mergedTemplates[id],
+            orientation: 'portrait',
+          };
+        });
+        localStorage.setItem(ORDER_PORTRAIT_MIGRATION_KEY, '1');
+      }
+
       const needsBillsWithdrawnMigration =
         localStorage.getItem(EXISTING_BILLS_WITHDRAWN_MIGRATION_KEY) !== '1';
       const hadPendingExistingBills =
@@ -424,6 +527,9 @@ function loadInitialDatabase(): AllocationDatabase {
               },
             }
           : parsed.accounts;
+
+      const ensuredAccounts = ensureAccountsData(accountsSource, officer);
+      const salaryRepairRes = recoverAndRepairSalaryBills(ensuredAccounts, loadInitialSnapshots());
 
       let dbObj: AllocationDatabase = {
         ...emptyBase,
@@ -441,7 +547,7 @@ function loadInitialDatabase(): AllocationDatabase {
           ...DEFAULT_LSD_SETTINGS,
           ...(parsed.lsdSettings || {}),
         },
-        accounts: ensureAccountsData(accountsSource, officer),
+        accounts: salaryRepairRes.accounts,
         accountTransactions: Array.isArray(parsed.accountTransactions)
           ? parsed.accountTransactions
           : [],
@@ -455,6 +561,9 @@ function loadInitialDatabase(): AllocationDatabase {
         savedLetters: Array.isArray(parsed.savedLetters) ? parsed.savedLetters : [],
         officialArchives: Array.isArray(parsed.officialArchives) ? parsed.officialArchives : [],
       };
+      if (salaryRepairRes.recoveredOrRepairedCount > 0) {
+        savePendingPushFlag(true);
+      }
       if (needsBillsWithdrawnMigration) {
         localStorage.setItem(EXISTING_BILLS_WITHDRAWN_MIGRATION_KEY, '1');
         if (hadPendingExistingBills) {
@@ -1076,6 +1185,7 @@ export function useAllocationStore() {
         ministryMemo: mMemo,
         dcMemo,
         allocationQty: qty,
+        comment: input.comment?.trim() || undefined,
         id: uid('dc'),
         createdAt: now,
       };
@@ -1085,6 +1195,7 @@ export function useAllocationStore() {
         category: input.category,
         dcMemo,
         allocationQty: round3(p.allocationQty),
+        comment: p.comment?.trim() || undefined,
         createdAt: now,
       }));
       setDb((prev) => ({
@@ -1155,6 +1266,8 @@ export function useAllocationStore() {
                 dcMemo: nextDcMemo,
                 dcMemoDate: nextDate,
                 allocationQty: nextQty,
+                comment:
+                  patch.comment !== undefined ? patch.comment.trim() || undefined : d.comment,
                 ...(patch.scannedLetterId !== undefined
                   ? { scannedLetterId: patch.scannedLetterId }
                   : {}),
@@ -1224,6 +1337,7 @@ export function useAllocationStore() {
         category,
         dcMemo,
         allocationQty: round3(p.allocationQty),
+        comment: p.comment?.trim() || undefined,
         createdAt: now,
       }));
       setDb((prev) => ({
@@ -1241,7 +1355,7 @@ export function useAllocationStore() {
       patch: Partial<
         Pick<
           ProjectEntry,
-          'projectNo' | 'projectName' | 'presidentName' | 'unionName' | 'allocationQty'
+          'projectNo' | 'projectName' | 'presidentName' | 'unionName' | 'allocationQty' | 'comment'
         >
       >
     ): ActionResult => {
@@ -1269,6 +1383,8 @@ export function useAllocationStore() {
                 presidentName: nextPres,
                 unionName: nextUnion,
                 allocationQty: nextQty,
+                comment:
+                  patch.comment !== undefined ? patch.comment.trim() || undefined : p.comment,
               }
             : p
         ),
@@ -1346,6 +1462,7 @@ export function useAllocationStore() {
       sourceMemo: string;
       unoMemo: string;
       unoDate: string;
+      comment?: string;
       scannedLetterId?: string;
       rows: Array<{
         dealerName: string;
@@ -1357,9 +1474,10 @@ export function useAllocationStore() {
         allocationQty: number;
         totalAmount: number;
         taxAmount: number;
+        comment?: string;
       }>;
     }): ActionResult => {
-      const { category, sourceMemo, unoMemo, unoDate, scannedLetterId, rows } = payload;
+      const { category, sourceMemo, unoMemo, unoDate, comment, scannedLetterId, rows } = payload;
       if (!sourceMemo || !unoDate) {
         return { ok: false, error: 'উৎস স্মারক ও তারিখ দিন।' };
       }
@@ -1381,24 +1499,28 @@ export function useAllocationStore() {
       }
 
       const now = new Date().toISOString();
-      const created: DealerSuballocation[] = validRows.map((r) => ({
-        id: uid('ds'),
-        category,
-        sourceMemo,
-        unoMemo: unoMemo.trim() || sourceMemo,
-        unoDate,
-        dealerName: r.dealerName,
-        unionName: r.unionName,
-        salesCenter: r.salesCenter,
-        cardCount: Math.round(r.cardCount || 0),
-        unusedCards: Math.round(r.unusedCards || 0),
-        openingStock: r.openingStock && r.openingStock > 0 ? round3(r.openingStock) : undefined,
-        allocationQty: round3(r.allocationQty),
-        totalAmount: round2(r.totalAmount),
-        taxAmount: round2(r.taxAmount),
-        ...(scannedLetterId ? { scannedLetterId } : {}),
-        createdAt: now,
-      }));
+      const created: DealerSuballocation[] = validRows.map((r) => {
+        const effComment = (r.comment ?? comment)?.trim();
+        return {
+          id: uid('ds'),
+          category,
+          sourceMemo,
+          unoMemo: unoMemo.trim() || sourceMemo,
+          unoDate,
+          dealerName: r.dealerName,
+          unionName: r.unionName,
+          salesCenter: r.salesCenter,
+          cardCount: Math.round(r.cardCount || 0),
+          unusedCards: Math.round(r.unusedCards || 0),
+          openingStock: r.openingStock && r.openingStock > 0 ? round3(r.openingStock) : undefined,
+          allocationQty: round3(r.allocationQty),
+          totalAmount: round2(r.totalAmount),
+          taxAmount: round2(r.taxAmount),
+          ...(effComment ? { comment: effComment } : {}),
+          ...(scannedLetterId ? { scannedLetterId } : {}),
+          createdAt: now,
+        };
+      });
       setDb((prev) => ({
         ...prev,
         dealerSuballocations: [...created, ...prev.dealerSuballocations],
@@ -1417,7 +1539,7 @@ export function useAllocationStore() {
       patch: Partial<
         Pick<
           DealerSuballocation,
-          'unoMemo' | 'unoDate' | 'dealerName' | 'unionName' | 'allocationQty' | 'scannedLetterId'
+          'unoMemo' | 'unoDate' | 'dealerName' | 'unionName' | 'allocationQty' | 'comment' | 'scannedLetterId'
         >
       >
     ): ActionResult => {
@@ -1462,6 +1584,8 @@ export function useAllocationStore() {
                 allocationQty: nextQty,
                 totalAmount: nextTotal,
                 taxAmount: nextTax,
+                comment:
+                  patch.comment !== undefined ? patch.comment.trim() || undefined : r.comment,
                 ...(patch.scannedLetterId !== undefined
                   ? { scannedLetterId: patch.scannedLetterId }
                   : {}),
@@ -1487,6 +1611,7 @@ export function useAllocationStore() {
       sourceMemo: string;
       unoMemo: string;
       unoDate: string;
+      comment?: string;
       scannedLetterId?: string;
       rows: Array<{
         unionName: string;
@@ -1494,9 +1619,10 @@ export function useAllocationStore() {
         projectNo?: string;
         projectName?: string;
         allocationQty: number;
+        comment?: string;
       }>;
     }): ActionResult => {
-      const { category, sourceMemo, unoMemo, unoDate, scannedLetterId, rows } = payload;
+      const { category, sourceMemo, unoMemo, unoDate, comment, scannedLetterId, rows } = payload;
       if (!sourceMemo || !unoMemo.trim() || !unoDate) {
         return { ok: false, error: 'স্মারক নং, ইউএনও স্মারক ও তারিখ সবগুলো দিন।' };
       }
@@ -1523,21 +1649,25 @@ export function useAllocationStore() {
           )
         : undefined;
       const now = new Date().toISOString();
-      const created: UNOSuballocation[] = validRows.map((r) => ({
-        id: uid('uno'),
-        category,
-        ministryMemo: meta.requiresDC ? dcRec?.ministryMemo || '' : sourceMemo,
-        dcMemo: meta.requiresDC ? sourceMemo : '',
-        unoMemo: unoMemo.trim(),
-        unoDate,
-        unionName: r.unionName,
-        recipientName: r.recipientName,
-        projectNo: r.projectNo,
-        projectName: r.projectName,
-        allocationQty: round3(r.allocationQty),
-        ...(scannedLetterId ? { scannedLetterId } : {}),
-        createdAt: now,
-      }));
+      const created: UNOSuballocation[] = validRows.map((r) => {
+        const effComment = (r.comment ?? comment)?.trim();
+        return {
+          id: uid('uno'),
+          category,
+          ministryMemo: meta.requiresDC ? dcRec?.ministryMemo || '' : sourceMemo,
+          dcMemo: meta.requiresDC ? sourceMemo : '',
+          unoMemo: unoMemo.trim(),
+          unoDate,
+          unionName: r.unionName,
+          recipientName: r.recipientName,
+          projectNo: r.projectNo,
+          projectName: r.projectName,
+          allocationQty: round3(r.allocationQty),
+          ...(effComment ? { comment: effComment } : {}),
+          ...(scannedLetterId ? { scannedLetterId } : {}),
+          createdAt: now,
+        };
+      });
       setDb((prev) => ({
         ...prev,
         unoSuballocations: [...created, ...prev.unoSuballocations],
@@ -1556,7 +1686,7 @@ export function useAllocationStore() {
       patch: Partial<
         Pick<
           UNOSuballocation,
-          'unoMemo' | 'unoDate' | 'unionName' | 'recipientName' | 'allocationQty' | 'scannedLetterId'
+          'unoMemo' | 'unoDate' | 'unionName' | 'recipientName' | 'allocationQty' | 'comment' | 'scannedLetterId'
         >
       >
     ): ActionResult => {
@@ -1587,6 +1717,8 @@ export function useAllocationStore() {
                 unionName: (patch.unionName ?? u.unionName).trim() || u.unionName,
                 recipientName: (patch.recipientName ?? u.recipientName).trim() || u.recipientName,
                 allocationQty: nextQty,
+                comment:
+                  patch.comment !== undefined ? patch.comment.trim() || undefined : u.comment,
                 ...(patch.scannedLetterId !== undefined
                   ? { scannedLetterId: patch.scannedLetterId }
                   : {}),
@@ -2317,6 +2449,8 @@ export function useAllocationStore() {
         projectNo?: string;
         doNo: string;
         issueDate: string;
+        lsdName?: string;
+        comment?: string;
       }>
     ): ActionResult => {
       if (!items.length) return { ok: false, error: 'কোনো ডিও নম্বর দেওয়া হয়নি।' };
@@ -2377,10 +2511,17 @@ export function useAllocationStore() {
           );
         }
 
+        const matchedMin = db.ministryAllocations.find(
+          (m) => m.category === it.category && String(m.memoNo || '').trim() === String(it.ministryMemo || '').trim()
+        );
+        const resolvedLsd =
+          it.lsdName?.trim() || resolveDefaultLsdForGrain(matchedMin?.grain, it.category);
+
         return {
           id: uid('do'),
           doNo: it.doNo.trim(),
           issueDate: it.issueDate,
+          lsdName: resolvedLsd,
           category: it.category,
           unionName: it.unionName,
           recipientName: it.recipientName,
@@ -2399,6 +2540,7 @@ export function useAllocationStore() {
           taxChallanAmount: check.taxChallan?.depositedAmount,
           requiredAmount: check.requiredAmount,
           requiredTaxAmount: check.requiredTaxAmount,
+          ...(it.comment?.trim() ? { comment: it.comment.trim() } : {}),
           createdAt: now,
         };
       });
@@ -2415,13 +2557,13 @@ export function useAllocationStore() {
         warning: warnings.length > 0 ? warnings.join(' · ') : undefined,
       };
     },
-    [db.doIssues, verifyChallanForRecipient]
+    [db.doIssues, db.ministryAllocations, verifyChallanForRecipient]
   );
 
   const updateDOIssue = useCallback(
     (
       id: string,
-      patch: Partial<Pick<DOIssue, 'doNo' | 'issueDate' | 'allocationQty'>>
+      patch: Partial<Pick<DOIssue, 'doNo' | 'issueDate' | 'lsdName' | 'allocationQty' | 'comment'>>
     ): ActionResult => {
       const existing = db.doIssues.find((d) => d.id === id);
       if (!existing) return { ok: false, error: 'ডিও রেকর্ড পাওয়া যায়নি।' };
@@ -2466,7 +2608,11 @@ export function useAllocationStore() {
               ...d,
               doNo: nextDoNo,
               issueDate: nextDate,
+              lsdName:
+                patch.lsdName !== undefined ? patch.lsdName.trim() || undefined : d.lsdName,
               allocationQty: nextQty,
+              comment:
+                patch.comment !== undefined ? patch.comment.trim() || undefined : d.comment,
               challanNo: mainDateOk ? d.challanNo : undefined,
               challanDate: mainDateOk ? d.challanDate : undefined,
               challanAmount: mainDateOk ? d.challanAmount : undefined,
@@ -3486,6 +3632,172 @@ export function useAllocationStore() {
     []
   );
 
+  const updateLsdDelivery = useCallback(
+    (
+      id: string,
+      params: {
+        deliveryDate: string;
+        allocations: Array<{ khamarId: string; bags: number; qty: number }>;
+        note?: string;
+        vInvoiceNo?: string;
+        destinationCenter?: string;
+        millName?: string;
+      }
+    ): ActionResult => {
+      const curDb = dbRef.current;
+      const allDeliveries = curDb.lsdDeliveries || [];
+      const target = allDeliveries.find((d) => d.id === id);
+      if (!target) {
+        return { ok: false, error: 'সম্পাদনার জন্য বিতরণ রেকর্ডটি পাওয়া যায়নি।' };
+      }
+
+      const otherDeliveries = allDeliveries.filter((d) => d.id !== id);
+      const balances = computeKhamarBalances(curDb.lsdKhamars || [], otherDeliveries);
+      const balMap = new Map(balances.map((b) => [b.khamar.id, b]));
+
+      const dType = target.deliveryType || 'do';
+      const cleanInv = (params.vInvoiceNo ?? target.vInvoiceNo ?? '').trim();
+      const cleanCenter = (params.destinationCenter ?? target.destinationCenter ?? '').trim();
+      const cleanMill = (params.millName ?? target.millName ?? '').trim();
+
+      if (dType === 'v-invoice') {
+        if (!cleanInv) return { ok: false, error: 'ভি ইনভয়েস নং প্রদান করুন।' };
+        if (!cleanCenter) return { ok: false, error: 'প্রেরিত কেন্দ্রের নাম লিখুন।' };
+      }
+      if (dType === 'crushing' && !cleanMill) {
+        return { ok: false, error: 'মিলের নাম লিখুন।' };
+      }
+
+      const builtAllocs: LsdKhamarAllocation[] = [];
+      for (const req of params.allocations || []) {
+        const b = balMap.get(req.khamarId);
+        if (!b || b.khamar.commodity !== target.commodity) continue;
+        const bags = Math.max(0, Math.round(Number(req.bags) || 0));
+        const qty = round3(Math.max(0, Number(req.qty) || 0));
+        if (bags <= 0 && qty <= 0.0005) continue;
+        if (qty > b.verifiedQty + 0.0005) {
+          return {
+            ok: false,
+            error: `খামাল ${toBnDigits(b.khamar.khamarNo)}-এ পর্যাপ্ত মজুদ (${toBnDigits(b.verifiedQty)} মে.টন) নেই।`,
+          };
+        }
+        if (bags > b.verifiedBags) {
+          return {
+            ok: false,
+            error: `খামাল ${toBnDigits(b.khamar.khamarNo)}-এ ${toBnDigits(b.verifiedBags)}টির বেশি বস্তা নেই।`,
+          };
+        }
+        builtAllocs.push({
+          khamarId: b.khamar.id,
+          khamarNo: b.khamar.khamarNo,
+          godownNo: b.khamar.godownNo,
+          bags,
+          qty,
+        });
+      }
+
+      if (builtAllocs.length === 0) {
+        return {
+          ok: false,
+          error:
+            'অন্তত একটি খামাল, বস্তা ও পরিমাণ দিন অথবা সম্পূর্ণ ফেরত নিতে "পেন্ডিংয়ে নিন" ব্যবহার করুন।',
+        };
+      }
+
+      const totalNewQty = round3(builtAllocs.reduce((s, a) => s + a.qty, 0));
+      if (dType === 'do' && target.doId) {
+        const doIssue = curDb.doIssues.find((d) => d.id === target.doId);
+        if (doIssue) {
+          const otherDeliveredForDo = round3(
+            otherDeliveries
+              .filter((d) => d.doId === target.doId)
+              .reduce(
+                (s, d) => s + d.khamarAllocations.reduce((x, a) => x + a.qty, 0),
+                0
+              )
+          );
+          const maxAllowed = round3(Math.max(0, doIssue.allocationQty - otherDeliveredForDo));
+          if (totalNewQty > maxAllowed + 0.0005) {
+            return {
+              ok: false,
+              error: `ডিও নং ${toBnDigits(target.doNo)}-এর সর্বোচ্চ অবশিষ্ট পরিমাণ ${toBnDigits(maxAllowed)} মে.টন-এর বেশি বিতরণ করা যাবে না।`,
+            };
+          }
+        }
+      }
+
+      setDb((prev) => ({
+        ...prev,
+        lsdDeliveries: (prev.lsdDeliveries || []).map((item) => {
+          if (item.id !== id) return item;
+          return {
+            ...item,
+            deliveryDate: params.deliveryDate || item.deliveryDate,
+            khamarAllocations: builtAllocs,
+            note: params.note?.trim() || undefined,
+            ...(dType === 'v-invoice'
+              ? {
+                  vInvoiceNo: cleanInv,
+                  doNo: cleanInv,
+                  destinationCenter: cleanCenter,
+                  recipientName: cleanCenter,
+                  totalRequestedQty: totalNewQty,
+                }
+              : dType === 'crushing'
+                ? {
+                    millName: cleanMill,
+                    recipientName: cleanMill,
+                    totalRequestedQty: totalNewQty,
+                  }
+                : {}),
+          };
+        }),
+      }));
+
+      const cfg = sheetsConfigRef.current;
+      const tId = extractSpreadsheetId(cfg.spreadsheetId);
+      const gUrl = String(cfg.appsScriptUrl || '').trim();
+      const tKey = getWriteTargetKey(tId, gUrl);
+      const hasAuthOrGas = Boolean(gUrl || ((tokenRef.current || getGoogleAccessToken()) && tId));
+      const confirmed = Boolean(tKey && (cfg.writeConfirmedSheetIds || []).includes(tKey));
+      const sheetWarn =
+        cfg.autoSync === false
+          ? 'অটো-সিঙ্ক বন্ধ থাকায় পরিবর্তনটি শুধু অ্যাপে আছে; Google Sheet-এ পাঠাতে "শিটে সেভ করুন" চাপুন।'
+          : !tId && !gUrl
+            ? 'মূল Google Sheet সংযুক্ত না থাকায় পরিবর্তনটি শুধু অ্যাপে আছে।'
+            : !hasAuthOrGas || !confirmed
+              ? 'Google Sheet-এ সেভ হতে উপরের "এখনই Google Sheet-এ সেভ করুন" বাটনে একবার নিশ্চিত করুন।'
+              : undefined;
+
+      return {
+        ok: true,
+        message: `বিতরণ রেকর্ড (${toBnDigits(totalNewQty)} মে.টন) সফলভাবে আপডেট হয়েছে!`,
+        warning: sheetWarn,
+      };
+    },
+    []
+  );
+
+  const revertLsdDeliveryToPending = useCallback((id: string): ActionResult => {
+    const curDb = dbRef.current;
+    const target = (curDb.lsdDeliveries || []).find((d) => d.id === id);
+    if (!target) {
+      return { ok: false, error: 'রেকর্ডটি পাওয়া যায়নি।' };
+    }
+    setDb((prev) => ({
+      ...prev,
+      lsdDeliveries: (prev.lsdDeliveries || []).filter((d) => d.id !== id),
+    }));
+    const dType = target.deliveryType || 'do';
+    return {
+      ok: true,
+      message:
+        dType === 'do'
+          ? `ডিও নং ${toBnDigits(target.doNo)} (${target.category}) পুনরায় সংশ্লিষ্ট খাতের পেন্ডিংয়ে ফেরত নেওয়া হয়েছে ও খামালের মজুদ সমন্বয় হয়েছে।`
+          : 'প্রেরণ রেকর্ড বাতিল করে খামালের মজুদ ফেরত আনা হয়েছে।',
+    };
+  }, []);
+
   const deleteLsdDelivery = useCallback((id: string) => {
     setDb((prev) => ({
       ...prev,
@@ -3791,24 +4103,27 @@ export function useAllocationStore() {
     (fy: string, code: string, rows: AccountsReg1Row[]): ActionResult => {
       const cleanFy = bnToEnDigits(fy).trim();
       const cleanCode = bnToEnDigits(code).trim();
-      const filtered = rows
-        .filter(
-          (r) =>
-            r.date ||
-            r.allotNo ||
-            Number(r.allot) !== 0 ||
-            r.billNo ||
-            Number(r.billAmt) > 0 ||
-            r.sig
-        )
-        .map((r) => ({
-          ...r,
-          id: r.id || uid('reg1'),
-          fy: cleanFy,
-          code: cleanCode,
-          allot: Number(r.allot) || 0,
-          billAmt: Number(r.billAmt) || 0,
-        }));
+      const filtered = sortReg1RowsFifo(
+        rows
+          .filter(
+            (r) =>
+              r.date ||
+              r.allotNo ||
+              Number(r.allot) !== 0 ||
+              r.billNo ||
+              Number(r.billAmt) > 0 ||
+              r.sig
+          )
+          .map((r) => ({
+            ...r,
+            id: r.id || uid('reg1'),
+            fy: cleanFy,
+            code: cleanCode,
+            date: normalizeAccountsDateStr(r.date),
+            allot: Number(r.allot) || 0,
+            billAmt: Number(r.billAmt) || 0,
+          }))
+      );
 
       setDb((prev) => {
         const acc = ensureAccountsData(prev.accounts, prev.officer);
@@ -3847,17 +4162,27 @@ export function useAllocationStore() {
         amt: Number(d.amt) || 0,
         manual: Boolean(d.manual),
       }));
-      const withdrawDate = String(bill.withdrawDate || '').trim();
+      const tokenDate = normalizeAccountsDateStr(bill.tokenDate);
+      const voucherDate = normalizeAccountsDateStr(bill.voucherDate);
+      const withdrawDate = normalizeAccountsDateStr(bill.withdrawDate);
       const isWithdrawn = Boolean(bill.withdrawn);
+      const cleanSalaryMonth = normalizeAccountsMonthName(bill.salaryMonth) || String(bill.salaryMonth || '').trim();
       const resolvedWithdrawMonth = isWithdrawn
         ? String(
-            bill.withdrawMonth ||
-              detectAccountsMonthFromDate(withdrawDate || bill.tokenDate || bill.voucherDate || '') ||
+            normalizeAccountsMonthName(bill.withdrawMonth) ||
+              detectAccountsMonthFromDate(withdrawDate || tokenDate || voucherDate || '') ||
+              cleanSalaryMonth ||
+              resolveAccountsBillMonth({
+                ...bill,
+                tokenDate,
+                voucherDate,
+                withdrawDate,
+              }) ||
               ''
           ).trim()
-        : String(bill.withdrawMonth || '').trim();
+        : '';
 
-      const cleanBreakdown = Array.isArray(bill.salaryBreakdown)
+      let cleanBreakdown = Array.isArray(bill.salaryBreakdown)
         ? bill.salaryBreakdown
             .map((sb) => ({
               code: bnToEnDigits(sb.code || '').trim(),
@@ -3866,15 +4191,57 @@ export function useAllocationStore() {
             }))
             .filter((sb) => sb.code && sb.amt > 0)
         : undefined;
+      if ((!cleanBreakdown || cleanBreakdown.length === 0) && bill.billKind === 'salary') {
+        const inferred = extractSalaryBreakdownFromItems(cleanItems);
+        if (inferred.length > 0) cleanBreakdown = inferred;
+      }
       const cleanEmpNames = Array.isArray(bill.salaryEmployeeNames)
         ? bill.salaryEmployeeNames.map((n) => String(n || '').trim()).filter(Boolean)
         : undefined;
+      const cleanEmpEntries = Array.isArray(bill.salaryEmployeeEntries)
+        ? bill.salaryEmployeeEntries
+            .map((emp) => {
+              const gross = Math.max(0, k2(Number(emp.gross) || 0));
+              const ded = Math.max(0, k2(Number(emp.ded) || 0));
+              const stamp = Math.max(0, k2(Number(emp.stamp) || 0));
+              const net = Math.max(0, k2(emp.net !== undefined ? Number(emp.net) || 0 : gross - ded - stamp));
+              return {
+                ...(emp.empId ? { empId: String(emp.empId) } : {}),
+                name: String(emp.name || '').trim(),
+                ...(emp.desig ? { desig: String(emp.desig).trim() } : {}),
+                gross,
+                ded,
+                stamp,
+                net,
+                ...(emp.dedNote ? { dedNote: String(emp.dedNote).trim() } : {}),
+                ...(Array.isArray(emp.items) && emp.items.length > 0
+                  ? {
+                      items: emp.items
+                        .map((it) => ({
+                          code: bnToEnDigits(it.code || '').trim(),
+                          name: String(it.name || ''),
+                          amt: k2(Number(it.amt) || 0),
+                        }))
+                        .filter((it) => it.code && it.amt > 0),
+                    }
+                  : {}),
+              };
+            })
+            .filter((emp) => emp.name)
+        : undefined;
 
-      const savedBill: AccountsBill = {
+      const cleanStampDeduction =
+        bill.stampDeduction !== undefined && bill.stampDeduction !== null
+          ? Math.max(0, k2(Number(bill.stampDeduction) || 0))
+          : undefined;
+
+      const preliminaryBill: AccountsBill = {
         ...bill,
         id: billId,
         fy: cleanFy,
         code: cleanCode,
+        tokenDate,
+        voucherDate,
         prev: Number(bill.prev) || 0,
         extra: Number(bill.extra) || 0,
         reduce: Number(bill.reduce) || 0,
@@ -3882,18 +4249,28 @@ export function useAllocationStore() {
         items: cleanItems,
         deds: cleanDeds,
         ...(bill.billKind ? { billKind: bill.billKind } : {}),
+        ...(bill.salarySubType ? { salarySubType: bill.salarySubType } : {}),
+        ...(cleanSalaryMonth ? { salaryMonth: cleanSalaryMonth } : {}),
         ...(cleanBreakdown && cleanBreakdown.length > 0 ? { salaryBreakdown: cleanBreakdown } : {}),
         ...(cleanEmpNames && cleanEmpNames.length > 0 ? { salaryEmployeeNames: cleanEmpNames } : {}),
+        ...(cleanEmpEntries && cleanEmpEntries.length > 0 ? { salaryEmployeeEntries: cleanEmpEntries } : {}),
         withdrawn: isWithdrawn,
         withdrawDate,
         withdrawMonth: resolvedWithdrawMonth,
+        ...(cleanStampDeduction !== undefined ? { stampDeduction: cleanStampDeduction } : {}),
         createdAt: bill.createdAt || new Date().toISOString(),
       };
-      const isSalaryBill =
-        savedBill.billKind === 'salary' &&
-        Array.isArray(savedBill.salaryBreakdown) &&
-        savedBill.salaryBreakdown.length > 0;
-      const gross = k2(cleanItems.reduce((t, i) => t + i.amt, 0));
+      const isSalaryBill = isSalaryBillRecord(preliminaryBill);
+      const effectiveCode = isSalaryBill
+        ? cleanBreakdown && cleanBreakdown.length === 1
+          ? cleanBreakdown[0].code
+          : ''
+        : cleanCode;
+      const savedBill: AccountsBill = {
+        ...preliminaryBill,
+        code: effectiveCode,
+        ...(isSalaryBill ? { billKind: 'salary' as const } : {}),
+      };
       const baseVoucherLabel = savedBill.voucher
         ? `${savedBill.voucher}${savedBill.voucherDate ? ` তাং-${savedBill.voucherDate}` : ''}`
         : savedBill.title || (isSalaryBill ? 'বেতন বিল' : 'টি.আর. বিল');
@@ -3903,15 +4280,7 @@ export function useAllocationStore() {
           : '';
       const billNoLabel = `${baseVoucherLabel}${tokenPart}`.trim();
 
-      const targetAllocEntries: Array<{ code: string; name: string; amt: number }> = isSalaryBill
-        ? savedBill.salaryBreakdown!.map((sb) => ({
-            code: bnToEnDigits(sb.code).trim(),
-            name: sb.name,
-            amt: k2(accNum(sb.amt)),
-          }))
-        : cleanCode
-          ? [{ code: cleanCode, name: savedBill.title || '', amt: gross }]
-          : [];
+      const targetAllocEntries = extractBillCodeAmounts(savedBill);
 
       const isBillAppId = (rawId: unknown) => {
         const s = String(rawId || '');
@@ -3942,7 +4311,7 @@ export function useAllocationStore() {
         }
         const withdrawRegDate = isWithdrawn
           ? withdrawDate || savedBill.tokenDate || savedBill.voucherDate || ''
-          : '';
+          : savedBill.voucherDate || '';
         const rebuiltLinkedRows: AccountsReg1Row[] = targetAllocEntries.map((entry) => {
           const prevRow = existingLinkedByCode.get(entry.code);
           if (prevRow) {
@@ -3950,7 +4319,9 @@ export function useAllocationStore() {
               ...prevRow,
               fy: cleanFy,
               code: entry.code,
-              date: isWithdrawn ? withdrawRegDate || prevRow.date : prevRow.date,
+              date: isWithdrawn
+                ? withdrawRegDate || normalizeAccountsDateStr(prevRow.date)
+                : savedBill.voucherDate || normalizeAccountsDateStr(prevRow.date),
               billNo: billNoLabel,
               billAmt: entry.amt,
             };
@@ -3968,10 +4339,31 @@ export function useAllocationStore() {
             billId,
           };
         });
-        const nextReg1 = [
+        const mergedReg1 = [
           ...acc.reg1.filter((r) => r.billId !== billId),
           ...rebuiltLinkedRows,
         ];
+        const affectedCodes = new Set(targetAllocEntries.map((e) => e.code));
+        const untouchedReg1 = mergedReg1.filter(
+          (r) =>
+            !(
+              bnToEnDigits(r.fy).trim() === cleanFy &&
+              affectedCodes.has(bnToEnDigits(r.code).trim())
+            )
+        );
+        const sortedAffectedReg1: AccountsReg1Row[] = [];
+        for (const c of affectedCodes) {
+          sortedAffectedReg1.push(
+            ...sortReg1RowsFifo(
+              mergedReg1.filter(
+                (r) =>
+                  bnToEnDigits(r.fy).trim() === cleanFy &&
+                  bnToEnDigits(r.code).trim() === c
+              )
+            )
+          );
+        }
+        const nextReg1 = [...untouchedReg1, ...sortedAffectedReg1];
 
         // Sync Monthly Expenditure (`acc.mexp`) when withdrawn
         let alreadyUpToDateInTarget = false;
@@ -3996,7 +4388,15 @@ export function useAllocationStore() {
                   const found = existingApps.find(
                     (ea) => bnToEnDigits(ea.code || '').trim() === te.code
                   );
-                  return Boolean(found) && Math.abs(accNum(found!.amt) - te.amt) < 0.001;
+                  const foundRow = (targetMonth.rows || []).find(
+                    (r) => bnToEnDigits(r.code || '').trim() === te.code
+                  );
+                  return (
+                    Boolean(found) &&
+                    Math.abs(accNum(found!.amt) - te.amt) < 0.001 &&
+                    Boolean(foundRow) &&
+                    accNum(foundRow!.cur) + 0.001 >= te.amt
+                  );
                 })
               ) {
                 alreadyUpToDateInTarget = true;
@@ -4221,6 +4621,7 @@ export function useAllocationStore() {
         id: entryId,
         fy: cleanFy,
         name: entry.name.trim(),
+        deduction: Math.max(0, k2(accNum(entry.deduction))),
         items: (entry.items || [])
           .filter((x) => x.code && Number(x.amt) > 0)
           .map((x) => ({
@@ -4391,12 +4792,17 @@ export function useAllocationStore() {
         const res = await importAccountsFromExternalGoogleSheet({
           rawSpreadsheetIdOrUrl: rawIdOrUrl,
           accessToken: token,
+          appsScriptUrl: sheetsConfigRef.current.appsScriptUrl || DEFAULT_ALLOCATION_APPS_SCRIPT_URL,
           currentAccounts: ensureAccountsData(curDb.accounts, curDb.officer),
           officer: curDb.officer,
         });
+        const repairedAcc = recoverAndRepairSalaryBills(
+          ensureAccountsData(res.accounts, curDb.officer),
+          loadInitialSnapshots()
+        ).accounts;
         setDb((prev) => ({
           ...prev,
-          accounts: res.accounts,
+          accounts: repairedAcc,
         }));
         const summary = [
           res.counts.reg1 ? `রেজিস্টার-১: ${toBnDigits(res.counts.reg1)}` : '',
@@ -4466,20 +4872,52 @@ export function useAllocationStore() {
                 setGoogleAccessToken(null);
                 tokenRef.current = null;
               }
-              if (gasFallback) {
-                allocRes = await fetchAllocationFromAppsScript(gasFallback, sourceId, curDb);
-              } else {
-                throw oauthErr;
+              try {
+                if (gasFallback) {
+                  allocRes = await fetchAllocationFromAppsScript(gasFallback, sourceId, curDb);
+                } else {
+                  throw oauthErr;
+                }
+              } catch {
+                if (gasFallback !== DEFAULT_ALLOCATION_APPS_SCRIPT_URL) {
+                  try {
+                    allocRes = await fetchAllocationFromAppsScript(
+                      DEFAULT_ALLOCATION_APPS_SCRIPT_URL,
+                      sourceId,
+                      curDb
+                    );
+                  } catch {
+                    throw oauthErr;
+                  }
+                } else {
+                  throw oauthErr;
+                }
               }
             }
           } else {
             try {
               allocRes = await fetchAllocationFromPublicSheet(sourceId, curDb);
             } catch (pubErr) {
-              if (gasFallback) {
-                allocRes = await fetchAllocationFromAppsScript(gasFallback, sourceId, curDb);
-              } else {
-                throw pubErr;
+              try {
+                if (gasFallback) {
+                  allocRes = await fetchAllocationFromAppsScript(gasFallback, sourceId, curDb);
+                } else {
+                  throw pubErr;
+                }
+              } catch {
+                if (gasFallback !== DEFAULT_ALLOCATION_APPS_SCRIPT_URL) {
+                  try {
+                    allocRes = await fetchAllocationFromAppsScript(
+                      DEFAULT_ALLOCATION_APPS_SCRIPT_URL,
+                      sourceId,
+                      curDb
+                    );
+                  } catch {
+                    throw pubErr;
+                  }
+                } else {
+                  throw pubErr;
+                }
               }
             }
           }
@@ -4500,10 +4938,14 @@ export function useAllocationStore() {
           primaryErr = err;
         }
 
-        // 2. If challans were not yet filled from Step 1, try Challan reader (ignoring expected empty errors)
+        // 2. If challans were not yet filled from Step 1, try Challan reader (with Apps Script fallback)
         if (!importedAny || nextDb.challans.length === curDb.challans.length) {
           try {
-            const extChallan = await fetchExternalChallansFromSheet(sourceId, token);
+            const extChallan = await fetchExternalChallansFromSheet(
+              sourceId,
+              token,
+              gasFallback || DEFAULT_ALLOCATION_APPS_SCRIPT_URL
+            );
             if (extChallan.title && !sourceTitle) sourceTitle = extChallan.title;
             if (extChallan.challans.length > 0) {
               nextDb = {
@@ -4559,6 +5001,15 @@ export function useAllocationStore() {
         nextDb = mergeAllocationDatabasesPreserveLocal(curDb, nextDb, {
           deletedChallanKeys: deletedChallanKeysRef.current,
         }).merged;
+        if (nextDb.accounts) {
+          nextDb = {
+            ...nextDb,
+            accounts: recoverAndRepairSalaryBills(
+              ensureAccountsData(nextDb.accounts, nextDb.officer),
+              loadInitialSnapshots()
+            ).accounts,
+          };
+        }
         nextDb = reconcileChallansAndDOs({
           ...nextDb,
           challans: sortChallansCleanly(deduplicateChallanRecords(nextDb.challans)),
@@ -4678,10 +5129,26 @@ export function useAllocationStore() {
                 setGoogleAccessToken(null);
                 tokenRef.current = null;
               }
-              if (mainGasUrl) {
-                res = await fetchAllocationFromAppsScript(mainGasUrl, targetId, curDb);
-              } else {
-                throw oauthErr;
+              try {
+                if (mainGasUrl) {
+                  res = await fetchAllocationFromAppsScript(mainGasUrl, targetId, curDb);
+                } else {
+                  res = await fetchAllocationFromPublicSheet(targetId, curDb);
+                }
+              } catch (secondErr) {
+                if (DEFAULT_ALLOCATION_APPS_SCRIPT_URL && mainGasUrl !== DEFAULT_ALLOCATION_APPS_SCRIPT_URL) {
+                  try {
+                    res = await fetchAllocationFromAppsScript(
+                      DEFAULT_ALLOCATION_APPS_SCRIPT_URL,
+                      targetId,
+                      curDb
+                    );
+                  } catch {
+                    throw secondErr || oauthErr;
+                  }
+                } else {
+                  throw secondErr || oauthErr;
+                }
               }
             }
           } else if (targetId) {
@@ -4689,7 +5156,21 @@ export function useAllocationStore() {
               res = await fetchAllocationFromPublicSheet(targetId, curDb);
             } catch (pubErr) {
               if (mainGasUrl) {
-                res = await fetchAllocationFromAppsScript(mainGasUrl, targetId, curDb);
+                try {
+                  res = await fetchAllocationFromAppsScript(mainGasUrl, targetId, curDb);
+                } catch {
+                  throw pubErr;
+                }
+              } else if (DEFAULT_ALLOCATION_APPS_SCRIPT_URL) {
+                try {
+                  res = await fetchAllocationFromAppsScript(
+                    DEFAULT_ALLOCATION_APPS_SCRIPT_URL,
+                    targetId,
+                    curDb
+                  );
+                } catch {
+                  throw pubErr;
+                }
               } else {
                 throw pubErr;
               }
@@ -4709,7 +5190,11 @@ export function useAllocationStore() {
         let challanSyncedCount = 0;
 
         if (challanTargetId) {
-          const extChallan = await fetchExternalChallansFromSheet(challanTargetId, token);
+          const extChallan = await fetchExternalChallansFromSheet(
+            challanTargetId,
+            token,
+            challanGasUrl || mainGasUrl || DEFAULT_ALLOCATION_APPS_SCRIPT_URL
+          );
           challanTitle = extChallan.title || challanTitle;
           if (extChallan.challans.length > 0) {
             const dedupedExt = deduplicateChallanRecords(extChallan.challans);
@@ -4749,6 +5234,17 @@ export function useAllocationStore() {
         ) {
           nextDb = { ...nextDb, accounts: curDb.accounts };
           preservedLocalCount = 1;
+        }
+
+        if (nextDb.accounts) {
+          const pullRepairRes = recoverAndRepairSalaryBills(
+            ensureAccountsData(nextDb.accounts, nextDb.officer),
+            loadInitialSnapshots()
+          );
+          if (pullRepairRes.recoveredOrRepairedCount > 0) {
+            nextDb = { ...nextDb, accounts: pullRepairRes.accounts };
+            preservedLocalCount += pullRepairRes.recoveredOrRepairedCount;
+          }
         }
 
         nextDb = {
@@ -5748,6 +6244,8 @@ export function useAllocationStore() {
     recordLsdDelivery,
     recordLsdVInvoiceTransfer,
     recordLsdPaddyCrushing,
+    updateLsdDelivery,
+    revertLsdDeliveryToPending,
     deleteLsdDelivery,
     saveLsdEmptyBagsBatch,
     updateLsdEmptyBag,

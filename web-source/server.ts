@@ -897,21 +897,54 @@ async function startServer() {
       return;
     }
 
+    const userAgents = [
+      'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+      'Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/120.0.0.0 Mobile Safari/537.36',
+    ];
+
     try {
-      const upstream = await fetch(parsedUrl.toString(), {
-        method: 'GET',
-        headers: {
-          Accept: 'text/csv, text/html, text/plain, */*',
-          'User-Agent':
-            'Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/120.0.0.0 Mobile Safari/537.36',
-        },
-        redirect: 'follow',
-      });
-      const finalUrl = upstream.url || parsedUrl.toString();
-      const text = await upstream.text();
+      let upstream!: Response;
+      let finalUrl = parsedUrl.toString();
+      let text = '';
+
+      for (let attempt = 0; attempt < 3; attempt++) {
+        upstream = await fetch(parsedUrl.toString(), {
+          method: 'GET',
+          headers: {
+            Accept: 'text/csv, text/html, text/plain, */*',
+            'Accept-Language': 'en-US,en;q=0.9,bn;q=0.8',
+            'User-Agent': userAgents[attempt === 1 ? 1 : 0],
+          },
+          redirect: 'follow',
+        });
+        finalUrl = upstream.url || parsedUrl.toString();
+        text = await upstream.text();
+
+        if (upstream.status === 429 || upstream.status === 502 || upstream.status === 503 || upstream.status === 504) {
+          if (attempt < 2) {
+            await new Promise((r) => setTimeout(r, 450 * (attempt + 1)));
+            continue;
+          }
+        }
+        break;
+      }
+
+      if (upstream.status === 429) {
+        res.json({
+          ok: false,
+          code: 'RATE_LIMITED',
+          status: 429,
+          finalUrl,
+          text: '',
+          error: 'Google Sheets সার্ভার সাময়িকভাবে বেশি অনুরোধের কারণে সীমিত করেছে (HTTP 429)। কয়েক সেকেন্ড পর আবার চেষ্টা করুন।',
+        });
+        return;
+      }
+
       if (
         finalUrl.includes('accounts.google.com') ||
         text.includes('accounts.google.com/ServiceLogin') ||
+        /<title>\s*Sign in/i.test(text) ||
         upstream.status === 401 ||
         upstream.status === 403
       ) {

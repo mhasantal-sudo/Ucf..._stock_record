@@ -45,6 +45,7 @@ import {
   todayIsoDate,
   uid,
 } from '../shared/bnUtils';
+import { FIXED_REPORT_ZOOM_PCT, ReportZoomFrame } from './ReportZoomFrame';
 import {
   COMMON_LETTER_PLACEHOLDERS,
   LETTER_TEMPLATE_CATEGORIES,
@@ -598,6 +599,24 @@ export const AiLetterAndOcrView: React.FC<AiLetterAndOcrViewProps> = ({
         height: hPx,
         windowWidth: wPx,
         windowHeight: hPx,
+        scrollX: 0,
+        scrollY: 0,
+        onclone: (clonedDoc, clonedNode) => {
+          clonedDoc.documentElement.style.margin = '0';
+          clonedDoc.documentElement.style.padding = '0';
+          clonedDoc.documentElement.style.width = `${wPx}px`;
+          clonedDoc.documentElement.style.height = `${hPx}px`;
+          clonedDoc.body.style.margin = '0';
+          clonedDoc.body.style.padding = '0';
+          clonedDoc.body.style.width = `${wPx}px`;
+          clonedDoc.body.style.height = `${hPx}px`;
+          clonedDoc.body.style.background = '#ffffff';
+          clonedNode.style.margin = '0';
+          clonedNode.style.transform = 'none';
+          clonedNode.style.border = 'none';
+          clonedNode.style.boxShadow = 'none';
+          clonedDoc.body.replaceChildren(clonedNode);
+        },
       });
       const imgData = canvas.toDataURL('image/png', 1.0);
       const doc = new jsPDF({
@@ -1326,7 +1345,11 @@ export const AiLetterAndOcrView: React.FC<AiLetterAndOcrViewProps> = ({
           </div>
 
           {/* A4 Printable Nikosh Official Letter */}
-          <div className="official-print-scroll-wrap overflow-x-auto pb-4">
+          <ReportZoomFrame
+            naturalWidthPx={draft.orientation === 'landscape' ? 1123 : 794}
+            zoomPct={FIXED_REPORT_ZOOM_PCT}
+            scrollClassName="official-print-scroll-wrap overflow-x-auto pb-4"
+          >
             <div className="official-print-pages-host flex justify-center">
               <div
                 ref={a4PreviewRef}
@@ -1475,7 +1498,7 @@ export const AiLetterAndOcrView: React.FC<AiLetterAndOcrViewProps> = ({
                 )}
               </div>
             </div>
-          </div>
+          </ReportZoomFrame>
         </div>
       )}
 

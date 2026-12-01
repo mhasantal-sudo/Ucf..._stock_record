@@ -42,6 +42,7 @@ import {
 import { PakkhikA4Pages } from './PakkhikA4Pages';
 import { Tr21A4Pages } from './Tr21A4Pages';
 import { OfficialDualLogoHeader } from './OfficialDualLogoHeader';
+import { FIXED_REPORT_ZOOM_PCT, ReportZoomFrame } from './ReportZoomFrame';
 
 type ActionResult = { ok: boolean; message?: string; error?: string };
 
@@ -1043,6 +1044,9 @@ export const OfficialArchiveView: React.FC<OfficialArchiveViewProps> = ({
                   showCopyBlock={p.showCopyBlock}
                   showOfficerSignatureBlock={p.showOfficerSignatureBlock}
                   compactSinglePage={p.compactSinglePage}
+                  tableTopHeading={p.tableTopHeading}
+                  zeroAllocationTitle={p.zeroAllocationTitle}
+                  zeroAllocationCategories={p.zeroAllocationCategories}
                   summaryText={p.summaryText}
                   pdfFileName={`${activeDoc.sectionKey}_${activeDoc.memoNo || 'Report'}.pdf`}
                 />
@@ -1057,7 +1061,11 @@ export const OfficialArchiveView: React.FC<OfficialArchiveViewProps> = ({
               const sigSrc = (off.signatureImageUrl || '').trim();
               const isLandscape = (d.orientation || tpl.orientation) === 'landscape';
               return (
-                <div className="official-print-scroll-wrap bg-slate-200/80 rounded-2xl p-3 sm:p-5 overflow-x-auto">
+                <ReportZoomFrame
+                  naturalWidthPx={isLandscape ? 1123 : 794}
+                  zoomPct={FIXED_REPORT_ZOOM_PCT}
+                  scrollClassName="official-print-scroll-wrap bg-slate-200/80 rounded-2xl p-2 sm:p-4 overflow-x-auto"
+                >
                   <div ref={customHostRef} className="flex justify-center">
                     <div
                       className={`official-a4-page ${
@@ -1190,39 +1198,48 @@ export const OfficialArchiveView: React.FC<OfficialArchiveViewProps> = ({
                       )}
                     </div>
                   </div>
-                </div>
+                </ReportZoomFrame>
               );
             })()}
 
             {activeDoc.snapshotKind === 'pakkhik' && (
               <PakkhikA4Pages
                 data={activeDoc.frozenPayload as FrozenPakkhikPayload}
+                zoomPct={FIXED_REPORT_ZOOM_PCT}
                 pagesContainerRef={customHostRef}
               />
             )}
 
             {activeDoc.snapshotKind === 'tr21' && (
-              <div className="official-print-scroll-wrap bg-slate-200/80 rounded-2xl p-3 sm:p-5 overflow-x-auto">
+              <ReportZoomFrame
+                naturalWidthPx={794}
+                zoomPct={FIXED_REPORT_ZOOM_PCT}
+                scrollClassName="official-print-scroll-wrap bg-slate-200/80 rounded-2xl p-2 sm:p-4 overflow-x-auto"
+              >
                 <Tr21A4Pages
                   data={activeDoc.frozenPayload as FrozenTr21Payload}
                   officer={db.officer}
                   hostRef={customHostRef}
                 />
-              </div>
+              </ReportZoomFrame>
             )}
 
             {activeDoc.snapshotKind === 'accounts_sheet' && (() => {
               const p = activeDoc.frozenPayload as FrozenAccountsSheetPayload;
               const isLandscape = activeDoc.orientation === 'landscape';
               return (
-                <div className="official-print-scroll-wrap bg-slate-200/80 rounded-2xl p-3 sm:p-5 overflow-x-auto">
+                <ReportZoomFrame
+                  naturalWidthPx={isLandscape ? 1123 : 794}
+                  zoomPct={FIXED_REPORT_ZOOM_PCT}
+                  scrollClassName="official-print-scroll-wrap bg-slate-200/80 rounded-2xl p-2 sm:p-4 overflow-x-auto"
+                >
                   <div ref={customHostRef} className="flex justify-center">
                     <div
                       className={`official-a4-page ${
                         isLandscape ? 'official-a4-page--landscape' : 'official-a4-page--portrait'
                       } bg-white text-black p-5 border border-slate-300 shadow-md`}
                       style={{
-                        minWidth: isLandscape ? '275mm' : '195mm',
+                        width: isLandscape ? '1123px' : '794px',
                       }}
                     >
                       <OfficialDualLogoHeader officer={db.officer} mode="report" className="mb-3">
@@ -1341,7 +1358,7 @@ export const OfficialArchiveView: React.FC<OfficialArchiveViewProps> = ({
                       </div>
                     </div>
                   </div>
-                </div>
+                </ReportZoomFrame>
               );
             })()}
           </div>

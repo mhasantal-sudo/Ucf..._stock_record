@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Armchair,
   ArrowLeft,
@@ -56,14 +56,17 @@ import type {
   AccountsPayMasterEntry,
   AccountsProcurementRates,
   AccountsReg1Row,
+  AccountsSalaryEmployeeEntry,
   AccountsSalaryRow,
   AccountsTaxRate,
   AllocationDatabase,
+  OfficerProfileSettings,
 } from '../types/allocation';
 import type { DiscoveredAccountsSpreadsheet } from '../shared/accountsSheetsSync';
 import { SOURCE_DATA_SPREADSHEET_ID } from '../types/grain';
 import type { GoogleAuthUser } from '../shared/googleAuth';
 import {
+  ACCOUNTS_MONTHS,
   SAL_CODES,
   accNum,
   calcBillTotals,
@@ -75,10 +78,32 @@ import {
   getProcurementRatesForFy,
   k2,
   listAvailableFys,
+  normalizeAccountsMonthName,
+  resolveAccountsBillMonth,
+  isSalaryBillRecord,
+  resolveBillSalaryBreakdown,
 } from '../shared/accountsEngine';
-import { bnToEnDigits, getEffectiveDefaultFy, listFiscalYearOptions, toBnDigits } from '../shared/bnUtils';
+import {
+  bnToEnDigits,
+  getEffectiveDefaultFy,
+  listFiscalYearOptions,
+  normalizeAccountsDateStr,
+  toBnDigits,
+  toHtmlDateInputValue,
+  triggerDatePicker,
+} from '../shared/bnUtils';
+import {
+  buildPreOctSalaryRoster,
+  buildSalaryEmployeeRoster,
+  distributeSalaryCodesAcrossRoster,
+  isOldBasicSalaryMonth,
+  parseOldBasicMapFromNotes,
+  resolveAuthoritativeSalaryEntries,
+  sameSalaryPersonName,
+} from '../shared/salaryBillDistribution';
 import { AccountsTr21BillView } from './AccountsTr21BillView';
 import { AccountsBillWithdrawalView } from './AccountsBillWithdrawalView';
+import { AccountsCashBookView } from './AccountsCashBookView';
 import {
   KhaScheduleView,
   MexpView,
@@ -103,7 +128,7 @@ export type AccountsTabKey =
 type ActionResult = { ok: boolean; message?: string; error?: string };
 
 type ScheduleKey = 'sal' | 'paymaster' | 'kha' | 'cal' | 'bnk';
-type ReportKey = 'rep' | 'mexp' | 'surr';
+type ReportKey = 'rep' | 'mexp' | 'surr' | 'cashbook';
 type SettingsSubKey =
   | 'settings-office'
   | 'settings-reports'
@@ -120,6 +145,7 @@ interface AccountsWorkspaceViewProps {
   isSyncingSheets?: boolean;
   onGoogleSignIn?: () => Promise<ActionResult>;
   onPushToSheet?: () => Promise<ActionResult>;
+  onUpdateOfficer?: (patch: Partial<OfficerProfileSettings>) => void;
   onUpdateSettings: (patch: Partial<AccountsOfficeSettings>) => ActionResult;
   onSaveProcRatesForFy: (fy: string, rates: AccountsProcurementRates) => ActionResult;
   onAddSector: (code: string, name: string) => ActionResult;
@@ -207,6 +233,7 @@ export const AccountsWorkspaceView: React.FC<AccountsWorkspaceViewProps> = ({
   isSyncingSheets,
   onGoogleSignIn,
   onPushToSheet,
+  onUpdateOfficer,
   onUpdateSettings,
   onSaveProcRatesForFy,
   onAddSector,
@@ -261,15 +288,28 @@ export const AccountsWorkspaceView: React.FC<AccountsWorkspaceViewProps> = ({
 
   const [selectedBillCode, setSelectedBillCode] = useState<string | null>(null);
   const [billViewMode, setBillViewMode] = useState<'tr21' | 'salary'>('tr21');
+  const [salarySubType, setSalarySubType] = useState<'regular' | 'festival' | 'nababarsha' | 'arrear'>('regular');
   const [salarySelectedEmpIds, setSalarySelectedEmpIds] = useState<Record<string, boolean>>({});
+  const [salaryMonth, setSalaryMonth] = useState<string>(() => currentMxMonth());
   const [salaryVoucherNo, setSalaryVoucherNo] = useState('');
   const [salaryVoucherDate, setSalaryVoucherDate] = useState('');
   const [salaryBillTitle, setSalaryBillTitle] = useState(() => `${currentMxMonth()} মাসের বেতন-ভাতাদি বিল`);
   const [salaryPayeeNote, setSalaryPayeeNote] = useState('');
   const [editingSalaryBillId, setEditingSalaryBillId] = useState<string | undefined>(undefined);
+  const [editingSavedEmpMap, setEditingSavedEmpMap] = useState<
+    Record<string, AccountsSalaryEmployeeEntry>
+  >({});
+  const [editingSavedCodeSum, setEditingSavedCodeSum] = useState<number | null>(null);
+  const [confirmSalaryDelId, setConfirmSalaryDelId] = useState<string | null>(null);
   const [salaryManualAmts, setSalaryManualAmts] = useState<Record<string, string>>({});
+  const [specialEmpAmts, setSpecialEmpAmts] = useState<Record<string, string>>({});
+  const [arrearEmpBasic, setArrearEmpBasic] = useState<Record<string, string>>({});
+  const [arrearEmpHouseRent, setArrearEmpHouseRent] = useState<Record<string, string>>({});
+  const [salaryEmpDeds, setSalaryEmpDeds] = useState<Record<string, string>>({});
+  const [salaryEmpDedNotes, setSalaryEmpDedNotes] = useState<Record<string, string>>({});
+  const [salaryEmpStamps, setSalaryEmpStamps] = useState<Record<string, string>>({});
 
-  const [activeRegisterTarget, setActiveRegisterTarget] = useState<'reg2' | string | null>(null);
+  const [activeRegisterTarget, setActiveRegisterTarget] = useState<'reg2' | 'cashbook' | string | null>(null);
   const [activeSchedule, setActiveSchedule] = useState<ScheduleKey | null>(null);
   const [activeReport, setActiveReport] = useState<ReportKey | null>(null);
 
@@ -296,7 +336,10 @@ export const AccountsWorkspaceView: React.FC<AccountsWorkspaceViewProps> = ({
   // Reset detail selection cleanly when top tab changes so clicking menus shows icon grids as expected
   useEffect(() => {
     if (tab !== 'allocations') setAllocEntryCode(null);
-    if (tab !== 'bills') setBillViewMode('tr21');
+    if (tab !== 'bills') {
+      setBillViewMode('tr21');
+      setSelectedBillCode(null);
+    }
     if (tab !== 'registers') setActiveRegisterTarget(null);
     if (tab !== 'schedules') setActiveSchedule(null);
     if (tab !== 'reports') setActiveReport(null);
@@ -320,50 +363,233 @@ export const AccountsWorkspaceView: React.FC<AccountsWorkspaceViewProps> = ({
   const fySalaryBills = useMemo(
     () =>
       accounts.bills
-        .filter((b) => bnToEnDigits(b.fy).trim() === normFy && b.billKind === 'salary')
+        .filter((b) => bnToEnDigits(b.fy).trim() === normFy && isSalaryBillRecord(b))
         .slice()
         .reverse(),
     [accounts.bills, normFy]
   );
 
-  const openSalaryBillPanel = () => {
+  const getPayMasterBasicAndHr = (emp: AccountsPayMasterEntry) => {
+    const items = emp.items || [];
+    const officerBasic = k2(
+      items
+        .filter((it) => bnToEnDigits(it.code || '').trim() === '3111101')
+        .reduce((s, it) => s + accNum(it.amt), 0)
+    );
+    const staffBasic = k2(
+      items
+        .filter((it) => bnToEnDigits(it.code || '').trim() === '3111201')
+        .reduce((s, it) => s + accNum(it.amt), 0)
+    );
+    const basic = officerBasic > 0 ? officerBasic : staffBasic;
+    const basicCode: '3111101' | '3111201' = officerBasic > 0 ? '3111101' : '3111201';
+    const houseRent = k2(
+      items
+        .filter((it) => bnToEnDigits(it.code || '').trim() === '3111310')
+        .reduce((s, it) => s + accNum(it.amt), 0)
+    );
+    const hrRatio = basic > 0 && houseRent > 0 ? houseRent / basic : 0;
+    return { basic, basicCode, houseRent, hrRatio };
+  };
+
+  const defaultTitleForSalarySubType = (
+    subType: 'regular' | 'festival' | 'nababarsha' | 'arrear',
+    monthStr: string
+  ) => {
+    if (subType === 'festival') return `${monthStr} মাসের উৎসব ভাতা বিল`;
+    if (subType === 'nababarsha') return `${monthStr} মাসের বাংলা নববর্ষ ভাতা বিল`;
+    if (subType === 'arrear') return `${monthStr} মাসের বকেয়া বেতন-ভাতাদি বিল`;
+    return `${monthStr} মাসের বেতন-ভাতাদি বিল`;
+  };
+
+  const openSalaryBillPanel = (
+    subType: 'regular' | 'festival' | 'nababarsha' | 'arrear' = 'regular'
+  ) => {
+    const defMonth = currentMxMonth();
     const allChecked: Record<string, boolean> = {};
-    for (const p of fyPayMaster) allChecked[p.id] = true;
+    const initDeds: Record<string, string> = {};
+    const initSpecial: Record<string, string> = {};
+    const initArrBasic: Record<string, string> = {};
+    const initArrHr: Record<string, string> = {};
+    for (const p of fyPayMaster) {
+      allChecked[p.id] = true;
+      const { basic, houseRent } = getPayMasterBasicAndHr(p);
+      if (subType === 'regular' && accNum(p.deduction) > 0) {
+        initDeds[p.id] = String(k2(accNum(p.deduction)));
+      }
+      if (subType === 'festival') {
+        initSpecial[p.id] = basic > 0 ? String(basic) : '0';
+      } else if (subType === 'nababarsha') {
+        initSpecial[p.id] = basic > 0 ? String(k2(basic * 0.2)) : '0';
+      } else if (subType === 'arrear') {
+        initArrBasic[p.id] = basic > 0 ? String(basic) : '';
+        initArrHr[p.id] = houseRent > 0 ? String(houseRent) : '';
+      }
+    }
+    setSalarySubType(subType);
     setSalarySelectedEmpIds(allChecked);
     setSalaryManualAmts({});
+    setSpecialEmpAmts(initSpecial);
+    setArrearEmpBasic(initArrBasic);
+    setArrearEmpHouseRent(initArrHr);
+    setSalaryEmpDeds(initDeds);
+    setSalaryEmpDedNotes({});
+    setSalaryEmpStamps({});
+    setSalaryMonth(defMonth);
     setEditingSalaryBillId(undefined);
+    setEditingSavedEmpMap({});
+    setEditingSavedCodeSum(null);
     setSalaryVoucherNo('');
     setSalaryVoucherDate('');
-    setSalaryBillTitle(`${currentMxMonth()} মাসের বেতন-ভাতাদি বিল`);
+    setSalaryBillTitle(defaultTitleForSalarySubType(subType, defMonth));
     setSalaryPayeeNote(
-      fyPayMaster.length > 0
-        ? fyPayMaster.map((p) => p.name).join(', ')
-        : ''
+      fyPayMaster.length > 0 ? fyPayMaster.map((p) => p.name).join(', ') : ''
     );
     setBillViewMode('salary');
   };
 
+  const prevSalaryFyRef = useRef(normFy);
+  useEffect(() => {
+    if (prevSalaryFyRef.current === normFy) return;
+    prevSalaryFyRef.current = normFy;
+    if (billViewMode === 'salary' && !editingSalaryBillId) {
+      const nextChecked: Record<string, boolean> = {};
+      const nextDeds: Record<string, string> = {};
+      for (const p of fyPayMaster) {
+        nextChecked[p.id] = true;
+        if (salarySubType === 'regular' && accNum(p.deduction) > 0) {
+          nextDeds[p.id] = String(k2(accNum(p.deduction)));
+        }
+      }
+      setSalarySelectedEmpIds(nextChecked);
+      setSalaryEmpDeds(nextDeds);
+    }
+  }, [normFy, billViewMode, editingSalaryBillId, fyPayMaster, salarySubType]);
+
   const editSalaryBill = (sb: AccountsBill) => {
+    const subType: 'regular' | 'festival' | 'nababarsha' | 'arrear' =
+      sb.salarySubType === 'festival' ||
+      sb.salarySubType === 'nababarsha' ||
+      sb.salarySubType === 'arrear'
+        ? sb.salarySubType
+        : 'regular';
+
+    const resolvedAuth = resolveAuthoritativeSalaryEntries({
+      bill: sb,
+      accounts,
+      fallbackFy: normFy,
+    });
+    const entryList =
+      resolvedAuth.entries.length > 0 ? resolvedAuth.entries : sb.salaryEmployeeEntries || [];
+    const hintNames = sb.salaryEmployeeNames || [];
+
     const matchedIds: Record<string, boolean> = {};
-    const namesSet = new Set(sb.salaryEmployeeNames || []);
     for (const p of fyPayMaster) {
-      if (namesSet.size === 0 || namesSet.has(p.name)) {
+      if (
+        (entryList.length === 0 && hintNames.length === 0) ||
+        entryList.some(
+          (e) => (e.empId && e.empId === p.id) || sameSalaryPersonName(e.name, p.name)
+        ) ||
+        hintNames.some((n) => sameSalaryPersonName(n, p.name))
+      ) {
         matchedIds[p.id] = true;
       }
     }
     if (Object.keys(matchedIds).length === 0) {
       for (const p of fyPayMaster) matchedIds[p.id] = true;
     }
+
     const manualMap: Record<string, string> = {};
-    for (const row of sb.salaryBreakdown || []) {
+    let codeBreakdownSum = 0;
+    for (const row of resolveBillSalaryBreakdown(sb, accounts.sectors)) {
       const clean = bnToEnDigits(row.code || '').trim();
-      if (clean) manualMap[clean] = String(row.amt);
+      if (clean) {
+        manualMap[clean] = String(row.amt);
+        codeBreakdownSum = k2(codeBreakdownSum + accNum(row.amt));
+      }
     }
+
+    const dedMap: Record<string, string> = {};
+    const dedNoteMap: Record<string, string> = {};
+    const stampMap: Record<string, string> = {};
+    const specMap: Record<string, string> = {};
+    const arrBasicMap: Record<string, string> = {};
+    const arrHrMap: Record<string, string> = {};
+    const savedEmpByPmId: Record<string, AccountsSalaryEmployeeEntry> = {};
+
+    for (const pm of fyPayMaster) {
+      const { basic, houseRent } = getPayMasterBasicAndHr(pm);
+      if (subType === 'festival') specMap[pm.id] = String(basic);
+      else if (subType === 'nababarsha') specMap[pm.id] = String(k2(basic * 0.2));
+      else if (subType === 'arrear') {
+        arrBasicMap[pm.id] = String(basic);
+        arrHrMap[pm.id] = String(houseRent);
+      }
+    }
+
+    if (entryList.length > 0) {
+      entryList.forEach((empEntry) => {
+        const pm =
+          fyPayMaster.find((p) => empEntry.empId && p.id === empEntry.empId) ||
+          fyPayMaster.find((p) => sameSalaryPersonName(p.name, empEntry.name));
+        if (pm) {
+          savedEmpByPmId[pm.id] = empEntry;
+          const effDed = Math.max(0, k2(accNum(empEntry.ded)));
+          if (effDed > 0) dedMap[pm.id] = String(effDed);
+          if (empEntry.dedNote) dedNoteMap[pm.id] = empEntry.dedNote;
+          stampMap[pm.id] = String(
+            empEntry.stamp !== undefined ? accNum(empEntry.stamp) : 0
+          );
+          if (subType === 'festival' || subType === 'nababarsha') {
+            specMap[pm.id] = String(k2(accNum(empEntry.gross)));
+          } else if (subType === 'arrear') {
+            const bItem = (empEntry.items || []).find((it) => {
+              const c = bnToEnDigits(it.code || '').trim();
+              return c === '3111101' || c === '3111201';
+            });
+            const hrItem = (empEntry.items || []).find(
+              (it) => bnToEnDigits(it.code || '').trim() === '3111310'
+            );
+            const { hrRatio } = getPayMasterBasicAndHr(pm);
+            if (bItem) {
+              arrBasicMap[pm.id] = String(k2(accNum(bItem.amt)));
+              arrHrMap[pm.id] = hrItem
+                ? String(k2(accNum(hrItem.amt)))
+                : String(k2(accNum(bItem.amt) * hrRatio));
+            } else {
+              const gVal = k2(accNum(empEntry.gross));
+              const calcB = hrRatio > 0 ? k2(gVal / (1 + hrRatio)) : gVal;
+              arrBasicMap[pm.id] = String(calcB);
+              arrHrMap[pm.id] = hrItem
+                ? String(k2(accNum(hrItem.amt)))
+                : String(k2(gVal - calcB));
+            }
+          }
+        }
+      });
+    } else if (subType === 'regular') {
+      for (const pm of fyPayMaster) {
+        if (accNum(pm.deduction) > 0) {
+          dedMap[pm.id] = String(k2(accNum(pm.deduction)));
+        }
+      }
+    }
+    const resolvedM = resolveAccountsBillMonth(sb) || currentMxMonth();
+    setSalarySubType(subType);
     setSalarySelectedEmpIds(matchedIds);
     setSalaryManualAmts(manualMap);
+    setEditingSavedEmpMap(savedEmpByPmId);
+    setEditingSavedCodeSum(codeBreakdownSum > 0 ? codeBreakdownSum : null);
+    setSpecialEmpAmts(specMap);
+    setArrearEmpBasic(arrBasicMap);
+    setArrearEmpHouseRent(arrHrMap);
+    setSalaryEmpDeds(dedMap);
+    setSalaryEmpDedNotes(dedNoteMap);
+    setSalaryEmpStamps(stampMap);
+    setSalaryMonth(resolvedM);
     setEditingSalaryBillId(sb.id);
     setSalaryVoucherNo(sb.voucher || '');
-    setSalaryVoucherDate(sb.voucherDate || '');
+    setSalaryVoucherDate(normalizeAccountsDateStr(sb.voucherDate));
     setSalaryBillTitle(sb.title || '');
     setSalaryPayeeNote(sb.payee || '');
     setBillViewMode('salary');
@@ -371,6 +597,142 @@ export const AccountsWorkspaceView: React.FC<AccountsWorkspaceViewProps> = ({
 
   const computedSalaryBreakdown = useMemo(() => {
     const chosen = fyPayMaster.filter((p) => salarySelectedEmpIds[p.id]);
+
+    if (salarySubType === 'festival' || salarySubType === 'nababarsha') {
+      const targetCode = salarySubType === 'festival' ? '3111325' : '3111335';
+      const targetName =
+        SAL_CODES.find(([c]) => c === targetCode)?.[1] ||
+        accounts.sectors.find((s) => bnToEnDigits(s.code).trim() === targetCode)?.name ||
+        (salarySubType === 'festival' ? 'উৎসব ভাতা' : 'বাংলা নববর্ষ ভাতা');
+
+      const employeeEntries: AccountsSalaryEmployeeEntry[] = chosen.map((emp) => {
+        const { basic } = getPayMasterBasicAndHr(emp);
+        const defaultAmt = salarySubType === 'festival' ? basic : k2(basic * 0.2);
+        const rawVal = specialEmpAmts[emp.id];
+        const empGross = Math.max(
+          0,
+          k2(rawVal !== undefined ? accNum(rawVal) : defaultAmt)
+        );
+        const ded = Math.max(0, k2(accNum(salaryEmpDeds[emp.id] ?? '')));
+        const stamp =
+          salaryEmpStamps[emp.id] !== undefined
+            ? Math.max(0, k2(accNum(salaryEmpStamps[emp.id])))
+            : ded > 0
+              ? 0
+              : empGross >= 400
+                ? 10
+                : 0;
+        const net = Math.max(0, k2(empGross - ded - stamp));
+        return {
+          empId: emp.id,
+          name: emp.name,
+          desig: emp.desig,
+          gross: empGross,
+          ded,
+          stamp,
+          net,
+          dedNote: (salaryEmpDedNotes[emp.id] || '').trim() || undefined,
+          items: empGross > 0 ? [{ code: targetCode, name: targetName, amt: empGross }] : [],
+        };
+      });
+
+      const totalAmt = k2(employeeEntries.reduce((s, e) => s + e.gross, 0));
+      const totalDed = k2(employeeEntries.reduce((s, e) => s + e.ded, 0));
+      const totalStamp = k2(employeeEntries.reduce((s, e) => s + e.stamp, 0));
+      const totalNet = Math.max(0, k2(totalAmt - totalDed - totalStamp));
+      const list = totalAmt > 0 ? [{ code: targetCode, name: targetName, amt: totalAmt }] : [];
+
+      return {
+        chosen,
+        list,
+        totalAmt,
+        employeeEntries,
+        totalDed,
+        totalStamp,
+        totalNet,
+      };
+    }
+
+    if (salarySubType === 'arrear') {
+      const totalsMap = new Map<string, { code: string; name: string; amt: number }>();
+      const addCode = (code: string, amt: number) => {
+        if (amt <= 0) return;
+        const label =
+          SAL_CODES.find(([c]) => c === code)?.[1] ||
+          accounts.sectors.find((s) => bnToEnDigits(s.code).trim() === code)?.name ||
+          code;
+        const prev = totalsMap.get(code) || { code, name: label, amt: 0 };
+        totalsMap.set(code, { ...prev, amt: k2(prev.amt + amt) });
+      };
+
+      const employeeEntries: AccountsSalaryEmployeeEntry[] = chosen.map((emp) => {
+        const { basic, basicCode, houseRent } = getPayMasterBasicAndHr(emp);
+        const arrB = Math.max(
+          0,
+          k2(arrearEmpBasic[emp.id] !== undefined ? accNum(arrearEmpBasic[emp.id]) : basic)
+        );
+        const arrHr = Math.max(
+          0,
+          k2(
+            arrearEmpHouseRent[emp.id] !== undefined
+              ? accNum(arrearEmpHouseRent[emp.id])
+              : houseRent
+          )
+        );
+        const empItems: AccountsPayMasterEntry['items'] = [];
+        if (arrB > 0) {
+          const bLabel =
+            SAL_CODES.find(([c]) => c === basicCode)?.[1] ||
+            (basicCode === '3111101' ? 'মূল বেতন (কর্মকর্তা)' : 'মূল বেতন (কর্মচারী)');
+          empItems.push({ code: basicCode, name: bLabel, amt: arrB });
+          addCode(basicCode, arrB);
+        }
+        if (arrHr > 0) {
+          const hrLabel = SAL_CODES.find(([c]) => c === '3111310')?.[1] || 'বাড়ী ভাড়া ভাতা';
+          empItems.push({ code: '3111310', name: hrLabel, amt: arrHr });
+          addCode('3111310', arrHr);
+        }
+        const empGross = k2(arrB + arrHr);
+        const ded = Math.max(0, k2(accNum(salaryEmpDeds[emp.id] ?? '')));
+        const stamp =
+          salaryEmpStamps[emp.id] !== undefined
+            ? Math.max(0, k2(accNum(salaryEmpStamps[emp.id])))
+            : ded > 0
+              ? 0
+              : empGross >= 400
+                ? 10
+                : 0;
+        const net = Math.max(0, k2(empGross - ded - stamp));
+        return {
+          empId: emp.id,
+          name: emp.name,
+          desig: emp.desig,
+          gross: empGross,
+          ded,
+          stamp,
+          net,
+          dedNote: (salaryEmpDedNotes[emp.id] || '').trim() || undefined,
+          items: empItems,
+        };
+      });
+
+      const list = Array.from(totalsMap.values()).filter((x) => x.amt > 0);
+      const totalAmt = k2(employeeEntries.reduce((s, e) => s + e.gross, 0));
+      const totalDed = k2(employeeEntries.reduce((s, e) => s + e.ded, 0));
+      const totalStamp = k2(employeeEntries.reduce((s, e) => s + e.stamp, 0));
+      const totalNet = Math.max(0, k2(totalAmt - totalDed - totalStamp));
+
+      return {
+        chosen,
+        list,
+        totalAmt,
+        employeeEntries,
+        totalDed,
+        totalStamp,
+        totalNet,
+      };
+    }
+
     const totals = new Map<string, { code: string; name: string; amt: number }>();
     for (const [c, n] of SAL_CODES) {
       totals.set(c, { code: c, name: n, amt: 0 });
@@ -384,10 +746,17 @@ export const AccountsWorkspaceView: React.FC<AccountsWorkspaceViewProps> = ({
         totals.set(code, { ...prev, amt: k2(prev.amt + val) });
       }
     }
+    const isEditingSavedRegular =
+      Boolean(editingSalaryBillId) && Object.keys(editingSavedEmpMap).length > 0;
     const list: Array<{ code: string; name: string; amt: number }> = [];
     for (const entry of totals.values()) {
       const override = salaryManualAmts[entry.code];
-      const finalAmt = override !== undefined ? accNum(override) : entry.amt;
+      const finalAmt =
+        override !== undefined
+          ? accNum(override)
+          : isEditingSavedRegular
+            ? 0
+            : entry.amt;
       if (finalAmt > 0) {
         list.push({ ...entry, amt: k2(finalAmt) });
       }
@@ -400,22 +769,120 @@ export const AccountsWorkspaceView: React.FC<AccountsWorkspaceViewProps> = ({
         list.push({ code: clean, name: sName, amt: k2(accNum(raw)) });
       }
     }
+
+    const totalAmt = k2(list.reduce((s, r) => s + r.amt, 0));
+    const useExactSavedEmps =
+      isEditingSavedRegular &&
+      chosen.length > 0 &&
+      chosen.every((emp) => Boolean(editingSavedEmpMap[emp.id])) &&
+      editingSavedCodeSum !== null &&
+      Math.abs(totalAmt - editingSavedCodeSum) <= 0.5;
+
+    let distributedOfficers: Array<{
+      empId?: string;
+      gross: number;
+      items?: AccountsPayMasterEntry['items'];
+    }> = [];
+    if (!useExactSavedEmps && chosen.length > 0) {
+      const fySalaryRows = accounts.salary.filter(
+        (s) => bnToEnDigits(s.fy).trim() === normFy
+      );
+      const oldBasicMap = parseOldBasicMapFromNotes(accounts.notes, normFy);
+      const activeRoster = isOldBasicSalaryMonth(salaryMonth)
+        ? buildPreOctSalaryRoster(chosen, fySalaryRows, oldBasicMap)
+        : buildSalaryEmployeeRoster(chosen, []);
+      distributedOfficers = distributeSalaryCodesAcrossRoster({
+        roster: activeRoster,
+        codeItems: list,
+        totalGrossOverride: totalAmt,
+        ded: 0,
+        useRosterDedWhenZero: false,
+      });
+    }
+
+    const employeeEntries: AccountsSalaryEmployeeEntry[] = chosen.map((emp, idx) => {
+      const savedEntry = editingSavedEmpMap[emp.id];
+      const distMatch =
+        distributedOfficers.find((d) => d.empId && d.empId === emp.id) ||
+        distributedOfficers[idx];
+      const empGross =
+        useExactSavedEmps && savedEntry
+          ? k2(accNum(savedEntry.gross))
+          : distMatch
+            ? k2(distMatch.gross)
+            : k2((emp.items || []).reduce((s, it) => s + accNum(it.amt), 0));
+      const empItems =
+        useExactSavedEmps && savedEntry?.items && savedEntry.items.length > 0
+          ? savedEntry.items
+          : distMatch?.items && distMatch.items.length > 0
+            ? distMatch.items
+            : (emp.items || []).filter((it) => accNum(it.amt) > 0);
+
+      const ded = Math.max(0, k2(accNum(salaryEmpDeds[emp.id] ?? '')));
+      const stamp =
+        salaryEmpStamps[emp.id] !== undefined
+          ? Math.max(0, k2(accNum(salaryEmpStamps[emp.id])))
+          : 0;
+      const net = Math.max(0, k2(empGross - ded - stamp));
+      return {
+        empId: emp.id,
+        name: emp.name,
+        desig: emp.desig,
+        gross: empGross,
+        ded,
+        stamp,
+        net,
+        dedNote: (salaryEmpDedNotes[emp.id] || '').trim() || undefined,
+        items: empItems,
+      };
+    });
+
+    const totalDed = k2(employeeEntries.reduce((s, e) => s + e.ded, 0));
+    const totalStamp = k2(employeeEntries.reduce((s, e) => s + e.stamp, 0));
+    const totalNet = Math.max(0, k2(totalAmt - totalDed - totalStamp));
+
     return {
       chosen,
       list,
-      totalAmt: k2(list.reduce((s, r) => s + r.amt, 0)),
+      totalAmt,
+      employeeEntries,
+      totalDed,
+      totalStamp,
+      totalNet,
     };
-  }, [fyPayMaster, salarySelectedEmpIds, salaryManualAmts, accounts.sectors]);
+  }, [
+    fyPayMaster,
+    salarySubType,
+    salarySelectedEmpIds,
+    salaryManualAmts,
+    specialEmpAmts,
+    arrearEmpBasic,
+    arrearEmpHouseRent,
+    salaryEmpDeds,
+    salaryEmpDedNotes,
+    salaryEmpStamps,
+    salaryMonth,
+    normFy,
+    editingSalaryBillId,
+    editingSavedEmpMap,
+    editingSavedCodeSum,
+    accounts.sectors,
+    accounts.salary,
+    accounts.notes,
+  ]);
 
   const handleSubmitSalaryBill = (e: React.FormEvent) => {
     e.preventDefault();
     if (computedSalaryBreakdown.list.length === 0 || computedSalaryBreakdown.totalAmt <= 0) {
-      notify(false, 'বেতন মাস্টার থেকে কমপক্ষে একজন কর্মকর্তা/কর্মচারী নির্বাচন করুন (যার বেতন ০-এর বেশি)।');
+      notify(false, 'বেতন মাস্টার থেকে কমপক্ষে একজন কর্মকর্তা/কর্মচারী নির্বাচন করুন (যার টাকার পরিমাণ ০-এর বেশি)।');
       return;
     }
-    const primaryCode = computedSalaryBreakdown.list[0].code;
+    const cleanSalMonth = normalizeAccountsMonthName(salaryMonth) || currentMxMonth();
+    const primaryCode =
+      computedSalaryBreakdown.list.length === 1 ? computedSalaryBreakdown.list[0].code : '';
     const empNames = computedSalaryBreakdown.chosen.map((c) => c.name);
-    const titleStr = salaryBillTitle.trim() || `${currentMxMonth()} মাসের বেতন-ভাতাদি বিল`;
+    const titleStr =
+      salaryBillTitle.trim() || defaultTitleForSalarySubType(salarySubType, cleanSalMonth);
     const payeeStr =
       salaryPayeeNote.trim() ||
       (empNames.length > 0
@@ -424,6 +891,18 @@ export const AccountsWorkspaceView: React.FC<AccountsWorkspaceViewProps> = ({
     const existingBill = editingSalaryBillId
       ? accounts.bills.find((b) => b.id === editingSalaryBillId)
       : undefined;
+
+    const dedsPayload =
+      computedSalaryBreakdown.totalDed > 0
+        ? [
+            {
+              code: '',
+              name: 'বেতন বিল হতে কর্মকর্তা/কর্মচারীভিত্তিক কর্তন (ডিডাক্ট)',
+              amt: computedSalaryBreakdown.totalDed,
+              manual: true,
+            },
+          ]
+        : [];
 
     const res = onSaveBill({
       id: editingSalaryBillId,
@@ -448,17 +927,25 @@ export const AccountsWorkspaceView: React.FC<AccountsWorkspaceViewProps> = ({
         desc: `${toBnDigits(sb.code)} — ${sb.name}`,
         amt: sb.amt,
       })),
-      deds: [],
+      deds: dedsPayload,
       billKind: 'salary',
+      salarySubType,
+      salaryMonth: cleanSalMonth,
       salaryBreakdown: computedSalaryBreakdown.list,
       salaryEmployeeNames: empNames,
+      salaryEmployeeEntries: computedSalaryBreakdown.employeeEntries,
       withdrawn: existingBill?.withdrawn || false,
       withdrawDate: existingBill?.withdrawDate || '',
-      withdrawMonth: existingBill?.withdrawMonth || '',
+      withdrawMonth: existingBill?.withdrawn
+        ? existingBill.withdrawMonth || cleanSalMonth
+        : '',
+      stampDeduction: computedSalaryBreakdown.totalStamp,
       createdAt: existingBill?.createdAt,
     });
     if (res.ok) {
       setEditingSalaryBillId(undefined);
+      setEditingSavedEmpMap({});
+      setEditingSavedCodeSum(null);
     }
     handleActionResult(res);
   };
@@ -504,19 +991,20 @@ export const AccountsWorkspaceView: React.FC<AccountsWorkspaceViewProps> = ({
     );
   }, [accounts.sectors, allocSearch]);
 
-  // Ensure default selected bill sector picks first allocated sector when bills tab opens
+  // Keep selectedBillCode unselected (null) by default on entry; clear only if no longer allocated
   useEffect(() => {
-    if (tab === 'bills' && allocatedSectors.length > 0) {
-      const stillValid =
-        selectedBillCode &&
-        allocatedSectors.some(
-          (s) => bnToEnDigits(s.code).trim() === bnToEnDigits(selectedBillCode).trim()
-        );
+    if (tab !== 'bills') return;
+    if (allocatedSectors.length === 0) {
+      if (selectedBillCode !== null) setSelectedBillCode(null);
+      return;
+    }
+    if (selectedBillCode) {
+      const stillValid = allocatedSectors.some(
+        (s) => bnToEnDigits(s.code).trim() === bnToEnDigits(selectedBillCode).trim()
+      );
       if (!stillValid) {
-        setSelectedBillCode(allocatedSectors[0].code);
+        setSelectedBillCode(null);
       }
-    } else if (tab === 'bills' && allocatedSectors.length === 0) {
-      setSelectedBillCode(null);
     }
   }, [tab, allocatedSectors, selectedBillCode]);
 
@@ -534,6 +1022,9 @@ export const AccountsWorkspaceView: React.FC<AccountsWorkspaceViewProps> = ({
   useEffect(() => {
     setSettingsDraft(accounts.settings);
   }, [accounts.settings]);
+  useEffect(() => {
+    setRatesFy(normFy);
+  }, [normFy]);
   useEffect(() => {
     setRatesDraft(getProcurementRatesForFy(accounts.settings, ratesFy));
   }, [accounts.settings, ratesFy]);
@@ -955,48 +1446,94 @@ export const AccountsWorkspaceView: React.FC<AccountsWorkspaceViewProps> = ({
       )}
 
       {/* ====================================================================
-          MENU 2: বিল (`bills`) — বেতন বিল বাটন + গোলাকার বরাদ্দপ্রাপ্ত খাত আইকন -> টিআর-২১ ফর্ম
+          MENU 2: বিল (`bills`) — বেতন বিল / উৎসব ভাতা / নববর্ষ ভাতা / বকেয়া বেতন + টিআর-২১
          ==================================================================== */}
       {tab === 'bills' && (
         <div className="space-y-4">
-          {/* Top Action Strip with dedicated `বেতন বিল` button */}
+          {/* Top Action Strip with dedicated Salary / Festival / Nababarsha / Arrear buttons */}
           <div className="no-print flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-slate-200">
             <div className="flex flex-wrap items-center gap-2">
               <button
                 type="button"
                 onClick={() => {
-                  if (billViewMode === 'salary') {
+                  if (billViewMode === 'salary' && salarySubType === 'regular') {
                     setBillViewMode('tr21');
                   } else {
-                    openSalaryBillPanel();
+                    openSalaryBillPanel('regular');
                   }
                 }}
-                className={`min-h-[42px] inline-flex items-center gap-2 rounded-xl border px-4 py-2 text-xs sm:text-sm font-bold shadow-xs transition-all cursor-pointer ${
-                  billViewMode === 'salary'
+                className={`min-h-[40px] inline-flex items-center gap-1.5 rounded-xl border px-3.5 py-2 text-xs font-bold shadow-xs transition-all cursor-pointer ${
+                  billViewMode === 'salary' && salarySubType === 'regular'
                     ? 'border-[#E2136E] bg-[#E2136E] text-white'
                     : 'border-rose-300 bg-rose-50/70 text-[#E2136E] hover:bg-rose-100'
                 }`}
               >
                 <Users className="h-4 w-4 shrink-0" />
                 <span>বেতন বিল</span>
-                {fySalaryBills.filter((b) => !b.withdrawn).length > 0 && (
-                  <span
-                    className={`rounded-full px-1.5 py-0.5 text-[10px] font-bold tabular-nums ${
-                      billViewMode === 'salary'
-                        ? 'bg-white text-[#E2136E]'
-                        : 'bg-[#E2136E] text-white'
-                    }`}
-                  >
-                    {toBnDigits(fySalaryBills.filter((b) => !b.withdrawn).length)}
-                  </span>
-                )}
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  if (billViewMode === 'salary' && salarySubType === 'festival') {
+                    setBillViewMode('tr21');
+                  } else {
+                    openSalaryBillPanel('festival');
+                  }
+                }}
+                className={`min-h-[40px] inline-flex items-center gap-1.5 rounded-xl border px-3.5 py-2 text-xs font-bold shadow-xs transition-all cursor-pointer ${
+                  billViewMode === 'salary' && salarySubType === 'festival'
+                    ? 'border-[#E2136E] bg-[#E2136E] text-white'
+                    : 'border-fuchsia-300 bg-fuchsia-50/70 text-fuchsia-800 hover:bg-fuchsia-100'
+                }`}
+              >
+                <Sparkles className="h-4 w-4 shrink-0" />
+                <span>উৎসব ভাতা</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  if (billViewMode === 'salary' && salarySubType === 'nababarsha') {
+                    setBillViewMode('tr21');
+                  } else {
+                    openSalaryBillPanel('nababarsha');
+                  }
+                }}
+                className={`min-h-[40px] inline-flex items-center gap-1.5 rounded-xl border px-3.5 py-2 text-xs font-bold shadow-xs transition-all cursor-pointer ${
+                  billViewMode === 'salary' && salarySubType === 'nababarsha'
+                    ? 'border-[#E2136E] bg-[#E2136E] text-white'
+                    : 'border-amber-300 bg-amber-50/70 text-amber-800 hover:bg-amber-100'
+                }`}
+              >
+                <Sparkles className="h-4 w-4 shrink-0" />
+                <span>নববর্ষ ভাতা</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  if (billViewMode === 'salary' && salarySubType === 'arrear') {
+                    setBillViewMode('tr21');
+                  } else {
+                    openSalaryBillPanel('arrear');
+                  }
+                }}
+                className={`min-h-[40px] inline-flex items-center gap-1.5 rounded-xl border px-3.5 py-2 text-xs font-bold shadow-xs transition-all cursor-pointer ${
+                  billViewMode === 'salary' && salarySubType === 'arrear'
+                    ? 'border-[#E2136E] bg-[#E2136E] text-white'
+                    : 'border-sky-300 bg-sky-50/70 text-sky-800 hover:bg-sky-100'
+                }`}
+              >
+                <Banknote className="h-4 w-4 shrink-0" />
+                <span>বকেয়া বেতন</span>
               </button>
 
               {billViewMode === 'salary' && (
                 <button
                   type="button"
                   onClick={() => setBillViewMode('tr21')}
-                  className="min-h-[42px] inline-flex items-center gap-1.5 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 px-3.5 py-2 text-xs font-bold text-slate-700 cursor-pointer"
+                  className="min-h-[40px] inline-flex items-center gap-1.5 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 px-3 py-2 text-xs font-bold text-slate-700 cursor-pointer"
                 >
                   <ArrowLeft className="h-4 w-4" />
                   <span>টি.আর. ফরম ২১ খাতসমূহ</span>
@@ -1014,7 +1551,7 @@ export const AccountsWorkspaceView: React.FC<AccountsWorkspaceViewProps> = ({
             </button>
           </div>
 
-          {/* Salary Bill View (বেতন মাস্টার থেকে তথ্য নিয়ে বেতন বিল জমা) */}
+          {/* Salary / Allowance / Arrear Bill View */}
           {billViewMode === 'salary' ? (
             <div className="space-y-4">
               <form
@@ -1024,13 +1561,35 @@ export const AccountsWorkspaceView: React.FC<AccountsWorkspaceViewProps> = ({
                 <div className="flex flex-wrap items-start justify-between gap-2 pb-2.5 border-b border-rose-200/80">
                   <div>
                     <h3 className="text-sm sm:text-base font-bold text-slate-900 flex items-center gap-2">
-                      <Users className="h-4 w-4 text-[#E2136E]" />
+                      {salarySubType === 'festival' ? (
+                        <Sparkles className="h-4 w-4 text-[#E2136E]" />
+                      ) : salarySubType === 'nababarsha' ? (
+                        <Sparkles className="h-4 w-4 text-amber-600" />
+                      ) : salarySubType === 'arrear' ? (
+                        <Banknote className="h-4 w-4 text-sky-700" />
+                      ) : (
+                        <Users className="h-4 w-4 text-[#E2136E]" />
+                      )}
                       <span>
-                        {editingSalaryBillId ? 'বেতন বিল এডিট করুন' : 'বেতন মাস্টার থেকে বেতন বিল জমা'}
+                        {editingSalaryBillId
+                          ? 'বিল এডিট করুন'
+                          : salarySubType === 'festival'
+                            ? 'উৎসব ভাতা বিল (কোড: ৩১১১৩২৫) — মূল বেতন অনুযায়ী'
+                            : salarySubType === 'nababarsha'
+                              ? 'বাংলা নববর্ষ ভাতা বিল (কোড: ৩১১১৩৩৫) — মূল বেতনের ২০%'
+                              : salarySubType === 'arrear'
+                                ? 'বকেয়া বেতন-ভাতাদি বিল — বকেয়া মূল বেতন ও বাড়ি ভাড়া'
+                                : 'বেতন মাস্টার থেকে বেতন বিল জমা'}
                       </span>
                     </h3>
                     <p className="text-[11px] text-slate-600 mt-0.5">
-                      বেতন মাস্টার থেকে কর্মকর্তা/কর্মচারীদের তথ্য নির্বাচন করে বেতন বিল জমা দিন — যা «বিল উত্তোলন» অপশনে দেখাবে এবং উত্তোলনের পর সংশ্লিষ্ট মাসের মাসিক প্রকৃত ব্যয় বিবরণীতে চলে যাবে।
+                      {salarySubType === 'festival'
+                        ? 'বেতন মাস্টারে সংরক্ষিত মূল বেতন ডিফল্ট উৎসব ভাতা হিসেবে এসেছে — প্রয়োজনে প্রতিটি কর্মচারীর পরিমাণ এডিট করে সাবমিট করুন।'
+                        : salarySubType === 'nababarsha'
+                          ? 'বেতন মাস্টারে সংরক্ষিত মূল বেতনের ২০% স্বয়ংক্রিয়ভাবে নববর্ষ ভাতা হিসেবে এসেছে — প্রয়োজনে এডিট করে সাবমিট করুন।'
+                          : salarySubType === 'arrear'
+                            ? 'বকেয়া মূল বেতন লিখলে বা এডিট করলে বেতন মাস্টারের আনুপাতিক হার অনুযায়ী স্বয়ংক্রিয়ভাবে বকেয়া বাড়ি ভাড়া হিসাব হবে (প্রয়োজনে এডিট করা যাবে)।'
+                            : 'বেতন মাস্টার থেকে কর্মকর্তা/কর্মচারীদের তথ্য নির্বাচন করে বেতন বিল জমা দিন — যা «বিল উত্তোলন» অপশনে দেখাবে এবং উত্তোলনের পর সংশ্লিষ্ট মাসের মাসিক প্রকৃত ব্যয় বিবরণীতে চলে যাবে।'}
                     </p>
                   </div>
                   <button
@@ -1096,9 +1655,35 @@ export const AccountsWorkspaceView: React.FC<AccountsWorkspaceViewProps> = ({
                       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
                         {fyPayMaster.map((emp) => {
                           const checked = Boolean(salarySelectedEmpIds[emp.id]);
-                          const empTotal = k2(
-                            (emp.items || []).reduce((s, it) => s + accNum(it.amt), 0)
-                          );
+                          const { basic, houseRent } = getPayMasterBasicAndHr(emp);
+                          const empTotal =
+                            salarySubType === 'festival'
+                              ? k2(
+                                  specialEmpAmts[emp.id] !== undefined
+                                    ? accNum(specialEmpAmts[emp.id])
+                                    : basic
+                                )
+                              : salarySubType === 'nababarsha'
+                                ? k2(
+                                    specialEmpAmts[emp.id] !== undefined
+                                      ? accNum(specialEmpAmts[emp.id])
+                                      : basic * 0.2
+                                  )
+                                : salarySubType === 'arrear'
+                                  ? k2(
+                                      (arrearEmpBasic[emp.id] !== undefined
+                                        ? accNum(arrearEmpBasic[emp.id])
+                                        : basic) +
+                                        (arrearEmpHouseRent[emp.id] !== undefined
+                                          ? accNum(arrearEmpHouseRent[emp.id])
+                                          : houseRent)
+                                    )
+                                  : k2((emp.items || []).reduce((s, it) => s + accNum(it.amt), 0));
+                          const empPmDed =
+                            salarySubType === 'regular'
+                              ? Math.max(0, k2(accNum(emp.deduction)))
+                              : 0;
+                          const empPmNet = Math.max(0, k2(empTotal - empPmDed));
                           return (
                             <label
                               key={emp.id}
@@ -1126,20 +1711,168 @@ export const AccountsWorkspaceView: React.FC<AccountsWorkspaceViewProps> = ({
                                   </div>
                                   <div className="text-[11px] text-slate-500 truncate">
                                     {emp.desig || emp.office}
+                                    {salarySubType !== 'regular' && basic > 0
+                                      ? ` · মূল বেতন: ${formatInrZeroBn(basic)}`
+                                      : ''}
                                   </div>
                                 </div>
                               </div>
-                              <span className="font-bold text-[#E2136E] tabular-nums shrink-0">
-                                {formatInrZeroBn(empTotal)}
-                              </span>
+                              <div className="text-right tabular-nums shrink-0">
+                                <div className="font-bold text-[#E2136E]">
+                                  {formatInrZeroBn(empTotal)}
+                                </div>
+                                {empPmDed > 0 && (
+                                  <div className="text-[10px] font-semibold text-slate-600">
+                                    কর্তন: {formatInrZeroBn(empPmDed)} · নিট: {formatInrZeroBn(empPmNet)}
+                                  </div>
+                                )}
+                              </div>
                             </label>
                           );
                         })}
                       </div>
                     </div>
 
-                    {/* Sector-wise breakdown from chosen staff */}
-                    {computedSalaryBreakdown.list.length > 0 && (
+                    {/* Editable Employee-wise Amounts for Festival / Nababarsha / Arrear */}
+                    {salarySubType !== 'regular' && computedSalaryBreakdown.chosen.length > 0 && (
+                      <div className="rounded-xl border border-indigo-200 bg-white p-3 space-y-2.5">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span className="font-bold text-slate-900">
+                            {salarySubType === 'festival'
+                              ? 'কর্মকর্তা/কর্মচারীভিত্তিক উৎসব ভাতার পরিমাণ (মূল বেতন ডিফল্ট · এডিটযোগ্য)'
+                              : salarySubType === 'nababarsha'
+                                ? 'কর্মকর্তা/কর্মচারীভিত্তিক নববর্ষ ভাতা (মূল বেতনের ২০% ডিফল্ট · এডিটযোগ্য)'
+                                : 'কর্মকর্তা/কর্মচারীভিত্তিক বকেয়া মূল বেতন ও বকেয়া বাড়ি ভাড়া (স্বয়ংক্রিয়/এডিটযোগ্য)'}
+                          </span>
+                          <span className="text-sm font-bold text-[#E2136E] tabular-nums">
+                            সর্বমোট: {formatInrZeroBn(computedSalaryBreakdown.totalAmt)}
+                          </span>
+                        </div>
+
+                        <div className="overflow-x-auto">
+                          <table className="w-full text-[11.5px] border-collapse">
+                            <thead>
+                              <tr className="border-b border-slate-200 bg-slate-50 text-slate-700">
+                                <th className="py-1.5 px-2 text-left">কর্মকর্তা / কর্মচারীর নাম</th>
+                                <th className="py-1.5 px-2 text-right">মাস্টার মূল বেতন</th>
+                                {salarySubType === 'arrear' ? (
+                                  <>
+                                    <th className="py-1.5 px-2 text-right">মাস্টার বাড়ি ভাড়া</th>
+                                    <th className="py-1.5 px-2 text-right">বকেয়া মূল বেতন (৳)</th>
+                                    <th className="py-1.5 px-2 text-right">বকেয়া বাড়ি ভাড়া (৳)</th>
+                                    <th className="py-1.5 px-2 text-right">মোট বকেয়া</th>
+                                  </>
+                                ) : (
+                                  <th className="py-1.5 px-2 text-right">
+                                    {salarySubType === 'festival'
+                                      ? 'উৎসব ভাতা (৩১১১৩২৫) (৳)'
+                                      : 'নববর্ষ ভাতা ২০% (৩১১১৩৩৫) (৳)'}
+                                  </th>
+                                )}
+                              </tr>
+                            </thead>
+                            <tbody className="divide-y divide-slate-100 tabular-nums">
+                              {computedSalaryBreakdown.chosen.map((emp) => {
+                                const { basic, houseRent, hrRatio } = getPayMasterBasicAndHr(emp);
+                                const hrPctText =
+                                  hrRatio > 0 ? ` (${toBnDigits(Math.round(hrRatio * 100))}%)` : '';
+                                const specDefault =
+                                  salarySubType === 'festival' ? basic : k2(basic * 0.2);
+                                const arrBVal =
+                                  arrearEmpBasic[emp.id] !== undefined
+                                    ? arrearEmpBasic[emp.id]
+                                    : String(basic);
+                                const arrHrVal =
+                                  arrearEmpHouseRent[emp.id] !== undefined
+                                    ? arrearEmpHouseRent[emp.id]
+                                    : String(houseRent);
+                                const rowArrearTotal = k2(accNum(arrBVal) + accNum(arrHrVal));
+                                return (
+                                  <tr key={emp.id}>
+                                    <td className="py-1.5 px-2">
+                                      <div className="font-bold text-slate-900">{emp.name}</div>
+                                      {emp.desig && (
+                                        <div className="text-[10.5px] text-slate-500">{emp.desig}</div>
+                                      )}
+                                    </td>
+                                    <td className="py-1.5 px-2 text-right font-semibold text-slate-700">
+                                      {formatInrZeroBn(basic)}
+                                    </td>
+                                    {salarySubType === 'arrear' ? (
+                                      <>
+                                        <td className="py-1.5 px-2 text-right text-slate-600">
+                                          {formatInrZeroBn(houseRent)}
+                                          <span className="text-[10px] text-slate-500">{hrPctText}</span>
+                                        </td>
+                                        <td className="py-1.5 px-2 text-right">
+                                          <input
+                                            type="text"
+                                            inputMode="decimal"
+                                            value={arrBVal}
+                                            onChange={(e) => {
+                                              const val = e.target.value;
+                                              const numB = Math.max(0, accNum(val));
+                                              const calcHr = k2(numB * hrRatio);
+                                              setArrearEmpBasic((prev) => ({ ...prev, [emp.id]: val }));
+                                              setArrearEmpHouseRent((prev) => ({
+                                                ...prev,
+                                                [emp.id]: val.trim() === '' ? '' : String(calcHr),
+                                              }));
+                                            }}
+                                            placeholder={String(basic)}
+                                            className="w-28 rounded-lg border border-sky-300 bg-sky-50/30 px-2 py-1 text-right font-bold text-slate-900"
+                                          />
+                                        </td>
+                                        <td className="py-1.5 px-2 text-right">
+                                          <input
+                                            type="text"
+                                            inputMode="decimal"
+                                            value={arrHrVal}
+                                            onChange={(e) =>
+                                              setArrearEmpHouseRent((prev) => ({
+                                                ...prev,
+                                                [emp.id]: e.target.value,
+                                              }))
+                                            }
+                                            placeholder={String(houseRent)}
+                                            className="w-28 rounded-lg border border-slate-300 bg-white px-2 py-1 text-right font-bold text-slate-900"
+                                          />
+                                        </td>
+                                        <td className="py-1.5 px-2 text-right font-extrabold text-[#E2136E]">
+                                          {formatInrZeroBn(rowArrearTotal)}
+                                        </td>
+                                      </>
+                                    ) : (
+                                      <td className="py-1.5 px-2 text-right">
+                                        <input
+                                          type="text"
+                                          inputMode="decimal"
+                                          value={
+                                            specialEmpAmts[emp.id] !== undefined
+                                              ? specialEmpAmts[emp.id]
+                                              : String(specDefault)
+                                          }
+                                          onChange={(e) =>
+                                            setSpecialEmpAmts((prev) => ({
+                                              ...prev,
+                                              [emp.id]: e.target.value,
+                                            }))
+                                          }
+                                          className="w-32 rounded-lg border border-[#E2136E]/50 bg-rose-50/30 px-2 py-1 text-right font-bold text-slate-900"
+                                        />
+                                      </td>
+                                    )}
+                                  </tr>
+                                );
+                              })}
+                            </tbody>
+                          </table>
+                        </div>
+                      </div>
+                    )}
+
+                    {/* Sector-wise breakdown from chosen staff (Regular Salary editable by code, or read-only summary for others) */}
+                    {computedSalaryBreakdown.list.length > 0 && salarySubType === 'regular' && (
                       <div className="rounded-xl border border-slate-200 bg-white p-3 space-y-2.5">
                         <div className="flex flex-wrap items-center justify-between gap-2">
                           <span className="font-bold text-slate-900">
@@ -1186,17 +1919,176 @@ export const AccountsWorkspaceView: React.FC<AccountsWorkspaceViewProps> = ({
                       </div>
                     )}
 
+                    {computedSalaryBreakdown.list.length > 0 && salarySubType !== 'regular' && (
+                      <div className="rounded-xl border border-slate-200 bg-white px-3 py-2.5 flex flex-wrap items-center justify-between gap-2">
+                        <span className="font-bold text-slate-800">অর্থনৈতিক খাতভিত্তিক যোগফল:</span>
+                        <div className="flex flex-wrap items-center gap-2 tabular-nums">
+                          {computedSalaryBreakdown.list.map((sb) => (
+                            <span
+                              key={sb.code}
+                              className="rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1 text-[11px] font-bold text-slate-800"
+                            >
+                              {toBnDigits(sb.code)} ({sb.name}):{' '}
+                              <span className="text-[#E2136E]">{formatInrZeroBn(sb.amt)}</span>
+                            </span>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+
+                    {/* Per-Employee Net Salary, Deductions & 10 Taka Stamp */}
+                    {computedSalaryBreakdown.employeeEntries.length > 0 && (
+                      <div className="rounded-xl border border-emerald-200 bg-white p-3 space-y-2.5">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span className="font-bold text-slate-900">
+                            কর্মকর্তা/কর্মচারী নামভিত্তিক নিট উত্তোলন (কর্তন ও প্রতি জনে ১০৳ স্ট্যাম্প সমন্বয়)
+                          </span>
+                          <span className="text-[11px] font-bold text-emerald-800 tabular-nums">
+                            মোট নিট উত্তোলন: {formatInrZeroBn(computedSalaryBreakdown.totalNet)}
+                          </span>
+                        </div>
+                        <div className="overflow-x-auto">
+                          <table className="w-full text-[11.5px] border-collapse">
+                            <thead>
+                              <tr className="border-b border-slate-200 bg-slate-50 text-slate-700">
+                                <th className="py-1.5 px-2 text-left">কর্মকর্তা / কর্মচারীর নাম</th>
+                                <th className="py-1.5 px-2 text-right">মোট টাকা</th>
+                                <th className="py-1.5 px-2 text-right">ডিডাক্ট/কর্তন (৳)</th>
+                                <th className="py-1.5 px-2 text-left">কর্তনের বিবরণ</th>
+                                <th className="py-1.5 px-2 text-right">স্ট্যাম্প (৳)</th>
+                                <th className="py-1.5 px-2 text-right">নিট উত্তোলন</th>
+                              </tr>
+                            </thead>
+                            <tbody className="divide-y divide-slate-100 tabular-nums">
+                              {computedSalaryBreakdown.employeeEntries.map((emp) => {
+                                const key = emp.empId || emp.name;
+                                return (
+                                  <tr key={key}>
+                                    <td className="py-1.5 px-2">
+                                      <div className="font-bold text-slate-900">{emp.name}</div>
+                                      {emp.desig && (
+                                        <div className="text-[10.5px] text-slate-500">{emp.desig}</div>
+                                      )}
+                                    </td>
+                                    <td className="py-1.5 px-2 text-right font-semibold">
+                                      {formatInrZeroBn(emp.gross)}
+                                    </td>
+                                    <td className="py-1.5 px-2 text-right">
+                                      <input
+                                        type="text"
+                                        inputMode="decimal"
+                                        value={salaryEmpDeds[key] ?? ''}
+                                        onChange={(e) =>
+                                          setSalaryEmpDeds((prev) => ({
+                                            ...prev,
+                                            [key]: e.target.value,
+                                          }))
+                                        }
+                                        placeholder="০"
+                                        className="w-24 rounded-lg border border-slate-300 bg-white px-2 py-1 text-right font-bold"
+                                      />
+                                    </td>
+                                    <td className="py-1.5 px-2">
+                                      <input
+                                        type="text"
+                                        value={salaryEmpDedNotes[key] ?? ''}
+                                        onChange={(e) =>
+                                          setSalaryEmpDedNotes((prev) => ({
+                                            ...prev,
+                                            [key]: e.target.value,
+                                          }))
+                                        }
+                                        placeholder="যেমন: জিপিএফ/আয়কর"
+                                        className="w-28 rounded-lg border border-slate-300 bg-white px-2 py-1 text-[11px]"
+                                      />
+                                    </td>
+                                    <td className="py-1.5 px-2 text-right">
+                                      <input
+                                        type="text"
+                                        inputMode="decimal"
+                                        value={
+                                          salaryEmpStamps[key] !== undefined
+                                            ? salaryEmpStamps[key]
+                                            : salarySubType === 'regular' ||
+                                                accNum(salaryEmpDeds[key] ?? '') > 0
+                                              ? '0'
+                                              : emp.gross >= 400
+                                                ? '10'
+                                                : '0'
+                                        }
+                                        onChange={(e) =>
+                                          setSalaryEmpStamps((prev) => ({
+                                            ...prev,
+                                            [key]: e.target.value,
+                                          }))
+                                        }
+                                        className="w-16 rounded-lg border border-amber-300 bg-amber-50/40 px-2 py-1 text-right font-bold text-amber-900"
+                                      />
+                                    </td>
+                                    <td className="py-1.5 px-2 text-right font-extrabold text-emerald-800">
+                                      {formatInrZeroBn(emp.net)}
+                                    </td>
+                                  </tr>
+                                );
+                              })}
+                              <tr className="bg-slate-50 font-bold">
+                                <td className="py-1.5 px-2 text-right">সর্বমোট =</td>
+                                <td className="py-1.5 px-2 text-right">
+                                  {formatInrZeroBn(computedSalaryBreakdown.totalAmt)}
+                                </td>
+                                <td className="py-1.5 px-2 text-right text-rose-700">
+                                  {formatInrZeroBn(computedSalaryBreakdown.totalDed)}
+                                </td>
+                                <td />
+                                <td className="py-1.5 px-2 text-right text-amber-900">
+                                  {formatInrZeroBn(computedSalaryBreakdown.totalStamp)}
+                                </td>
+                                <td className="py-1.5 px-2 text-right text-emerald-800">
+                                  {formatInrZeroBn(computedSalaryBreakdown.totalNet)}
+                                </td>
+                              </tr>
+                            </tbody>
+                          </table>
+                        </div>
+                      </div>
+                    )}
+
                     {/* Salary Bill Metadata & Submit */}
-                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3">
+                      <div>
+                        <label className="block font-bold text-slate-700 mb-1">
+                          সংশ্লিষ্ট মাস *
+                        </label>
+                        <select
+                          value={salaryMonth}
+                          onChange={(e) => {
+                            const nextM = e.target.value;
+                            setSalaryMonth(nextM);
+                            if (
+                              !salaryBillTitle.trim() ||
+                              salaryBillTitle.includes('মাসের ')
+                            ) {
+                              setSalaryBillTitle(defaultTitleForSalarySubType(salarySubType, nextM));
+                            }
+                          }}
+                          className="w-full min-h-[40px] rounded-xl border border-slate-300 bg-white px-3 py-1.5 font-bold text-[#E2136E]"
+                        >
+                          {ACCOUNTS_MONTHS.map((m) => (
+                            <option key={m} value={m}>
+                              {m}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
                       <div className="sm:col-span-2">
                         <label className="block font-bold text-slate-700 mb-1">
-                          বেতন বিলের বিবরণ / মাস *
+                          বিলের বিবরণ *
                         </label>
                         <input
                           type="text"
                           value={salaryBillTitle}
                           onChange={(e) => setSalaryBillTitle(e.target.value)}
-                          placeholder="যেমন: নভেম্বর ২০২৬ মাসের বেতন-ভাতাদি বিল"
+                          placeholder="যেমন: নভেম্বর মাসের বেতন-ভাতাদি / উৎসব ভাতা বিল"
                           className="w-full min-h-[40px] rounded-xl border border-slate-300 bg-white px-3 py-1.5 font-bold"
                         />
                       </div>
@@ -1217,14 +2109,14 @@ export const AccountsWorkspaceView: React.FC<AccountsWorkspaceViewProps> = ({
                           দাখিলের তারিখ (ঐচ্ছিক)
                         </label>
                         <input
-                          type="text"
-                          value={salaryVoucherDate}
+                          type="date"
+                          value={toHtmlDateInputValue(salaryVoucherDate)}
+                          onClick={(e) => triggerDatePicker(e.currentTarget)}
                           onChange={(e) => setSalaryVoucherDate(e.target.value)}
-                          placeholder="যেমন: ২৫/১১/২০২৬"
-                          className="w-full min-h-[40px] rounded-xl border border-slate-300 bg-white px-3 py-1.5"
+                          className="w-full min-h-[40px] rounded-xl border border-slate-300 bg-white px-3 py-1.5 cursor-pointer"
                         />
                       </div>
-                      <div className="sm:col-span-2 lg:col-span-4">
+                      <div className="sm:col-span-2 lg:col-span-5">
                         <label className="block font-bold text-slate-700 mb-1">
                           প্রাপক / মন্তব্য
                         </label>
@@ -1244,15 +2136,22 @@ export const AccountsWorkspaceView: React.FC<AccountsWorkspaceViewProps> = ({
                         <strong className="text-[#E2136E]">
                           {formatInrZeroBn(computedSalaryBreakdown.totalAmt)}
                         </strong>
+                        {computedSalaryBreakdown.totalDed > 0
+                          ? ` − কর্তন ${formatInrZeroBn(computedSalaryBreakdown.totalDed)}`
+                          : ''}
+                        {' '}− স্ট্যাম্প {formatInrZeroBn(computedSalaryBreakdown.totalStamp)} = নিট{' '}
+                        <strong className="text-emerald-800">
+                          {formatInrZeroBn(computedSalaryBreakdown.totalNet)}
+                        </strong>
                       </span>
                       <div className="flex items-center gap-2">
                         {editingSalaryBillId && (
                           <button
                             type="button"
-                            onClick={() => openSalaryBillPanel()}
+                            onClick={() => openSalaryBillPanel(salarySubType)}
                             className="min-h-[40px] rounded-xl border border-slate-300 bg-white px-3.5 py-2 font-bold text-slate-700 cursor-pointer"
                           >
-                            নতুন বেতন বিল
+                            নতুন বিল
                           </button>
                         )}
                         <button
@@ -1262,8 +2161,14 @@ export const AccountsWorkspaceView: React.FC<AccountsWorkspaceViewProps> = ({
                           <Save className="h-4 w-4" />
                           <span>
                             {editingSalaryBillId
-                              ? 'বেতন বিল আপডেট করুন'
-                              : 'বেতন বিল জমা নিন (বিল উত্তোলনে পাঠান)'}
+                              ? 'বিল আপডেট করুন'
+                              : salarySubType === 'festival'
+                                ? 'উৎসব ভাতা বিল জমা নিন'
+                                : salarySubType === 'nababarsha'
+                                  ? 'নববর্ষ ভাতা বিল জমা নিন'
+                                  : salarySubType === 'arrear'
+                                    ? 'বকেয়া বেতন বিল জমা নিন'
+                                    : 'বেতন বিল জমা নিন (বিল উত্তোলনে পাঠান)'}
                           </span>
                         </button>
                       </div>
@@ -1272,21 +2177,29 @@ export const AccountsWorkspaceView: React.FC<AccountsWorkspaceViewProps> = ({
                 )}
               </form>
 
-              {/* Saved Salary Bills List */}
+              {/* Saved Salary / Allowance / Arrear Bills List */}
               <div className="rounded-2xl border border-slate-200 bg-white p-4 space-y-2.5 text-xs">
                 <div className="flex items-center justify-between gap-2">
                   <h4 className="text-sm font-bold text-slate-900">
-                    জমাকৃত বেতন বিল ({toBnDigits(fySalaryBills.length)}টি)
+                    জমাকৃত বেতন ও ভাতাদি বিল ({toBnDigits(fySalaryBills.length)}টি)
                   </h4>
                 </div>
                 {fySalaryBills.length === 0 ? (
                   <p className="text-slate-500 py-4 text-center">
-                    এই অর্থবছরে এখনো কোনো বেতন বিল জমা নেওয়া হয়নি।
+                    এই অর্থবছরে এখনো কোনো বেতন বা ভাতাদি বিল জমা নেওয়া হয়নি।
                   </p>
                 ) : (
                   <div className="space-y-2">
                     {fySalaryBills.map((sb) => {
                       const sbTotal = calcBillTotals(sb, 0).g;
+                      const subTypeBadge =
+                        sb.salarySubType === 'festival'
+                          ? 'উৎসব ভাতা'
+                          : sb.salarySubType === 'nababarsha'
+                            ? 'নববর্ষ ভাতা'
+                            : sb.salarySubType === 'arrear'
+                              ? 'বকেয়া বেতন'
+                              : '';
                       return (
                         <div
                           key={sb.id}
@@ -1295,6 +2208,11 @@ export const AccountsWorkspaceView: React.FC<AccountsWorkspaceViewProps> = ({
                           <div className="min-w-0">
                             <div className="font-bold text-slate-900 flex flex-wrap items-center gap-2">
                               <span>{sb.title || 'বেতন-ভাতাদি বিল'}</span>
+                              {subTypeBadge && (
+                                <span className="inline-flex items-center rounded-md bg-indigo-50 border border-indigo-200 px-2 py-0.5 text-[10.5px] font-bold text-indigo-800">
+                                  {subTypeBadge}
+                                </span>
+                              )}
                               {sb.withdrawn ? (
                                 <span className="inline-flex items-center gap-1 rounded-md bg-emerald-50 border border-emerald-200 px-2 py-0.5 text-[10.5px] font-bold text-emerald-800">
                                   উত্তোলিত · টোকেন {toBnDigits(sb.token || '-')}
@@ -1308,10 +2226,29 @@ export const AccountsWorkspaceView: React.FC<AccountsWorkspaceViewProps> = ({
                             </div>
                             <div className="text-[11px] text-slate-600 mt-0.5 tabular-nums">
                               {sb.voucher ? `ভাউচার: ${toBnDigits(sb.voucher)} · ` : ''}
-                              {sb.voucherDate ? `${toBnDigits(sb.voucherDate)} · ` : ''}
+                              {sb.voucherDate
+                                ? `${toBnDigits(normalizeAccountsDateStr(sb.voucherDate))} · `
+                                : ''}
                               মোট: <strong className="text-[#E2136E]">{formatInrZeroBn(sbTotal)}</strong>
                               {sb.payee ? ` · ${sb.payee}` : ''}
                             </div>
+                            {(() => {
+                              const bd = resolveBillSalaryBreakdown(sb, accounts.sectors);
+                              if (bd.length === 0) return null;
+                              return (
+                                <div className="text-[10.5px] text-slate-600 mt-1 flex flex-wrap gap-1.5 tabular-nums">
+                                  {bd.map((row) => (
+                                    <span
+                                      key={row.code}
+                                      className="rounded-md border border-slate-200 bg-white px-1.5 py-0.5"
+                                    >
+                                      {toBnDigits(row.code)} ({row.name}):{' '}
+                                      <strong className="text-slate-800">{formatInrZeroBn(row.amt)}</strong>
+                                    </span>
+                                  ))}
+                                </div>
+                              );
+                            })()}
                           </div>
                           <div className="flex items-center gap-1.5 shrink-0">
                             {!sb.withdrawn && (
@@ -1331,14 +2268,36 @@ export const AccountsWorkspaceView: React.FC<AccountsWorkspaceViewProps> = ({
                             >
                               <Edit3 className="h-3.5 w-3.5" />
                             </button>
-                            <button
-                              type="button"
-                              onClick={() => handleActionResult(onDeleteBill(sb.id))}
-                              className="rounded-lg border border-rose-200 bg-rose-50 hover:bg-rose-100 p-1.5 text-rose-700 cursor-pointer"
-                              title="মুছুন"
-                            >
-                              <Trash2 className="h-3.5 w-3.5" />
-                            </button>
+                            {confirmSalaryDelId === sb.id ? (
+                              <div className="inline-flex items-center gap-1 rounded-lg border border-rose-300 bg-rose-50 px-1.5 py-0.5">
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    handleActionResult(onDeleteBill(sb.id));
+                                    setConfirmSalaryDelId(null);
+                                  }}
+                                  className="rounded bg-rose-700 px-2 py-0.5 text-[10.5px] font-bold text-white cursor-pointer whitespace-nowrap"
+                                >
+                                  নিশ্চিত মুছুন
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setConfirmSalaryDelId(null)}
+                                  className="rounded border border-slate-300 bg-white px-1.5 py-0.5 text-[10.5px] font-bold text-slate-700 cursor-pointer"
+                                >
+                                  না
+                                </button>
+                              </div>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() => setConfirmSalaryDelId(sb.id)}
+                                className="rounded-lg border border-rose-200 bg-rose-50 hover:bg-rose-100 p-1.5 text-rose-700 cursor-pointer"
+                                title="মুছুন"
+                              >
+                                <Trash2 className="h-3.5 w-3.5" />
+                              </button>
+                            )}
                           </div>
                         </div>
                       );
@@ -1408,7 +2367,7 @@ export const AccountsWorkspaceView: React.FC<AccountsWorkspaceViewProps> = ({
               )}
 
               {/* Fields on top -> Live TR-21 Form right below */}
-              {selectedBillCode && (
+              {selectedBillCode ? (
                 <AccountsTr21BillView
                   db={db}
                   fy={normFy}
@@ -1417,7 +2376,11 @@ export const AccountsWorkspaceView: React.FC<AccountsWorkspaceViewProps> = ({
                   onDeleteBill={onDeleteBill}
                   onNotify={notify}
                 />
-              )}
+              ) : allocatedSectors.length > 0 ? (
+                <div className="no-print rounded-2xl border border-dashed border-slate-300 bg-slate-50/70 py-6 px-4 text-center text-xs text-slate-600">
+                  বিল এন্ট্রি করার জন্য উপরের যেকোনো একটি অর্থনৈতিক খাত নির্বাচন করুন, অথবা বেতন/ভাতাদি বিলের জন্য উপরের <strong>“বেতন বিল” / “উৎসব ভাতা” / “নববর্ষ ভাতা” / “বকেয়া বেতন”</strong> বাটনে ক্লিক করুন।
+                </div>
+              ) : null}
             </>
           )}
         </div>
@@ -1431,6 +2394,7 @@ export const AccountsWorkspaceView: React.FC<AccountsWorkspaceViewProps> = ({
           db={db}
           fy={normFy}
           onSaveBill={onSaveBill}
+          onDeleteBill={onDeleteBill}
           onNotify={notify}
         />
       )}
@@ -1454,6 +2418,13 @@ export const AccountsWorkspaceView: React.FC<AccountsWorkspaceViewProps> = ({
               </div>
               {activeRegisterTarget === 'reg2' ? (
                 <Reg2View
+                  db={db}
+                  fy={normFy}
+                  onSaveNotesPrefix={onSaveNotesPrefix}
+                  onNotify={notify}
+                />
+              ) : activeRegisterTarget === 'cashbook' ? (
+                <AccountsCashBookView
                   db={db}
                   fy={normFy}
                   onSaveNotesPrefix={onSaveNotesPrefix}
@@ -1488,37 +2459,66 @@ export const AccountsWorkspaceView: React.FC<AccountsWorkspaceViewProps> = ({
                   </span>
                 </button>
 
-                {accounts.sectors.map((s) => {
-                  const cleanCode = bnToEnDigits(s.code).trim();
-                  const t = reg2Totals[cleanCode] || { a: 0, b: 0 };
-                  const graphic = getSectorGraphic(cleanCode, s.name);
-                  const SIcon = graphic.icon;
-                  return (
-                    <button
-                      key={cleanCode}
-                      type="button"
-                      onClick={() => setActiveRegisterTarget(cleanCode)}
-                      className="group flex flex-col items-center text-center gap-1.5 p-2 rounded-2xl hover:bg-rose-50/60 transition-colors cursor-pointer min-h-[110px]"
-                    >
-                      <span
-                        className={`h-14 w-14 sm:h-16 sm:w-16 rounded-full border flex items-center justify-center shadow-xs group-hover:scale-105 transition-transform ${graphic.tone}`}
+                <button
+                  type="button"
+                  onClick={() => setActiveRegisterTarget('cashbook')}
+                  className="group flex flex-col items-center text-center gap-1.5 p-2 rounded-2xl hover:bg-rose-50/60 transition-colors cursor-pointer min-h-[110px]"
+                >
+                  <span className="h-14 w-14 sm:h-16 sm:w-16 rounded-full border border-emerald-700 bg-emerald-700 text-white flex items-center justify-center shadow-xs group-hover:scale-105 transition-transform">
+                    <BookOpen className="h-6 w-6 sm:h-7 sm:w-7" />
+                  </span>
+                  <span className="text-xs font-bold text-slate-900 leading-snug">
+                    ক্যাশ বহি (৩৭৬)
+                  </span>
+                  <span className="text-[10.5px] font-semibold text-slate-600 leading-tight">
+                    অফিসার ক্যাশ বই
+                  </span>
+                </button>
+
+                {[...accounts.sectors]
+                  .map((s, origIdx) => {
+                    const cleanCode = bnToEnDigits(s.code).trim();
+                    const t = reg2Totals[cleanCode] || { a: 0, b: 0 };
+                    const hasRows = accounts.reg1.some(
+                      (r) =>
+                        bnToEnDigits(r.fy).trim() === normFy &&
+                        bnToEnDigits(r.code).trim() === cleanCode
+                    );
+                    const priority = t.a > 0 ? 0 : t.b > 0 || hasRows ? 1 : 2;
+                    return { s, cleanCode, t, priority, origIdx };
+                  })
+                  .sort((x, y) =>
+                    x.priority !== y.priority ? x.priority - y.priority : x.origIdx - y.origIdx
+                  )
+                  .map(({ s, cleanCode, t }) => {
+                    const graphic = getSectorGraphic(cleanCode, s.name);
+                    const SIcon = graphic.icon;
+                    return (
+                      <button
+                        key={cleanCode}
+                        type="button"
+                        onClick={() => setActiveRegisterTarget(cleanCode)}
+                        className="group flex flex-col items-center text-center gap-1.5 p-2 rounded-2xl hover:bg-rose-50/60 transition-colors cursor-pointer min-h-[110px]"
                       >
-                        <SIcon className="h-6 w-6 sm:h-7 sm:w-7" />
-                      </span>
-                      <span className="text-xs font-bold text-slate-900 leading-snug line-clamp-2">
-                        {s.name}
-                      </span>
-                      <span className="text-[10.5px] font-bold text-[#E2136E] tabular-nums leading-none">
-                        রেজি-১ · {toBnDigits(cleanCode)}
-                      </span>
-                      {t.a > 0 && (
-                        <span className="text-[10px] font-semibold text-slate-600 tabular-nums leading-tight">
-                          বরাদ্দ: {formatInrZeroBn(t.a)}
+                        <span
+                          className={`h-14 w-14 sm:h-16 sm:w-16 rounded-full border flex items-center justify-center shadow-xs group-hover:scale-105 transition-transform ${graphic.tone}`}
+                        >
+                          <SIcon className="h-6 w-6 sm:h-7 sm:w-7" />
                         </span>
-                      )}
-                    </button>
-                  );
-                })}
+                        <span className="text-xs font-bold text-slate-900 leading-snug line-clamp-2">
+                          {s.name}
+                        </span>
+                        <span className="text-[10.5px] font-bold text-[#E2136E] tabular-nums leading-none">
+                          রেজি-১ · {toBnDigits(cleanCode)}
+                        </span>
+                        {t.a > 0 && (
+                          <span className="text-[10px] font-semibold text-slate-600 tabular-nums leading-tight">
+                            বরাদ্দ: {formatInrZeroBn(t.a)}
+                          </span>
+                        )}
+                      </button>
+                    );
+                  })}
               </div>
             </div>
           )}
@@ -1599,6 +2599,7 @@ export const AccountsWorkspaceView: React.FC<AccountsWorkspaceViewProps> = ({
               db={db}
               fy={normFy}
               onSaveNotesPrefix={onSaveNotesPrefix}
+              onChangeFy={setSelectedFy}
               onNotify={notify}
             />
           )}
@@ -1608,6 +2609,7 @@ export const AccountsWorkspaceView: React.FC<AccountsWorkspaceViewProps> = ({
               db={db}
               fy={normFy}
               onSaveNotesPrefix={onSaveNotesPrefix}
+              onChangeFy={setSelectedFy}
               onNotify={notify}
             />
           )}
@@ -1619,7 +2621,7 @@ export const AccountsWorkspaceView: React.FC<AccountsWorkspaceViewProps> = ({
          ==================================================================== */}
       {tab === 'reports' && (
         <div className="space-y-4">
-          <div className="no-print grid grid-cols-3 gap-y-3 gap-x-2.5 max-w-xl">
+          <div className="no-print grid grid-cols-2 sm:grid-cols-4 gap-y-3 gap-x-2.5 max-w-2xl">
             {(
               [
                 {
@@ -1639,6 +2641,12 @@ export const AccountsWorkspaceView: React.FC<AccountsWorkspaceViewProps> = ({
                   label: 'সমর্পণ',
                   icon: Calculator,
                   tone: 'bg-emerald-50 text-emerald-700 border-emerald-200',
+                },
+                {
+                  key: 'cashbook',
+                  label: 'অফিসার ক্যাশ বই (৩৭৬)',
+                  icon: BookOpen,
+                  tone: 'bg-sky-50 text-sky-700 border-sky-200',
                 },
               ] as const
             ).map((r) => {
@@ -1674,6 +2682,8 @@ export const AccountsWorkspaceView: React.FC<AccountsWorkspaceViewProps> = ({
               fy={normFy}
               allowContentEdit={false}
               onSaveNotesPrefix={onSaveNotesPrefix}
+              onSaveProcRatesForFy={onSaveProcRatesForFy}
+              onChangeFy={setSelectedFy}
               onNotify={notify}
             />
           )}
@@ -1691,6 +2701,14 @@ export const AccountsWorkspaceView: React.FC<AccountsWorkspaceViewProps> = ({
               db={db}
               fy={normFy}
               allowContentEdit={false}
+              onSaveNotesPrefix={onSaveNotesPrefix}
+              onNotify={notify}
+            />
+          )}
+          {activeReport === 'cashbook' && (
+            <AccountsCashBookView
+              db={db}
+              fy={normFy}
               onSaveNotesPrefix={onSaveNotesPrefix}
               onNotify={notify}
             />
@@ -1854,6 +2872,161 @@ export const AccountsWorkspaceView: React.FC<AccountsWorkspaceViewProps> = ({
                 </div>
               </div>
 
+              {onUpdateOfficer && (
+                <div className="rounded-2xl border border-indigo-200 bg-indigo-50/30 p-4 space-y-3 text-xs">
+                  <h3 className="text-sm font-bold text-slate-900">
+                    রিপোর্ট ও টেবিলের ফন্ট সাইজ (ছোট / বড় করুন)
+                  </h3>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div className="rounded-xl border border-indigo-200 bg-white p-3 space-y-2">
+                      <div className="flex items-center justify-between">
+                        <span className="font-bold text-slate-800">রিপোর্টের ফন্ট সাইজ</span>
+                        <span className="font-extrabold text-indigo-700 tabular-nums">
+                          {toBnDigits(db.officer.reportFontScale ?? 100)}%
+                        </span>
+                      </div>
+                      <div className="flex flex-wrap gap-1.5">
+                        {[80, 90, 100, 110, 125].map((val) => {
+                          const active = (db.officer.reportFontScale ?? 100) === val;
+                          return (
+                            <button
+                              key={val}
+                              type="button"
+                              onClick={() => onUpdateOfficer({ reportFontScale: val })}
+                              className={`rounded-lg px-2.5 py-1 text-[11px] font-bold border cursor-pointer ${
+                                active
+                                  ? 'bg-indigo-600 text-white border-indigo-600'
+                                  : 'bg-white text-slate-700 border-slate-300 hover:bg-indigo-50'
+                              }`}
+                            >
+                              {toBnDigits(val)}%
+                            </button>
+                          );
+                        })}
+                      </div>
+                      <input
+                        type="range"
+                        min={70}
+                        max={145}
+                        step={2}
+                        value={db.officer.reportFontScale ?? 100}
+                        onChange={(e) =>
+                          onUpdateOfficer({ reportFontScale: Number(e.target.value) })
+                        }
+                        className="w-full accent-indigo-600 cursor-pointer"
+                      />
+                    </div>
+
+                    <div className="rounded-xl border border-emerald-200 bg-white p-3 space-y-2">
+                      <div className="flex items-center justify-between">
+                        <span className="font-bold text-slate-800">টেবিলের ফন্ট সাইজ</span>
+                        <span className="font-extrabold text-emerald-700 tabular-nums">
+                          {toBnDigits(db.officer.tableFontScale ?? 100)}%
+                        </span>
+                      </div>
+                      <div className="flex flex-wrap gap-1.5">
+                        {[80, 90, 100, 110, 125].map((val) => {
+                          const active = (db.officer.tableFontScale ?? 100) === val;
+                          return (
+                            <button
+                              key={val}
+                              type="button"
+                              onClick={() => onUpdateOfficer({ tableFontScale: val })}
+                              className={`rounded-lg px-2.5 py-1 text-[11px] font-bold border cursor-pointer ${
+                                active
+                                  ? 'bg-emerald-600 text-white border-emerald-600'
+                                  : 'bg-white text-slate-700 border-slate-300 hover:bg-emerald-50'
+                              }`}
+                            >
+                              {toBnDigits(val)}%
+                            </button>
+                          );
+                        })}
+                      </div>
+                      <input
+                        type="range"
+                        min={70}
+                        max={145}
+                        step={2}
+                        value={db.officer.tableFontScale ?? 100}
+                        onChange={(e) =>
+                          onUpdateOfficer({ tableFontScale: Number(e.target.value) })
+                        }
+                        className="w-full accent-emerald-600 cursor-pointer"
+                      />
+                    </div>
+
+                    <div className="sm:col-span-2 rounded-xl border border-rose-200 bg-white p-3 space-y-2">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="font-bold text-slate-800">
+                          মাসিক প্রকৃত ব্যয়ের হিসাব বিবরণী — ফন্ট সাইজ (টেবিল ও বাইরের সব লেখা)
+                        </span>
+                        <div className="flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              onUpdateOfficer({
+                                mexpFontSize: Math.max(8, Number((db.officer.mexpFontSize ?? 12) - 0.5)),
+                              })
+                            }
+                            className="h-7 w-7 rounded-lg border border-slate-300 bg-slate-50 hover:bg-slate-100 font-bold text-slate-800 cursor-pointer"
+                            aria-label="ফন্ট সাইজ কমান"
+                          >
+                            −
+                          </button>
+                          <span className="min-w-[36px] text-center font-extrabold text-[#E2136E] tabular-nums">
+                            {toBnDigits(db.officer.mexpFontSize ?? 12)}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              onUpdateOfficer({
+                                mexpFontSize: Math.min(20, Number((db.officer.mexpFontSize ?? 12) + 0.5)),
+                              })
+                            }
+                            className="h-7 w-7 rounded-lg border border-slate-300 bg-slate-50 hover:bg-slate-100 font-bold text-slate-800 cursor-pointer"
+                            aria-label="ফন্ট সাইজ বাড়ান"
+                          >
+                            +
+                          </button>
+                        </div>
+                      </div>
+                      <div className="flex flex-wrap gap-1.5">
+                        {[9, 10, 11, 12, 13, 14, 16, 18].map((sz) => {
+                          const active = (db.officer.mexpFontSize ?? 12) === sz;
+                          return (
+                            <button
+                              key={sz}
+                              type="button"
+                              onClick={() => onUpdateOfficer({ mexpFontSize: sz })}
+                              className={`rounded-lg px-2.5 py-1 text-[11px] font-bold border cursor-pointer ${
+                                active
+                                  ? 'bg-[#E2136E] text-white border-[#E2136E]'
+                                  : 'bg-white text-slate-700 border-slate-300 hover:bg-rose-50'
+                              }`}
+                            >
+                              {toBnDigits(sz)}
+                            </button>
+                          );
+                        })}
+                      </div>
+                      <input
+                        type="range"
+                        min={8}
+                        max={20}
+                        step={0.5}
+                        value={db.officer.mexpFontSize ?? 12}
+                        onChange={(e) =>
+                          onUpdateOfficer({ mexpFontSize: Number(e.target.value) })
+                        }
+                        className="w-full accent-[#E2136E] cursor-pointer"
+                        aria-label="মাসিক প্রকৃত ব্যয়ের হিসাব বিবরণী ফন্ট সাইজ স্লাইডার"
+                      />
+                    </div>
+                  </div>
+                </div>
+              )}
+
               {/* Procurement Prices Per Fiscal Year (Strict Settings Only) */}
               <div className="rounded-2xl border border-amber-200 bg-amber-50/30 p-4 space-y-3 text-xs">
                 <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1955,6 +3128,8 @@ export const AccountsWorkspaceView: React.FC<AccountsWorkspaceViewProps> = ({
                   fy={normFy}
                   allowContentEdit
                   onSaveNotesPrefix={onSaveNotesPrefix}
+                  onSaveProcRatesForFy={onSaveProcRatesForFy}
+                  onChangeFy={setSelectedFy}
                   onNotify={notify}
                 />
               )}

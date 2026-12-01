@@ -91,6 +91,25 @@ export function formatBnDate(isoOrRaw: string | null | undefined): string {
   return toBnDigits(s);
 }
 
+export function formatBnShortDate(isoOrRaw: string | null | undefined): string {
+  const s = bnToEnDigits(String(isoOrRaw || '')).trim();
+  if (!s) return '';
+  const mIso = s.match(/^(\d{4})-(\d{1,2})-(\d{1,2})/);
+  if (mIso) {
+    return toBnDigits(
+      `${mIso[3].padStart(2, '0')}/${mIso[2].padStart(2, '0')}/${mIso[1].slice(-2)}`
+    );
+  }
+  const mDmy = s.match(/^(\d{1,2})[/-](\d{1,2})[/-](\d{4}|\d{2})/);
+  if (mDmy) {
+    return toBnDigits(
+      `${mDmy[1].padStart(2, '0')}/${mDmy[2].padStart(2, '0')}/${mDmy[3].slice(-2)}`
+    );
+  }
+  const full = formatBnDate(isoOrRaw);
+  return full.replace(/([/-])[০-৯]{2}([০-৯]{2})\b/, '$1$2');
+}
+
 export function parseMonthYear(dateStr: string, preferMdy = false): { year: number; month: number } | null {
   const s = bnToEnDigits(String(dateStr || '')).trim();
   if (/^\d{5}(?:\.\d+)?$/.test(s)) {
@@ -109,11 +128,14 @@ export function parseMonthYear(dateStr: string, preferMdy = false): { year: numb
     const mon = Number(mIso[2]);
     if (mon >= 1 && mon <= 12) return { year: yr, month: mon - 1 };
   }
-  const mDmy = s.match(/^(\d{1,2})([/-])(\d{1,2})\2(\d{4})(?:$|[^\d])/);
+  const mDmy = s.match(/^(\d{1,2})([/-])(\d{1,2})\2(\d{4}|\d{2})(?:$|[^\d])/);
   if (mDmy) {
     const a = Number(mDmy[1]);
     const b = Number(mDmy[3]);
-    const yr = Number(mDmy[4]);
+    let yr = Number(mDmy[4]);
+    if (mDmy[4].length === 2) {
+      yr = yr >= 70 ? 1900 + yr : 2000 + yr;
+    }
     const mon = a > 12 ? b : b > 12 ? a : preferMdy ? a : b;
     if (mon >= 1 && mon <= 12) return { year: yr, month: mon - 1 };
   }
@@ -446,6 +468,29 @@ export function normDoNo(input: string | number | null | undefined): string {
     s = s.replace(/^0+(?=\d)/, '');
   }
   return s;
+}
+
+function cleanDoForSort(input: string | number | null | undefined): string {
+  let s = bnToEnDigits(String(input ?? ''))
+    .replace(/[\u200B-\u200D\uFEFF]/g, '')
+    .replace(/[–—]/g, '-')
+    .trim()
+    .toLowerCase();
+  if (!s) return '';
+  s = s.replace(/^(?:ডিও|ডি\.ও\.?|d\.?o\.?|নং|no\.?|[-:.\s])+/, '');
+  return normDoNo(s);
+}
+
+export function compareDoSerial(
+  a: string | number | null | undefined,
+  b: string | number | null | undefined
+): number {
+  const ca = cleanDoForSort(a);
+  const cb = cleanDoForSort(b);
+  if (!ca && !cb) return 0;
+  if (!ca) return 1;
+  if (!cb) return -1;
+  return ca.localeCompare(cb, undefined, { numeric: true });
 }
 
 export function isFireServiceLabel(input: string | null | undefined): boolean {
@@ -838,7 +883,7 @@ export function toIsoDateStr(raw: string | null | undefined, preferMdy = false):
       }
     }
   }
-  const mIso = s.match(/^(\d{4})[/-](\d{1,2})[/-](\d{1,2})(?:$|[^\d])/);
+  const mIso = s.match(/^(\d{4})\s*[./-]\s*(\d{1,2})\s*[./-]\s*(\d{1,2})(?:$|[^\d])/);
   if (mIso) {
     const mon = Number(mIso[2]);
     const day = Number(mIso[3]);
@@ -846,11 +891,12 @@ export function toIsoDateStr(raw: string | null | undefined, preferMdy = false):
       return `${mIso[1]}-${String(mon).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
     }
   }
-  const mDmy = s.match(/^(\d{1,2})([/-])(\d{1,2})\2(\d{4})(?:$|[^\d])/);
+  const mDmy = s.match(/^(\d{1,2})\s*([./-])\s*(\d{1,2})\s*[./-]\s*(\d{2}|\d{4})(?:$|[^\d])/);
   if (mDmy) {
     const a = Number(mDmy[1]);
     const b = Number(mDmy[3]);
-    const yr = mDmy[4];
+    const rawYr = mDmy[4];
+    const yr = rawYr.length === 2 ? `20${rawYr}` : rawYr;
     let mon: number;
     let day: number;
     if (a > 12) {
@@ -878,6 +924,67 @@ export function toIsoDateStr(raw: string | null | undefined, preferMdy = false):
     return `${y}-${m}-${d}`;
   }
   return '';
+}
+
+/**
+ * Converts legacy DD-MM-YYYY / DD/MM/YYYY / YYYY-MM-DD (Bangla or English digits)
+ * or Excel serial dates into canonical ASCII YYYY-MM-DD (বছর-মাস-তারিখ).
+ * Non-date text is preserved trimmed.
+ */
+export function normalizeAccountsDateStr(raw: string | null | undefined): string {
+  const orig = String(raw ?? '').trim();
+  if (!orig) return '';
+  const s = bnToEnDigits(orig).trim();
+  if (/^\d{5}(?:\.\d+)?$/.test(s)) {
+    const serial = Number(s);
+    if (Number.isFinite(serial) && serial > 20000 && serial < 80000) {
+      const wholeDays = Math.floor(serial + 1e-4);
+      const d = new Date((wholeDays - 25569) * 86400 * 1000);
+      if (!Number.isNaN(d.getTime())) {
+        return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}-${String(d.getUTCDate()).padStart(2, '0')}`;
+      }
+    }
+  }
+  const mIso = s.match(/^(\d{4})\s*[./-]\s*(\d{1,2})\s*[./-]\s*(\d{1,2})(?:$|[T\s]|[^\d])/);
+  if (mIso) {
+    const yr = Number(mIso[1]);
+    const mon = Number(mIso[2]);
+    const day = Number(mIso[3]);
+    if (yr >= 1970 && yr <= 2100 && mon >= 1 && mon <= 12 && day >= 1 && day <= 31) {
+      return `${mIso[1]}-${String(mon).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+    }
+  }
+  const mDmy = s.match(/^(\d{1,2})\s*[./-]\s*(\d{1,2})\s*[./-]\s*(\d{2}|\d{4})(?:$|[^\d])/);
+  if (mDmy) {
+    const a = Number(mDmy[1]);
+    const b = Number(mDmy[2]);
+    const rawYr = mDmy[3] || '';
+    const yrNum = rawYr.length === 2 ? 2000 + Number(rawYr) : Number(rawYr);
+    let day = a;
+    let mon = b;
+    if (a <= 12 && b > 12) {
+      mon = a;
+      day = b;
+    }
+    if (yrNum >= 1970 && yrNum <= 2100 && mon >= 1 && mon <= 12 && day >= 1 && day <= 31) {
+      return `${String(yrNum)}-${String(mon).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+    }
+  }
+  return orig;
+}
+
+export function toHtmlDateInputValue(raw: string | null | undefined): string {
+  const norm = normalizeAccountsDateStr(raw);
+  return /^\d{4}-\d{2}-\d{2}$/.test(norm) ? norm : '';
+}
+
+export function triggerDatePicker(input: HTMLInputElement | null | undefined): void {
+  if (!input) return;
+  try {
+    (input as HTMLInputElement & { showPicker?: () => void }).showPicker?.();
+  } catch {
+    // Ignore when browser blocks programmatic picker or doesn't support showPicker
+  }
 }
 
 export function isChallanOnOrBeforeDo(

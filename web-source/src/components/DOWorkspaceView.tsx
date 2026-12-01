@@ -17,6 +17,9 @@ import {
 } from 'lucide-react';
 import {
   CATEGORIES,
+  DEFAULT_LSD_NAMES,
+  resolveDefaultLsdForGrain,
+  resolveDoLsdName,
   type AllocationCategory,
   type AllocationDatabase,
   type ChallanRecord,
@@ -102,11 +105,13 @@ interface DOWorkspaceViewProps {
       projectNo?: string;
       doNo: string;
       issueDate: string;
+      lsdName?: string;
+      comment?: string;
     }>
   ) => ActionResult;
   onUpdateDOIssue?: (
     id: string,
-    patch: { doNo: string; issueDate: string; allocationQty: number }
+    patch: { doNo: string; issueDate: string; lsdName?: string; allocationQty: number; comment?: string }
   ) => ActionResult;
   onDeleteDOIssue: (id: string) => void;
   onRelinkChallan?: (
@@ -144,8 +149,9 @@ export const DOWorkspaceView: React.FC<DOWorkspaceViewProps> = ({
   // DO Issue state
   const [doCatFilter, setDoCatFilter] = useState<string>(lockedCategory || initialCategory || 'ALL');
   const [doBatchDate, setDoBatchDate] = useState(todayIsoDate());
+  const [doBatchLsd, setDoBatchLsd] = useState<string>('');
   const [pendingInputs, setPendingInputs] = useState<
-    Record<string, { doNo: string; date: string }>
+    Record<string, { doNo: string; date: string; lsdName?: string; comment?: string }>
   >({});
   const [verifyTargetKey, setVerifyTargetKey] = useState<string | null>(null);
   const [showChallanLocks, setShowChallanLocks] = useState(false);
@@ -158,7 +164,9 @@ export const DOWorkspaceView: React.FC<DOWorkspaceViewProps> = ({
     id: string;
     doNo: string;
     issueDate: string;
+    lsdName: string;
     qty: string;
+    comment: string;
   } | null>(null);
 
   const fyOptions = useMemo(() => listFiscalYearOptions(db), [db]);
@@ -261,6 +269,18 @@ export const DOWorkspaceView: React.FC<DOWorkspaceViewProps> = ({
       ''
     );
   };
+
+  const lsdOptions = useMemo(() => {
+    const raw =
+      db.officer?.lsdNames && db.officer.lsdNames.length > 0
+        ? db.officer.lsdNames
+        : DEFAULT_LSD_NAMES;
+    const clean = Array.from(new Set(raw.map((x) => x.trim()).filter(Boolean)));
+    return clean.length > 0 ? clean : [...DEFAULT_LSD_NAMES];
+  }, [db.officer?.lsdNames]);
+
+  const defaultLsdForPending = (category: AllocationCategory, ministryMemo?: string): string =>
+    resolveDefaultLsdForGrain(resolveItemGrain(category, ministryMemo), category);
 
   const pendingGroups = useMemo(() => {
     const groups: Array<{
@@ -433,6 +453,7 @@ export const DOWorkspaceView: React.FC<DOWorkspaceViewProps> = ({
         [p.key]: {
           doNo: nextDo,
           date: prev[p.key]?.date || doBatchDate,
+          lsdName: prev[p.key]?.lsdName || doBatchLsd || defaultLsdForPending(p.category, p.ministryMemo),
         },
       };
     });
@@ -464,6 +485,7 @@ export const DOWorkspaceView: React.FC<DOWorkspaceViewProps> = ({
           next[item.key] = {
             doNo: candidate,
             date: next[item.key]?.date || doBatchDate,
+            lsdName: next[item.key]?.lsdName || doBatchLsd || defaultLsdForPending(item.category, item.ministryMemo),
           };
         } else {
           missingCount++;
@@ -480,7 +502,7 @@ export const DOWorkspaceView: React.FC<DOWorkspaceViewProps> = ({
   };
 
   const autoAssignUnusedDos = () => {
-    const next: Record<string, { doNo: string; date: string }> = { ...pendingInputs };
+    const next: typeof pendingInputs = { ...pendingInputs };
     const usedInDraft = buildUsedDoDraftSet(next);
     for (const p of filteredPending) {
       if (next[p.key]?.doNo?.trim()) continue;
@@ -490,6 +512,8 @@ export const DOWorkspaceView: React.FC<DOWorkspaceViewProps> = ({
       next[p.key] = {
         doNo: assigned,
         date: next[p.key]?.date || doBatchDate,
+        lsdName: next[p.key]?.lsdName || doBatchLsd || defaultLsdForPending(p.category, p.ministryMemo),
+        comment: next[p.key]?.comment,
       };
     }
     setPendingInputs(next);
@@ -512,6 +536,11 @@ export const DOWorkspaceView: React.FC<DOWorkspaceViewProps> = ({
         projectNo: p.projectNo || undefined,
         doNo: pendingInputs[p.key].doNo.trim(),
         issueDate: pendingInputs[p.key].date || doBatchDate,
+        lsdName:
+          pendingInputs[p.key].lsdName ||
+          doBatchLsd ||
+          defaultLsdForPending(p.category, p.ministryMemo),
+        comment: pendingInputs[p.key].comment?.trim() || undefined,
       }));
     const res = onIssueDOBatch(toIssue);
     showRes(res);
@@ -538,6 +567,8 @@ export const DOWorkspaceView: React.FC<DOWorkspaceViewProps> = ({
         projectNo: p.projectNo || undefined,
         doNo: dNo,
         issueDate: val?.date || doBatchDate,
+        lsdName: val?.lsdName || doBatchLsd || defaultLsdForPending(p.category, p.ministryMemo),
+        comment: val?.comment?.trim() || undefined,
       },
     ]);
     showRes(res);
@@ -882,8 +913,35 @@ export const DOWorkspaceView: React.FC<DOWorkspaceViewProps> = ({
                   type="date"
                   value={doBatchDate}
                   onChange={(e) => setDoBatchDate(e.target.value)}
+                  aria-label="ডিও তারিখ"
                   className="min-h-[44px] rounded-xl border border-slate-300 px-2.5 py-1.5"
                 />
+
+                <select
+                  value={doBatchLsd}
+                  onChange={(e) => {
+                    const nextLsd = e.target.value;
+                    setDoBatchLsd(nextLsd);
+                    if (nextLsd) {
+                      setPendingInputs((prev) => {
+                        const next = { ...prev };
+                        for (const k of Object.keys(next)) {
+                          next[k] = { ...next[k], lsdName: nextLsd };
+                        }
+                        return next;
+                      });
+                    }
+                  }}
+                  aria-label="এলএসডি নির্বাচন"
+                  className="min-h-[44px] rounded-xl border border-emerald-300 bg-emerald-50/40 px-2.5 py-2 font-bold text-emerald-900"
+                >
+                  <option value="">এলএসডি (শস্য অনুযায়ী ডিফল্ট)</option>
+                  {lsdOptions.map((lsd) => (
+                    <option key={lsd} value={lsd}>
+                      {lsd}
+                    </option>
+                  ))}
+                </select>
 
                 <button
                   type="button"
@@ -1158,7 +1216,7 @@ export const DOWorkspaceView: React.FC<DOWorkspaceViewProps> = ({
                             >
                               <div className="grid grid-cols-1 lg:grid-cols-12 lg:items-center gap-2.5 text-xs tabular-nums">
                                 {/* Checkbox + Recipient & Union/SalesCenter/Project */}
-                                <div className="lg:col-span-5 flex items-start gap-2.5 min-w-0">
+                                <div className="lg:col-span-4 flex items-start gap-2.5 min-w-0">
                                   <input
                                     type="checkbox"
                                     checked={isChecked}
@@ -1208,7 +1266,7 @@ export const DOWorkspaceView: React.FC<DOWorkspaceViewProps> = ({
                                   )}
                                 </div>
 
-                                {/* DO No + Issue Date + Single Issue Button */}
+                                {/* DO No + Issue Date + LSD + Single Issue Button */}
                                 {(() => {
                                   const draftKey = normDoNo(rowDraft.doNo);
                                   const isAlreadyIssued = Boolean(draftKey && issuedSet.has(draftKey));
@@ -1219,9 +1277,14 @@ export const DOWorkspaceView: React.FC<DOWorkspaceViewProps> = ({
                                       )
                                   );
                                   const hasDoConflict = isAlreadyIssued || isDupInPending;
+                                  const rowDefaultLsd = defaultLsdForPending(p.category, p.ministryMemo);
+                                  const activeRowLsd = rowDraft.lsdName || doBatchLsd || rowDefaultLsd;
+                                  const rowLsdOpts = lsdOptions.includes(activeRowLsd)
+                                    ? lsdOptions
+                                    : [activeRowLsd, ...lsdOptions];
                                   return (
-                                    <div className="lg:col-span-4 pl-7 lg:pl-0 space-y-1">
-                                      <div className="grid grid-cols-12 gap-1.5 items-center">
+                                    <div className="lg:col-span-5 pl-7 lg:pl-0 space-y-1">
+                                      <div className="flex flex-wrap sm:flex-nowrap items-center gap-1.5">
                                         <input
                                           type="text"
                                           list="unused-do-datalist"
@@ -1233,7 +1296,7 @@ export const DOWorkspaceView: React.FC<DOWorkspaceViewProps> = ({
                                               [p.key]: { ...rowDraft, doNo: e.target.value },
                                             }))
                                           }
-                                          className={`col-span-5 min-h-[42px] w-full rounded-lg border px-2.5 py-1.5 text-sm font-bold text-center focus:outline-none ${
+                                          className={`w-[76px] shrink-0 min-h-[42px] rounded-lg border px-2 py-1.5 text-sm font-bold text-center focus:outline-none ${
                                             hasDoConflict
                                               ? 'border-rose-500 bg-rose-50 text-rose-800 focus:border-rose-600'
                                               : 'border-slate-300 bg-white focus:border-[#E2136E]'
@@ -1248,17 +1311,46 @@ export const DOWorkspaceView: React.FC<DOWorkspaceViewProps> = ({
                                               [p.key]: { ...rowDraft, date: e.target.value },
                                             }))
                                           }
-                                          className="col-span-4 min-h-[42px] w-full rounded-lg border border-slate-300 bg-white px-1.5 py-1.5 text-[11px] sm:text-xs focus:outline-none focus:border-[#E2136E]"
+                                          className="w-[126px] shrink-0 min-h-[42px] rounded-lg border border-slate-300 bg-white px-1.5 py-1.5 text-[11px] sm:text-xs focus:outline-none focus:border-[#E2136E]"
                                         />
+                                        <select
+                                          value={activeRowLsd}
+                                          onChange={(e) =>
+                                            setPendingInputs((prev) => ({
+                                              ...prev,
+                                              [p.key]: { ...rowDraft, lsdName: e.target.value },
+                                            }))
+                                          }
+                                          aria-label="এলএসডি নির্বাচন"
+                                          className="min-w-[115px] flex-1 min-h-[42px] rounded-lg border border-emerald-300 bg-emerald-50/40 px-1.5 py-1.5 text-[11px] font-bold text-emerald-900 focus:outline-none focus:border-[#E2136E]"
+                                        >
+                                          {rowLsdOpts.map((lsd) => (
+                                            <option key={lsd} value={lsd}>
+                                              {lsd}
+                                            </option>
+                                          ))}
+                                        </select>
                                         <button
                                           type="button"
                                           disabled={!rowDraft.doNo.trim() || hasDoConflict}
                                           onClick={() => handleIssueSingleRow(p)}
-                                          className="col-span-3 min-h-[42px] w-full rounded-lg bg-slate-900 hover:bg-slate-800 disabled:opacity-40 px-2 py-1.5 text-xs font-bold text-white cursor-pointer whitespace-nowrap"
+                                          className="shrink-0 min-h-[42px] rounded-lg bg-slate-900 hover:bg-slate-800 disabled:opacity-40 px-3 py-1.5 text-xs font-bold text-white cursor-pointer whitespace-nowrap"
                                         >
                                           ইস্যু
                                         </button>
                                       </div>
+                                      <input
+                                        type="text"
+                                        value={rowDraft.comment || ''}
+                                        placeholder="মন্তব্য (ঐচ্ছিক — রেজিস্টারে দেখাবে)"
+                                        onChange={(e) =>
+                                          setPendingInputs((prev) => ({
+                                            ...prev,
+                                            [p.key]: { ...rowDraft, comment: e.target.value },
+                                          }))
+                                        }
+                                        className="w-full min-h-[34px] rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-[11px] focus:outline-none focus:border-[#E2136E]"
+                                      />
                                       {hasDoConflict && (
                                         <div className="text-[11px] font-bold text-rose-700">
                                           {isAlreadyIssued
@@ -1535,6 +1627,25 @@ export const DOWorkspaceView: React.FC<DOWorkspaceViewProps> = ({
                                 }
                                 className="w-36 lg:w-full rounded border border-slate-300 px-2 py-1.5 text-xs bg-white"
                               />
+                              <select
+                                value={editingDoRow.lsdName}
+                                onChange={(e) =>
+                                  setEditingDoRow((prev) =>
+                                    prev ? { ...prev, lsdName: e.target.value } : prev
+                                  )
+                                }
+                                aria-label="এলএসডি নির্বাচন"
+                                className="w-40 lg:w-full rounded border border-emerald-300 bg-emerald-50/40 px-2 py-1.5 text-[11px] font-bold text-emerald-900"
+                              >
+                                {(lsdOptions.includes(editingDoRow.lsdName)
+                                  ? lsdOptions
+                                  : [editingDoRow.lsdName, ...lsdOptions]
+                                ).map((lsd) => (
+                                  <option key={lsd} value={lsd}>
+                                    {lsd}
+                                  </option>
+                                ))}
+                              </select>
                             </div>
                           ) : (
                             <div>
@@ -1543,6 +1654,9 @@ export const DOWorkspaceView: React.FC<DOWorkspaceViewProps> = ({
                               </span>
                               <div className="text-[11px] text-slate-500">
                                 {formatBnDate(d.issueDate)}
+                              </div>
+                              <div className="text-[10.5px] font-bold text-emerald-800 mt-0.5">
+                                {resolveDoLsdName(d, db.ministryAllocations)}
                               </div>
                             </div>
                           )}
@@ -1581,6 +1695,25 @@ export const DOWorkspaceView: React.FC<DOWorkspaceViewProps> = ({
                         <div className="lg:col-span-3 min-w-0">
                           <div className="font-bold text-slate-900 break-words">{d.recipientName}</div>
                           <div className="text-[11px] text-slate-500 break-words">{d.unionName}</div>
+                          {isEditing ? (
+                            <input
+                              type="text"
+                              value={editingDoRow.comment}
+                              placeholder="মন্তব্য (ঐচ্ছিক)"
+                              onChange={(e) =>
+                                setEditingDoRow((prev) =>
+                                  prev ? { ...prev, comment: e.target.value } : prev
+                                )
+                              }
+                              className="mt-1 w-full rounded border border-slate-300 px-2 py-1 text-[11px] bg-white"
+                            />
+                          ) : (
+                            d.comment && (
+                              <div className="mt-0.5 text-[11px] text-slate-600 break-words">
+                                মন্তব্য: {d.comment}
+                              </div>
+                            )
+                          )}
                         </div>
 
                         {/* Desktop Qty */}
@@ -1682,7 +1815,9 @@ export const DOWorkspaceView: React.FC<DOWorkspaceViewProps> = ({
                                   const res = onUpdateDOIssue(d.id, {
                                     doNo: editingDoRow.doNo,
                                     issueDate: editingDoRow.issueDate,
+                                    lsdName: editingDoRow.lsdName,
                                     allocationQty: parseNum(editingDoRow.qty),
+                                    comment: editingDoRow.comment.trim() || undefined,
                                   });
                                   showRes(res);
                                   if (res.ok) setEditingDoRow(null);
@@ -1711,7 +1846,9 @@ export const DOWorkspaceView: React.FC<DOWorkspaceViewProps> = ({
                                       id: d.id,
                                       doNo: d.doNo,
                                       issueDate: d.issueDate,
+                                      lsdName: resolveDoLsdName(d, db.ministryAllocations),
                                       qty: String(d.allocationQty),
+                                      comment: d.comment || '',
                                     })
                                   }
                                   className="min-h-[36px] min-w-[36px] inline-flex items-center justify-center text-[#E2136E] hover:bg-rose-50 rounded-lg cursor-pointer"
